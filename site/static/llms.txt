@@ -1,0 +1,9 @@
+# pipegrid
+
+> Steady-state flow in district-heating and gas networks in pure Rust: pressures, mass flows and temperatures, radial and meshed. MIT OR Apache-2.0. Version 0.0.1 reserves the name; it has no API yet.
+
+- Crate: https://crates.io/crates/pipegrid
+- Python: https://pypi.org/project/pipegrid/
+- API reference: https://docs.rs/pipegrid
+- Source: https://github.com/hupe1980/pipegrid
+- Status: https://hupe1980.github.io/pipegrid/docs/status/

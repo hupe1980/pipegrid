@@ -1,0 +1,25 @@
+# AGENTS.md — pipegrid
+
+Steady-state flow in district-heating and gas networks in pure Rust: pressures, mass flows and temperatures, radial and meshed. `README.md` describes the product and `site/content/docs/` the guides; this file
+holds the standing rules for an agent.
+
+## Ground rules
+
+- **Breaking changes are fine** until 1.0: hard cuts, a note in `CHANGELOG.md`.
+- **Some working directories are gitignored** (design notes, specifications, feedback
+  files). Nothing published may point into them.
+- **Docs and comments state current truth only.** History goes in `CHANGELOG.md`.
+- **Clean room.** Methods come from textbooks and papers, cited. pandapipes (BSD-3-Clause) and other tools are test references only, run outside the published crate; no code is copied or translated.
+- **Cite the source** of every method and equation in doc comments (author, year, section).
+
+## Invariants
+
+- `unsafe_code` forbidden, MSRV 1.85, MIT OR Apache-2.0 for every dependency.
+- A result is either converged within the stated tolerance or an error that says why; never a silent best effort.
+
+## Build and test
+
+```bash
+just ci     # test, lint, deny: the gate
+just site   # the documentation site
+```

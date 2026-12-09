@@ -1,0 +1,26 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+# A placeholder that reserves the name; the first release replaces it with a maturin build
+# of the Rust crate.
+[project]
+name = "pipegrid"
+version = "0.0.1"
+description = "Steady-state flow in district-heating and gas networks in pure Rust: pressures, mass flows and temperatures, radial and meshed"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT OR Apache-2.0"
+license-files = ["LICENSE-MIT", "LICENSE-APACHE"]
+authors = [{ name = "hupe1980" }]
+keywords = ["district-heating", "gas-network", "hydraulics", "pipe-network", "energy"]
+classifiers = [
+    "Development Status :: 1 - Planning",
+    "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering",
+]
+
+[project.urls]
+Homepage = "https://hupe1980.github.io/pipegrid/"
+Source = "https://github.com/hupe1980/pipegrid"
