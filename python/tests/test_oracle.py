@@ -79,7 +79,7 @@ def assert_equals_rust(solution: pipegrid.Solution, path: Path) -> None:
 
 @pytest.mark.parametrize("fixture", FIXTURES, ids=lambda p: p.stem)
 def test_equals_rust(fixture: Path, tmp_path: Path) -> None:
-    case = json.loads(fixture.read_text())
+    case = json.loads(fixture.read_text(encoding="utf-8"))
     path = tmp_path / "network.json"
     path.write_text(case["network"])
     assert_equals_rust(pipegrid.load(path).solve(), path)

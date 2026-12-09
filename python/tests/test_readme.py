@@ -18,7 +18,7 @@ READMES = [ROOT / "README.md", ROOT / "python" / "README.md"]
 
 
 def _blocks(path: Path) -> list[str]:
-    return re.findall(r"```python\n(.*?)```", path.read_text(), re.DOTALL)
+    return re.findall(r"```python\n(.*?)```", path.read_text(encoding="utf-8"), re.DOTALL)
 
 
 @pytest.mark.parametrize("readme", READMES, ids=lambda p: str(p.relative_to(ROOT)))
@@ -45,7 +45,7 @@ def test_the_guide_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
     ring.save(tmp_path / "network.json")
     monkeypatch.chdir(tmp_path)
     fixture = ROOT / "tests" / "data" / "oracle" / "water_one_pipe3_stanet.json"
-    pandapipes_json = json.loads(fixture.read_text())["network"]
+    pandapipes_json = json.loads(fixture.read_text(encoding="utf-8"))["network"]
     fake = SimpleNamespace(to_json=lambda net: pandapipes_json)
     monkeypatch.setitem(sys.modules, "pandapipes", fake)
     namespace: dict[str, object] = {"text": ring.to_json(), "pp_net": object()}

@@ -12,7 +12,7 @@ import pytest
 import pipegrid
 
 ROOT = Path(__file__).resolve().parents[2]
-PANDAPIPES = json.loads((ROOT / "tests/data/oracle/schutterwald_water.json").read_text())["network"]
+PANDAPIPES = json.loads((ROOT / "tests/data/oracle/schutterwald_water.json").read_text(encoding="utf-8"))["network"]
 
 
 def test_load_reads_both_formats(ring: pipegrid.Network, tmp_path: Path) -> None:
