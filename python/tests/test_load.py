@@ -12,14 +12,16 @@ import pytest
 import pipegrid
 
 ROOT = Path(__file__).resolve().parents[2]
-PANDAPIPES = json.loads((ROOT / "tests/data/oracle/schutterwald_water.json").read_text(encoding="utf-8"))["network"]
+PANDAPIPES = json.loads(
+    (ROOT / "tests/data/oracle/schutterwald_water.json").read_text(encoding="utf-8")
+)["network"]
 
 
 def test_load_reads_both_formats(ring: pipegrid.Network, tmp_path: Path) -> None:
     ours = tmp_path / "ring.json"
     ring.save(ours)
     theirs = tmp_path / "schutterwald.json"
-    theirs.write_text(PANDAPIPES)
+    theirs.write_text(PANDAPIPES, encoding="utf-8")
     assert pipegrid.load(ours).to_json() == ring.to_json()
     assert pipegrid.load(str(theirs)).solve().junctions.rows > 2000
     assert len(pipegrid.loads(PANDAPIPES)) == len(pipegrid.load(theirs))
@@ -27,7 +29,7 @@ def test_load_reads_both_formats(ring: pipegrid.Network, tmp_path: Path) -> None
 
 def test_loads_never_opens_a_path(tmp_path: Path) -> None:
     path = tmp_path / "secret.json"
-    path.write_text('{"format": "pipegrid", "version": 1}')
+    path.write_text('{"format": "pipegrid", "version": 1}', encoding="utf-8")
     with pytest.raises(pipegrid.ParseError):
         pipegrid.loads(str(path))
 
@@ -39,7 +41,7 @@ def test_load_never_parses_text() -> None:
 
 def test_limits_apply_at_every_entry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = tmp_path / "big.json"
-    path.write_text(PANDAPIPES)
+    path.write_text(PANDAPIPES, encoding="utf-8")
     with pytest.raises(pipegrid.LimitError, match="100 bytes") as caught:
         pipegrid.load(path, max_bytes=100)
     assert (caught.value.what, caught.value.limit) == ("bytes", 100)

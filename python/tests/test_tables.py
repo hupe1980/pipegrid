@@ -66,7 +66,9 @@ def test_summary_and_report(ring: pipegrid.Network) -> None:
 
 
 def test_large_tables_read_without_per_row_work() -> None:
-    case = json.loads((ROOT / "tests/data/oracle/schutterwald_water.json").read_text(encoding="utf-8"))
+    case = json.loads(
+        (ROOT / "tests/data/oracle/schutterwald_water.json").read_text(encoding="utf-8")
+    )
     net = pipegrid.loads(case["network"])
     start = time.perf_counter()
     solution = net.solve()

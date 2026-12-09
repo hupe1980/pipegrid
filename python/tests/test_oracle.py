@@ -81,5 +81,5 @@ def assert_equals_rust(solution: pipegrid.Solution, path: Path) -> None:
 def test_equals_rust(fixture: Path, tmp_path: Path) -> None:
     case = json.loads(fixture.read_text(encoding="utf-8"))
     path = tmp_path / "network.json"
-    path.write_text(case["network"])
+    path.write_text(case["network"], encoding="utf-8")
     assert_equals_rust(pipegrid.load(path).solve(), path)
