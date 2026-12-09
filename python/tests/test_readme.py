@@ -1,0 +1,80 @@
+"""The Python examples of the READMEs and the Python guide run (FR-010)."""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from conftest import heat_ring
+
+import pipegrid
+
+ROOT = Path(__file__).resolve().parents[2]
+READMES = [ROOT / "README.md", ROOT / "python" / "README.md"]
+
+
+def _blocks(path: Path) -> list[str]:
+    return re.findall(r"```python\n(.*?)```", path.read_text(), re.DOTALL)
+
+
+@pytest.mark.parametrize("readme", READMES, ids=lambda p: str(p.relative_to(ROOT)))
+def test_examples_run(
+    readme: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    blocks = _blocks(readme)
+    assert blocks, readme
+    assert len(blocks[0].strip().splitlines()) <= 8  # import, blank, five lines, print
+    heat_ring().save(tmp_path / "network.json")
+    monkeypatch.chdir(tmp_path)
+    namespace: dict[str, object] = {}
+    for block in blocks:
+        exec(compile(block, str(readme), "exec"), namespace)
+    assert float(capsys.readouterr().out) == pytest.approx(2.9525, abs=5e-5)
+
+
+def test_the_guide_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    guide = ROOT / "site" / "content" / "docs" / "python.md"
+    ring = heat_ring()
+    ring.save(tmp_path / "network.json")
+    monkeypatch.chdir(tmp_path)
+    fixture = ROOT / "tests" / "data" / "oracle" / "water_one_pipe3_stanet.json"
+    pandapipes_json = json.loads(fixture.read_text())["network"]
+    fake = SimpleNamespace(to_json=lambda net: pandapipes_json)
+    monkeypatch.setitem(sys.modules, "pandapipes", fake)
+    namespace: dict[str, object] = {"text": ring.to_json(), "pp_net": object()}
+    for block in _blocks(guide):
+        exec(compile(block, str(guide), "exec"), namespace)
+    assert isinstance(namespace["solution"], pipegrid.Solution)
+
+
+def test_the_time_series_guide_runs() -> None:
+    guide = ROOT / "site" / "content" / "docs" / "time-series.md"
+    net = pipegrid.Network()
+    s, r = net.junctions(3), net.junctions(3)
+    net.plant(r[0], s[0], supply_pressure_bar=6, supply_c=80, lift_bar=3)
+    for i in range(2):
+        net.pipe(s[i], s[i + 1], length_m=250, inner_diameter_mm=100, heat_loss_w_per_mk=0.25)
+        net.pipe(r[i + 1], r[i], length_m=250, inner_diameter_mm=100, heat_loss_w_per_mk=0.25)
+        net.consumer(s[i + 1], r[i + 1], heat_kw=200, return_c=45)
+    namespace: dict[str, object] = {"net": net}
+    for block in _blocks(guide):
+        exec(compile(block, str(guide), "exec"), namespace)
+    year = namespace["year"]
+    assert isinstance(year, pipegrid.BatchSolution)
+    assert len(year) == 8760 and year.failed == 0
+
+
+def test_the_gas_guide_runs(capsys: pytest.CaptureFixture[str]) -> None:
+    guide = ROOT / "site" / "content" / "docs" / "gas.md"
+    namespace: dict[str, object] = {}
+    for block in _blocks(guide):
+        exec(compile(block, str(guide), "exec"), namespace)
+    assert isinstance(namespace["solution"], pipegrid.Solution)
+    assert "[" in capsys.readouterr().out

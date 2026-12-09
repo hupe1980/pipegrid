@@ -4,12 +4,14 @@
 //! Getters return `None` for an element that is out of service or lies in an unsupplied part
 //! of the network. Tables carry every element of a kind in id order, units in the column
 //! names (`p_bar`, `t_c`, `mdot_kg_per_s`, `heat_kw`), and `NaN` where a value does not exist.
+//! A gas network's tables leave out the heat columns and add the normal volume flow,
+//! `vdot_norm_m3_per_h` (0 °C, 1.01325 bar), to pipes, feeds, sinks and sources.
 
 use core::fmt::Write as _;
 
 use crate::error::Kind;
 use crate::model::{ConsumerId, FeedId, JunctionId, Network, PipeId, PlantId, PumpId, ValveId};
-use crate::units::{Kelvin, KilogramsPerSecond, MetresPerSecond, Pascals, Watts};
+use crate::units::{CubicMetresPerSecond, Kelvin, KilogramsPerSecond, MetresPerSecond, Pascals, Watts};
 
 /// Pressure and temperature at a supplied junction.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -39,6 +41,8 @@ pub struct PipeResult {
     pub reynolds: f64,
     /// Darcy friction factor; `None` at zero flow, where it does not exist.
     pub friction_factor: Option<f64>,
+    /// A gas's flow as volume at normal conditions (0 °C, 1.01325 bar); `None` for a liquid.
+    pub normal_volume_flow: Option<CubicMetresPerSecond>,
 }
 
 /// Flow through a valve.
@@ -85,6 +89,8 @@ pub struct PlantResult {
 pub struct FeedResult {
     /// Mass flow delivered into the network (negative: taken from it).
     pub mass_flow: KilogramsPerSecond,
+    /// A gas's flow as volume at normal conditions (0 °C, 1.01325 bar); `None` for a liquid.
+    pub normal_volume_flow: Option<CubicMetresPerSecond>,
 }
 
 /// Operating point of a consumer.
@@ -130,7 +136,8 @@ pub struct Report {
     pub method: &'static str,
     /// Pressure tolerance reached by every branch, Pa.
     pub pressure_tolerance: f64,
-    /// Temperature tolerance reached between the last two coupling iterations, K.
+    /// Temperature tolerance of the coupling, K (`NaN` for a gas, whose coupling converges on
+    /// the pressure tolerance).
     pub temperature_tolerance: f64,
     /// Coupling iterations (hydraulics and temperatures alternating).
     pub coupling_iterations: u32,
@@ -138,8 +145,9 @@ pub struct Report {
     pub hydraulic_iterations: u32,
     /// Largest branch residual (Pa) of every hydraulic iteration, in order.
     pub residuals: Vec<f64>,
-    /// Largest temperature change (K) of every coupling iteration, in order.
-    pub temperature_changes: Vec<f64>,
+    /// Largest change of every coupling iteration, in order: temperature (K) for a liquid,
+    /// absolute pressure (Pa) for a gas.
+    pub coupling_changes: Vec<f64>,
 }
 
 /// The steady state of a network.
@@ -158,6 +166,31 @@ pub struct Solution {
 }
 
 impl Solution {
+    /// A solution of `net` without a result for any element: the tables' layout.
+    pub(crate) fn unsolved(net: &Network) -> Solution {
+        Solution {
+            network: net.clone(),
+            junctions: vec![None; net.junctions.len()],
+            pipes: vec![None; net.pipes.len()],
+            valves: vec![None; net.valves.len()],
+            pumps: vec![None; net.pumps.len()],
+            plants: vec![None; net.plants.len()],
+            feeds: vec![None; net.feeds.len()],
+            consumers: vec![None; net.consumers.len()],
+            summary: Summary::default(),
+            report: Report {
+                version: env!("CARGO_PKG_VERSION"),
+                method: "",
+                pressure_tolerance: f64::NAN,
+                temperature_tolerance: f64::NAN,
+                coupling_iterations: 0,
+                hydraulic_iterations: 0,
+                residuals: Vec::new(),
+                coupling_changes: Vec::new(),
+            },
+        }
+    }
+
     /// Pressure and temperature at a junction (`None` if unsupplied).
     #[must_use]
     pub fn junction(&self, id: JunctionId) -> Option<&JunctionResult> {
@@ -391,7 +424,53 @@ mod tables {
         Values::I64(it.map(|v| v as i64).collect())
     }
 
+    /// Drop the named columns.
+    fn without(mut columns: Vec<Column>, names: &[&str]) -> Vec<Column> {
+        columns.retain(|c| !names.contains(&c.name));
+        columns
+    }
+
+    /// Insert `column` after the column named `after`.
+    fn insert_after(columns: &mut Vec<Column>, after: &str, column: Column) {
+        let at = columns.iter().position(|c| c.name == after).map_or(columns.len(), |i| i + 1);
+        columns.insert(at, column);
+    }
+
     pub(super) fn build(s: &Solution, kind: Kind) -> Table {
+        let mut table = liquid(s, kind);
+        let net = &s.network;
+        if !net.fluid.is_gas() {
+            return table;
+        }
+        // A gas: no heat columns; the normal volume flow.
+        let rho_n = net.fluid.normal_density();
+        let per_h = |m: f64| m / rho_n * 3600.0;
+        let vdot: Option<Values> = match kind {
+            Kind::Pipe => Some(f(&s.pipes, |r| {
+                r.normal_volume_flow.map_or(NAN, crate::units::CubicMetresPerSecond::m3_per_h)
+            })),
+            Kind::Feed => Some(f(&s.feeds, |r| {
+                r.normal_volume_flow.map_or(NAN, crate::units::CubicMetresPerSecond::m3_per_h)
+            })),
+            Kind::Sink => Some(Values::F64(
+                net.sinks.iter().map(|x| if x.in_service { per_h(x.mass_flow.0) } else { NAN }).collect(),
+            )),
+            Kind::Source => Some(Values::F64(
+                net.sources.iter().map(|x| if x.in_service { per_h(x.mass_flow.0) } else { NAN }).collect(),
+            )),
+            _ => None,
+        };
+        table.columns = without(table.columns, &["t_in_c", "t_out_c", "heat_loss_kw"]);
+        if matches!(kind, Kind::Feed | Kind::Sink | Kind::Source) {
+            table.columns = without(table.columns, &["t_c"]);
+        }
+        if let Some(v) = vdot {
+            insert_after(&mut table.columns, "mdot_kg_per_s", col("vdot_norm_m3_per_h", v));
+        }
+        table
+    }
+
+    fn liquid(s: &Solution, kind: Kind) -> Table {
         let net = &s.network;
         let p_bar = |j: usize| s.junctions.get(j).and_then(Option::as_ref).map_or(NAN, |r| r.pressure.bar());
         let t_c =
@@ -487,7 +566,15 @@ mod tables {
                     col("junction", j(net.feeds.iter().map(|x| x.junction.0))),
                     col("mdot_kg_per_s", f(&s.feeds, |r| r.mass_flow.0)),
                     col("p_bar", Values::F64(net.feeds.iter().map(|x| x.pressure.bar()).collect())),
-                    col("t_c", Values::F64(net.feeds.iter().map(|x| x.temperature.celsius()).collect())),
+                    col(
+                        "t_c",
+                        Values::F64(
+                            net.feeds
+                                .iter()
+                                .map(|x| x.temperature.map_or(NAN, crate::units::Kelvin::celsius))
+                                .collect(),
+                        ),
+                    ),
                 ],
             },
             Kind::Sink => Table {

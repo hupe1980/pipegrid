@@ -10,7 +10,8 @@ weight = 10
 cargo add pipegrid
 ```
 
-pipegrid needs Rust 1.85 or later and has no system dependencies.
+pipegrid needs Rust 1.85 or later and has no system dependencies. In Python,
+`pip install pipegrid` gives the same solver ([Python guide](@/docs/python.md)).
 
 ## A pressure in five lines
 

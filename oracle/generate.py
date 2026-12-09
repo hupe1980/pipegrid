@@ -20,6 +20,8 @@ import pathlib
 import warnings
 
 import pandapipes as pp
+from pandapipes.pf.pipeflow_setup import PipeflowNotConverged
+from pandapipes.networks import simple_gas_networks as gas
 from pandapipes.networks import simple_heat_transfer_networks as heat
 from pandapipes.networks import simple_water_networks as water
 
@@ -69,6 +71,8 @@ def save(case: str, net, mode: str, source: str | None) -> None:
     if len(net.heat_consumer):
         answer["consumer_mdot_kg_per_s"] = nums(net.res_heat_consumer.mdot_from_kg_per_s)
         answer["consumer_t_out_k"] = nums(net.res_heat_consumer.t_to_k)
+    if net.fluid.is_gas:
+        answer["pipe_vdot_norm_m3_per_s"] = nums(net.res_pipe.vdot_norm_m3_per_s)
     for name in [k for k in net.keys() if k.startswith("res_")]:
         net[name] = net[name].iloc[0:0]
     record = {
@@ -85,9 +89,9 @@ def save(case: str, net, mode: str, source: str | None) -> None:
 
 
 def examples() -> None:
-    for module, mode in ((water, "hydraulics"), (heat, "sequential")):
+    for module, mode in ((water, "hydraulics"), (heat, "sequential"), (gas, "hydraulics")):
         for name, fn in inspect.getmembers(module, inspect.isfunction):
-            if fn.__module__ != module.__name__ or name == "schutterwald_heat":
+            if fn.__module__ != module.__name__ or name.startswith("schutterwald"):
                 continue
             params = inspect.signature(fn).parameters
             sources = ["openmodelica", "stanet"] if "results_from" in params else [None]
@@ -105,7 +109,10 @@ def examples() -> None:
                 if src is None:
                     cols = list(net.junction.columns)
                     src = "openmodelica" if "p_om" in cols else ("stanet" if "p_stanet" in cols else None)
-                save(f"{name}_{src}" if src else name, net, mode, src)
+                try:
+                    save(f"{name}_{src}" if src else name, net, mode, src)
+                except PipeflowNotConverged as e:  # gas_meshed_pumps
+                    print(f"{name} {kw}: skipped, pandapipes does not converge ({e})")
 
 
 def heat_ring(control: str):
@@ -152,12 +159,21 @@ def schutterwald_water() -> None:
     save("schutterwald_water", net, "hydraulics", None)
 
 
+def schutterwald_gas() -> None:
+    """The 2,559-junction Schutterwald gas network (H-gas at 1 bar): agreement on a large
+    mesh and the gas speed case."""
+    from pandapipes.networks import schutterwald_gas as sg
+
+    save("schutterwald_gas", sg(), "hydraulics", None)
+
+
 def main() -> None:
     examples()
     for control in ("treturn", "deltat", "mdot"):
         save(f"heat_ring_{control}", heat_ring(control), "bidirectional", None)
     schutterwald_heat_case()
     schutterwald_water()
+    schutterwald_gas()
 
 
 if __name__ == "__main__":

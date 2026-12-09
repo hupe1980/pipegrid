@@ -82,14 +82,15 @@ id!(
 /// A point of the network where elements meet.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Junction {
-    /// Height above a common reference (default 0 m).
+    /// Height above sea level (default 0 m). It sets the hydrostatic pressure differences and
+    /// the atmosphere that gauge pressures refer to ([`crate::units::atmosphere`]).
     pub elevation: Metres,
     /// An optional name.
     pub name: Option<String>,
 }
 
 impl Junction {
-    /// A junction at `elevation` above the common reference: `net.add(Junction::at(m(12.0)))`.
+    /// A junction at `elevation` above sea level: `net.add(Junction::at(m(112.0)))`.
     #[must_use]
     pub fn at(elevation: Metres) -> Junction {
         Junction { elevation, name: None }
@@ -468,8 +469,9 @@ pub struct Feed {
     pub junction: JunctionId,
     /// The pressure held.
     pub pressure: Pascals,
-    /// The temperature of the water it delivers.
-    pub temperature: Kelvin,
+    /// The temperature of the liquid it delivers; `None` in a gas network, where gas flows at
+    /// the ground temperature.
+    pub temperature: Option<Kelvin>,
     /// In service (default true).
     pub in_service: bool,
     /// An optional name.
@@ -477,10 +479,16 @@ pub struct Feed {
 }
 
 impl Feed {
-    /// A feed holding `pressure` at `junction`, delivering water at `temperature`.
+    /// A feed holding `pressure` at `junction`, delivering liquid at `temperature`.
     #[must_use]
     pub fn new(junction: JunctionId, pressure: Pascals, temperature: Kelvin) -> Feed {
-        Feed { junction, pressure, temperature, in_service: true, name: None }
+        Feed { junction, pressure, temperature: Some(temperature), in_service: true, name: None }
+    }
+
+    /// A gas feed (a pressure-regulating station) holding `pressure` at `junction`.
+    #[must_use]
+    pub fn gas(junction: JunctionId, pressure: Pascals) -> Feed {
+        Feed { junction, pressure, temperature: None, in_service: true, name: None }
     }
 
     /// Named.
@@ -750,6 +758,25 @@ impl Network {
             + self.sinks.len()
             + self.sources.len()
             + self.consumers.len()
+    }
+
+    /// The number of elements of `kind` (1 for [`crate::Kind::Network`], 0 for [`crate::Kind::Fluid`]).
+    #[must_use]
+    pub fn count(&self, kind: crate::Kind) -> usize {
+        use crate::Kind;
+        match kind {
+            Kind::Network => 1,
+            Kind::Junction => self.junctions.len(),
+            Kind::Pipe => self.pipes.len(),
+            Kind::Valve => self.valves.len(),
+            Kind::Pump => self.pumps.len(),
+            Kind::Plant => self.plants.len(),
+            Kind::Feed => self.feeds.len(),
+            Kind::Sink => self.sinks.len(),
+            Kind::Source => self.sources.len(),
+            Kind::Consumer => self.consumers.len(),
+            Kind::Fluid => 0,
+        }
     }
 
     /// Whether the network has no junctions and no elements.

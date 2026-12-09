@@ -1,6 +1,6 @@
 +++
 title = "Methods"
-description = "How pipegrid computes pressures, mass flows and temperatures, with the sources."
+description = "How pipegrid computes pressures, mass flows and temperatures of heat and gas networks, with the sources."
 weight = 30
 +++
 
@@ -11,10 +11,17 @@ A solve has four steps:
    with a fixed pressure (a feed or a plant) is solved; a part without one is unsupplied,
    which is an error only if something in it draws or delivers water.
 3. **Coupling.** Fluid properties and consumer flows from the current temperatures, then
-   pressures and flows, then temperatures, until no temperature changes by more than the
-   tolerance.
+   pressures and flows, then temperatures, until every temperature is within the tolerance
+   (0.1 mK by default) of the fixed point. The distance is bounded from the last two
+   changes: with contraction ratio r between them, by the last change times r/(1 − r)
+   (the a posteriori estimate of Banach's fixed-point theorem; Kreyszig 1978, §5.1), so a
+   slowly contracting loop does not stop early on small steps.
 4. **Checks.** Temperatures in the fluid's range, absolute pressures above zero, every
    consumer's supply above its return temperature.
+
+A gas network has no temperature stage: its coupling updates the compressibility and the
+mean pressures until the pressures are within the pressure tolerance of the fixed point
+(see [Gas](#gas)).
 
 Every loop has an iteration limit. Reaching it is an error that names the stage, the
 iteration and the residual; a result is never a best effort.
@@ -36,7 +43,10 @@ case (Elhay & Simpson 2011). Minor losses add ζ·ρv²/2.
 ## Pressures and flows
 
 Each branch (pipe, open valve, pump) obeys `R(ṁ) + ρg(z_to − z_from) = p_from − p_to`,
-each junction the mass balance. pipegrid solves this with the **Global Gradient Algorithm**
+each junction the mass balance. Pressures are gauge pressures relative to the atmosphere at
+each junction's height above sea level, by the ISO 2533 standard atmosphere (101 325 Pa at
+sea level, 12.0 Pa less per metre near it); between two heights the air column is
+subtracted from the liquid's. pipegrid solves this with the **Global Gradient Algorithm**
 (Todini & Pilati 1988; Todini & Rossman 2013): Newton's method with the flows eliminated,
 one sparse symmetric positive definite system per iteration.
 
@@ -55,7 +65,8 @@ one sparse symmetric positive definite system per iteration.
 
 Sparse matrices are ordered by approximate minimum degree (Amestoy, Davis & Duff 1996) and
 factorised by left-looking LU (Gilbert & Peierls 1988), the combination KLU uses (Davis &
-Palamadai Natarajan 2010), with the ordering computed once per solve.
+Palamadai Natarajan 2010), with the ordering computed once per solve, and once per batch
+while the network's structure stays the same.
 
 ## Temperatures
 
@@ -72,10 +83,41 @@ For fixed flows, temperatures follow from one sparse linear system:
 - **Stagnant water.** A junction nothing flows into has, in steady state, reached its
   surroundings: it takes the mean ambient temperature of its pipes.
 
+## Batches
+
+A [batch](@/docs/time-series.md) solves the scenarios in fixed blocks of 64, spread over the
+cores. The first scenario of a block starts cold; each further one starts from the flows
+and temperatures of the scenario before (a warm start, as in extended-period simulation;
+Rossman 2000, ch. 12) when the same branches are active, and reuses the scenario before's
+matrix structure and ordering when it is built from the same inputs. A warm start that
+fails is retried cold; after a failed scenario the next starts cold. The blocks fix where
+every scenario starts, so the results do not depend on the number of threads, bit for bit.
+
 ## Water
 
 Density, viscosity and heat capacity of liquid water from 0 °C to 150 °C follow Popiel &
 Wojtkowiak (1998). A temperature outside that range is an error, never an extrapolation.
+
+## Gas
+
+Gas flows isothermally at the network's ground temperature. With the compressibility Z
+taken at a pipe's mean pressure, the momentum balance integrates to
+`p_from² − p_to² = (λL/D + ζ)·ṁ|ṁ|/(2A²ρ*)` with `ρ* = M/(2ZRT)` (Osiadacz 1987, ch. 2;
+Menon 2005, ch. 2): the liquid law in the squared absolute pressure, with ρ* in place of ρ.
+The global gradient algorithm, its line search and its convexity carry over unchanged. The
+mean pressure is `p_m = ⅔(p₁ + p₂ − p₁p₂/(p₁ + p₂))`, the weight of the gas column
+`2·p_m·ρ_m·g·Δz`, the first order of `dP/dz = −2pρg`. A fixed-point loop updates Z, p_m and
+ρ_m from the pressures, bounded like the temperature coupling; the hydraulic tolerance in
+squared pressure is 2·p_min times the pressure tolerance, so that every pressure is resolved
+to it.
+
+The compressibility of a real gas is the virial equation truncated after the second
+coefficient, `Z = 1 + B·p/(RT)`, with B from Abbott's correlation
+`B·p_c/(R·T_c) = 0.083 − 0.422/T_r^1.6 + ω·(0.139 − 0.172/T_r^4.2)` (Smith, Van Ness &
+Abbott 2005, §3.7), valid to 30 bar. Hydrogen uses the quantum-corrected effective critical
+constants of Gunn, Chueh & Prausnitz (1966). Against the NIST reference equations, Z is
+within 0.1 % for methane and 0.4 % for hydrogen from 1 to 31 bar at 0 to 30 °C. See
+[Gas networks](@/docs/gas.md).
 
 ## Sources
 
@@ -100,11 +142,25 @@ Wojtkowiak (1998). A temperature outside that range is an error, never an extrap
 - Frederiksen, S. & Werner, S. (2013). District Heating and Cooling. Studentlitteratur.
 - Gilbert, J.R. & Peierls, T. (1988). Sparse partial pivoting in time proportional to
   arithmetic operations. SIAM J. Sci. Stat. Comput. 9(5):862–874.
+- Gunn, R.D., Chueh, P.L. & Prausnitz, J.M. (1966). Prediction of thermodynamic properties of
+  dense gas mixtures containing one or more of the quantum gases. AIChE Journal
+  12(5):937–941. doi:10.1002/aic.690120518
+- ISO 2533:1975. Standard Atmosphere. International Organization for Standardization.
+- Kreyszig, E. (1978). Introductory Functional Analysis with Applications. Wiley. §5.1,
+  Banach fixed point theorem.
+- Lemmon, E.W., McLinden, M.O. & Friend, D.G. Thermophysical Properties of Fluid Systems.
+  NIST Chemistry WebBook, NIST Standard Reference Database 69.
+- Menon, E.S. (2005). Gas Pipeline Hydraulics. CRC Press. Ch. 2.
+- Osiadacz, A.J. (1987). Simulation and Analysis of Gas Networks. Spon. Ch. 2.
 - Popiel, C.O. & Wojtkowiak, J. (1998). Simple formulas for thermophysical properties of
   liquid water for heat transfer calculations (from 0 °C to 150 °C). Heat Transfer
   Engineering 19(3):87–101. doi:10.1080/01457639808939929
+- Rossman, L.A. (2000). EPANET 2 Users Manual. EPA/600/R-00/057, U.S. Environmental
+  Protection Agency. Ch. 12, analysis algorithms.
 - Schiller, L. (1922). Untersuchungen über laminare und turbulente Strömung.
   Forschungsarbeiten auf dem Gebiete des Ingenieurwesens 248. VDI-Verlag.
+- Smith, J.M., Van Ness, H.C. & Abbott, M.M. (2005). Introduction to Chemical Engineering
+  Thermodynamics, 7th ed. McGraw-Hill. §3.7, generalized correlations for gases.
 - Todini, E. & Pilati, S. (1988). A gradient algorithm for the analysis of pipe networks. In
   Coulbeck & Orr (eds.), Computer Applications in Water Supply, Vol. 1, pp. 1–20.
 - Todini, E. & Rossman, L.A. (2013). Unified framework for deriving simultaneous equation

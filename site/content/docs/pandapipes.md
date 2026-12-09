@@ -39,15 +39,21 @@ junction that is out of service are out of service.
 
 A file that would give a different result if parts of it were ignored is refused, naming
 what is unsupported: another non-empty table that attaches to junctions (a compressor, a
-heat exchanger, a flow control), a non-empty `controller` table, a gas, a pipe with external
-heat. Tables that attach to nothing, such as substations, geodata and results, are ignored.
+heat exchanger, a flow control), a non-empty `controller` table, a pump in a gas network (a
+compressor), a pipe with external heat. Tables that attach to nothing, such as substations,
+geodata and results, are ignored.
+
+A gas keeps pandapipes' own model: its compressibility property, a constant or linear
+function of the absolute pressure, and its density property, the normal density, from which
+the molar mass follows. The junctions' temperature must be the same everywhere; it becomes
+the network's ground temperature. See [Gas networks](@/docs/gas.md).
 
 ## Where results differ
 
 | | pipegrid | pandapipes |
 |---|---|---|
 | Laminar flow | f = 64/Re below Re 2000, Colebrook from 2320, smooth blend between | the `colebrook` model applies Colebrook at every Reynolds number |
-| Hydrostatics | ρ·gₙ·Δz with standard gravity 9.80665 m/s² | 0.085 % lower |
+| Hydrostatics | ρ·gₙ·Δz with standard gravity 9.80665 m/s² | g = 9.81 m/s², 0.034 % higher |
 | Water | Popiel & Wojtkowiak (1998), 0–150 °C | interpolated tables |
 | Coupling | hydraulics and temperatures always iterate until they agree | depends on the mode; use `bidirectional` to compare |
 

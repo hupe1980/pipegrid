@@ -1,8 +1,60 @@
 # pipegrid
 
-Steady-state flow in district-heating and gas networks in pure Rust: pressures, mass flows and temperatures, radial and meshed.
+[![PyPI](https://img.shields.io/pypi/v/pipegrid)](https://pypi.org/project/pipegrid/)
+[![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](https://github.com/hupe1980/pipegrid#license)
 
-> **Reserved.** Version 0.0.1 holds the name; the first release brings Python bindings to the Rust crate [`pipegrid`](https://crates.io/crates/pipegrid).
+**Steady-state flow in district-heating and gas networks: pressures, mass flows and
+temperatures, radial and meshed.** The Python package of the Rust crate
+[`pipegrid`](https://crates.io/crates/pipegrid), with the same results bit for bit.
 
-- Documentation: https://hupe1980.github.io/pipegrid/
-- Source: https://github.com/hupe1980/pipegrid
+```sh
+pip install pipegrid  # Python 3.11+, wheels for Linux, macOS and Windows
+```
+
+```python
+import pipegrid
+
+net = pipegrid.Network()
+a, b = net.junctions(2)
+net.feed(a, pressure_bar=3, temperature_c=70)
+net.pipe(a, b, length_m=200, inner_diameter_mm=80)
+net.sink(b, mdot_kg_per_s=2)
+print(net.solve().junctions["p_bar"][b])  # 2.9525 bar
+```
+
+```python
+net = pipegrid.load("network.json")  # pipegrid JSON or a pandapipes file
+solution = net.solve()
+solution.pipes.to_pandas()  # one row per pipe: mdot_kg_per_s, v_m_per_s, dp_bar, t_out_c, ...
+solution.consumers["dp_bar"].min()  # NumPy arrays, units in the column names
+solution.summary["heat_loss_kw"]
+```
+
+```python
+import numpy as np
+
+hours = np.arange(8760)
+demand = 150 + 100 * np.cos(2 * np.pi * hours / 8760)  # kW, every consumer
+year = net.solve_batch({"consumers": {"heat_kw": demand}})  # a year of hours, every core
+year.consumers["dp_bar"].min(axis=0)  # the worst hour of every consumer
+year.summary["heat_loss_kw"].sum() / 1e3  # MWh lost in the year
+```
+
+```python
+gas = pipegrid.Network(fluid="methane")  # or "hydrogen", or your own gas
+a, b = gas.junctions(2)
+gas.feed(a, pressure_bar=0.05)
+gas.pipe(a, b, length_m=300, inner_diameter_mm=100)
+gas.sink(b, mdot_kg_per_s=0.01)
+gas.solve().pipes["vdot_norm_m3_per_h"]  # normal volume flow
+```
+
+NumPy is the only dependency; pandas and polars are optional. A network that cannot be
+loaded or solved raises a `pipegrid.Error` subclass (`InvalidNetworkError`,
+`NotConvergedError`, …) that lists every problem with the element, the field and the fix.
+
+**[Documentation](https://hupe1980.github.io/pipegrid/docs/python/)**
+
+## License
+
+Licensed under either of Apache License, Version 2.0 or MIT license at your option.

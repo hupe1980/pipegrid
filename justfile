@@ -5,7 +5,7 @@ export RUSTFLAGS := "-D warnings"
 default: ci
 
 # Everything CI gates on, runnable locally (site aside).
-ci: test lint wasm deny
+ci: test lint wasm deny python
 
 # Check the tools the recipes need.
 doctor:
@@ -39,7 +39,7 @@ wasm:
 
 # The solve of the 2,559-junction Schutterwald network, timed (release build).
 speed:
-    cargo test --locked --release --test oracle schutterwald_is_fast -- --nocapture
+    cargo test --locked --release --test oracle schutterwald_ -- --nocapture
 
 # Rewrite the pandapipes fixtures in tests/data/oracle (needs uv; runs outside the crate).
 oracle:
@@ -48,6 +48,10 @@ oracle:
 # pandapipes on the networks `just speed` times (needs uv).
 speed-pandapipes:
     uv run --project oracle python oracle/speed.py
+
+# The Python package: build in place, ruff, mypy --strict, stubtest, pytest (needs uv).
+python:
+    tools/python-check.sh
 
 # Licences, advisories, sources (deny.toml).
 deny:

@@ -1,15 +1,15 @@
 [package]
 name = "pipegrid"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 rust-version = "1.85"
-description = "Steady-state flow in district-heating networks in pure Rust: pressures, mass flows and temperatures, radial and meshed"
+description = "Steady-state flow in district-heating and gas networks in pure Rust: pressures, mass flows and temperatures, radial and meshed"
 documentation = "https://docs.rs/pipegrid"
 homepage = "https://hupe1980.github.io/pipegrid/"
 repository = "https://github.com/hupe1980/pipegrid"
 readme = "README.md"
 license = "MIT OR Apache-2.0"
-keywords = ["district-heating", "heat-network", "hydraulics", "pipe-network", "energy"]
+keywords = ["district-heating", "gas-network", "hydraulics", "pipe-network", "energy"]
 categories = ["science", "simulation", "mathematics"]
 include = ["/src", "/examples", "/README.md", "/CHANGELOG.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
 
@@ -45,3 +45,10 @@ many_single_char_names = "allow"
 too_many_lines = "allow"
 module_name_repetitions = "allow"
 must_use_candidate = "allow"
+
+# The workspace root is the crate; `python` is the Python package, not published to crates.io.
+[workspace]
+members = ["python"]
+
+[workspace.package]
+version = "0.2.0"

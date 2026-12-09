@@ -7,9 +7,16 @@
 //! bar over m³/h. Supported tables: `junction`, `pipe`, `valve`, `pump`, `ext_grid` (types
 //! `p` and `pt`), `sink`, `source`, `heat_consumer`, `circ_pump_pressure`, `circ_pump_mass`.
 //! Another table that attaches to junctions and is not empty, a non-empty `controller` table,
-//! a gas, or a pipe with external heat is refused by name; tables that attach to nothing (a
-//! list of substations, geodata, results) are ignored. Python's `NaN` and `Infinity` tokens
-//! are read as missing values.
+//! or a pipe with external heat is refused by name; tables that attach to nothing (a list of
+//! substations, geodata, results) are ignored. Python's `NaN` and `Infinity` tokens are read
+//! as missing values.
+//!
+//! A gas fluid becomes a [`Fluid::linear_gas`]: pandapipes' compressibility property is a
+//! constant or linear function of the absolute pressure in bar, and its density property the
+//! normal density, from which the molar mass follows as `M = ρ_n·R·T_n/p_n` (so that the
+//! density is pandapipes' `ρ_n·(p/p_n)·(T_n/T)/Z`). The viscosity is taken at the junctions'
+//! temperature, which must be the same everywhere and becomes the network's ground
+//! temperature. Pumps (compressors) in a gas network are refused.
 //!
 //! Conversions: pipe heat transfer `u_w_per_m2k` refers to the inner surface, so the heat
 //! loss per metre is `u·π·d`; a source carries no temperature and enters at its junction's;
@@ -19,8 +26,8 @@
 //! Where results differ from pandapipes' by design (the test suite measures it): pipegrid
 //! uses Hagen–Poiseuille for laminar flow where pandapipes' Colebrook model applies Colebrook
 //! at every Reynolds number, which changes flow splits in meshes with laminar pipes; and
-//! pipegrid's hydrostatic term ρ·gₙ·Δz with standard gravity comes out 0.085 % above
-//! pandapipes'.
+//! pipegrid's hydrostatic term ρ·gₙ·Δz with standard gravity comes out 0.034 % below
+//! pandapipes', which takes g = 9.81 m/s².
 #![deny(clippy::indexing_slicing)]
 
 use std::collections::HashMap;
@@ -253,10 +260,20 @@ impl Network {
         let count: usize = frames.values().map(Frame::len).sum();
         limits.check_elements(count)?;
 
-        let fluid = fluid(obj.get("fluid"))?;
+        let (fluid, ground) = fluid(obj.get("fluid"), frames.get("junction"))?;
+        if fluid.is_gas() {
+            if let Some(t) = frames.get("pump").filter(|t| t.len() > 0) {
+                return Err(Error::Unsupported {
+                    what: format!(
+                        "pandapipes table \"pump\" ({} rows) in a gas network: pipegrid does not model compressors",
+                        t.len()
+                    ),
+                });
+            }
+        }
         let pumps_std = obj.get("std_types").and_then(|s| s.get("pump"));
         let mut problems = Vec::new();
-        let net = build(fluid, &frames, pumps_std, &mut problems)?;
+        let net = build(fluid, ground, &frames, pumps_std, &mut problems)?;
         if let Err(Error::Invalid(more)) = crate::validate::validate(&net) {
             problems.extend(more);
         }
@@ -264,17 +281,33 @@ impl Network {
     }
 }
 
-fn fluid(v: Option<&Value>) -> Result<Fluid, Error> {
-    let Some(v) = v else { return Ok(Fluid::water()) };
+/// The junctions' fluid temperature, if it is the same at every junction that gives one
+/// (pandapipes' default 293.15 K if none does); an error naming the spread otherwise.
+fn ground_temperature(junctions: Option<&Frame>) -> Result<Kelvin, Error> {
+    let t: Vec<f64> = junctions
+        .map(|f| (0..f.len()).map(|r| f.num(r, "tfluid_k")).filter(|v| v.is_finite()).collect())
+        .unwrap_or_default();
+    let (lo, hi) = t.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), &v| (a.min(v), b.max(v)));
+    if t.is_empty() {
+        Ok(Kelvin(293.15))
+    } else if hi - lo <= 1e-9 * hi {
+        Ok(Kelvin(lo))
+    } else {
+        Err(Error::Unsupported {
+            what: format!(
+                "junction temperatures tfluid_k from {lo} K to {hi} K: pipegrid's gas flows at one ground temperature"
+            ),
+        })
+    }
+}
+
+/// The fluid, and for a gas the ground temperature it flows at.
+fn fluid(v: Option<&Value>, junctions: Option<&Frame>) -> Result<(Fluid, Kelvin), Error> {
+    let Some(v) = v else { return Ok((Fluid::water(), Kelvin(f64::NAN))) };
     let f = inner(v)?;
     let name = f.get("name").and_then(Value::as_str).unwrap_or("pandapipes fluid").to_owned();
-    if f.get("is_gas").and_then(Value::as_bool) == Some(true)
-        || f.get("fluid_type").and_then(Value::as_str) == Some("gas")
-    {
-        return Err(Error::Unsupported {
-            what: format!("gas fluid \"{name}\": pipegrid solves liquid networks"),
-        });
-    }
+    let gas = f.get("is_gas").and_then(Value::as_bool) == Some(true)
+        || f.get("fluid_type").and_then(Value::as_str) == Some("gas");
     let props = f.get("all_properties").ok_or_else(|| parse_err("fluid without properties"))?;
     let prop = |key: &str| -> Result<Property, Error> {
         let p = props.get(key).ok_or_else(|| parse_err(format!("fluid without {key}")))?;
@@ -294,19 +327,40 @@ fn fluid(v: Option<&Value>) -> Result<Fluid, Error> {
             other => Err(Error::Unsupported { what: format!("fluid property {key} of type \"{other}\"") }),
         }
     };
-    Ok(Fluid::custom(&name, prop("density")?, prop("viscosity")?, prop("heat_capacity")?))
+    if gas {
+        let ground = ground_temperature(junctions)?;
+        // pandapipes' density property of a gas is its normal density (at 0 °C, 1.01325 bar).
+        let (tn, pn) = crate::fluid::NORMAL;
+        let rho_n = prop("density")?.value_at(tn.0);
+        let mu = prop("viscosity")?.value_at(ground.0);
+        // Z = offset + slope·p with p absolute in bar.
+        let (z0, slope) = match prop("compressibility")? {
+            Property::Constant(z) => (z, 0.0),
+            Property::Linear { intercept, slope } => (intercept, slope / PA_PER_BAR),
+            Property::Table(_) => {
+                return Err(Error::Unsupported {
+                    what: "a tabulated gas compressibility (pipegrid takes a constant or linear one)".into(),
+                });
+            }
+        };
+        let m = rho_n * crate::fluid::R * tn.0 / pn.0;
+        return Ok((Fluid::linear_gas(&name, m, mu, z0, slope), ground));
+    }
+    Ok((Fluid::custom(&name, prop("density")?, prop("viscosity")?, prop("heat_capacity")?), Kelvin(f64::NAN)))
 }
 
 #[allow(clippy::too_many_lines)]
 fn build(
     fluid: Fluid,
+    ground: Kelvin,
     frames: &HashMap<&str, Frame>,
     pumps_std: Option<&Value>,
     problems: &mut Vec<Problem>,
 ) -> Result<Network, Error> {
+    let gas = fluid.is_gas();
     let mut net = Network::with_fluid(fluid);
-    // pandapipes' default ambient temperature.
-    net.ambient = Kelvin(293.15);
+    // pandapipes' default ambient temperature; a gas flows at its junctions' temperature.
+    net.ambient = if gas { ground } else { Kelvin(293.15) };
     let empty = Frame { index: Vec::new(), columns: HashMap::new(), rows: Vec::new() };
     let table = |name: &str| frames.get(name).unwrap_or(&empty);
 
@@ -364,8 +418,12 @@ fn build(
             length: Metres(t.num(r, "length_km") * 1e3),
             diameter: Metres(d),
             roughness: Metres(t.num(r, "k_mm") * 1e-3),
-            heat_loss: WattsPerMetreKelvin(if u.is_finite() { u * core::f64::consts::PI * d } else { 0.0 }),
-            ambient: ta.is_finite().then_some(Kelvin(ta)),
+            heat_loss: WattsPerMetreKelvin(if u.is_finite() && !gas {
+                u * core::f64::consts::PI * d
+            } else {
+                0.0
+            }),
+            ambient: (ta.is_finite() && !gas).then_some(Kelvin(ta)),
             loss_coefficient: zero_if_nan(t.num(r, "loss_coefficient")),
             in_service: t.flag(r, "in_service") && alive(&live, &[from, to]),
             name,
@@ -459,7 +517,7 @@ fn build(
         net.feeds.push(Feed {
             junction: j,
             pressure: Pascals(t.num(r, "p_bar") * PA_PER_BAR),
-            temperature: Kelvin(tk),
+            temperature: (!gas).then_some(Kelvin(tk)),
             in_service: t.flag(r, "in_service") && alive(&live, &[j]),
             name,
         });

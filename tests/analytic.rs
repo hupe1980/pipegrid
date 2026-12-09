@@ -3,6 +3,7 @@
 use std::f64::consts::PI;
 
 use pipegrid::prelude::*;
+use pipegrid::units::atmosphere;
 
 const RHO: f64 = 1000.0;
 const MU: f64 = 1e-3;
@@ -129,7 +130,9 @@ fn hydrostatics_without_flow() {
     net.add(Feed::new(a, bar(2.0), celsius(20.0)));
     net.add(Pipe::new(a, b, m(100.0), m(0.1)));
     let sol = net.solve().unwrap();
-    assert!(close(sol.pressure(b).unwrap().0, bar(2.0).0 + RHO * G * 30.0, 1e-12));
+    // Gauge pressure: the water column less the air column between the two heights.
+    let air = atmosphere(m(-30.0)).0 - atmosphere(m(0.0)).0;
+    assert!(close(sol.pressure(b).unwrap().0, bar(2.0).0 + RHO * G * 30.0 - air, 1e-12));
 }
 
 #[test]
@@ -146,7 +149,8 @@ fn ideal_valve_carries_flow_without_pressure_drop() {
     let r = sol.valve(v).unwrap();
     assert!(close(r.mass_flow.0, 6.0, 1e-12));
     let rise = sol.pressure(c).unwrap().0 - sol.pressure(b).unwrap().0;
-    assert!(close(rise, RHO * G * 10.0, 1e-9), "{rise}");
+    let air = atmosphere(m(-10.0)).0 - atmosphere(m(0.0)).0;
+    assert!(close(rise, RHO * G * 10.0 - air, 1e-9), "{rise}");
 }
 
 #[test]

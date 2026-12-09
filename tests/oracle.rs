@@ -3,9 +3,9 @@
 //! oracle/generate.py (`just oracle`).
 //!
 //! Against pandapipes, per junction and pipe:
-//! - pressure within 1 mbar plus 0.15 % of the hydrostatic head ρ·g·|Δz| to the nearest
-//!   fixed pressure: pandapipes' hydrostatic term comes out 0.085 % below ρ·gₙ·Δz with the
-//!   standard gravity gₙ = 9.80665 m/s² that pipegrid uses;
+//! - pressure within 1 mbar plus 0.04 % of the hydrostatic head ρ·g·|Δz| to the nearest
+//!   fixed pressure: pandapipes takes g = 9.81 m/s², 0.034 % above the standard gravity
+//!   gₙ = 9.80665 m/s² that pipegrid uses;
 //! - temperature within 0.05 K;
 //! - mass flow within 0.1 % of the largest flow, unless a pipe flows laminar: pandapipes'
 //!   Colebrook model applies Colebrook at every Reynolds number, pipegrid Hagen–Poiseuille
@@ -30,6 +30,9 @@ struct Case {
     reference: Value,
 }
 
+/// Gas examples with a pump (a compressor), which pipegrid refuses.
+const COMPRESSORS: [&str; 2] = ["gas_strand_pump_stanet", "gas_versatility_stanet"];
+
 fn load(path: &Path) -> Case {
     let v: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
     let net = Network::from_pandapipes_json(v["network"].as_str().unwrap())
@@ -49,9 +52,10 @@ fn cases() -> Vec<Case> {
         .unwrap()
         .map(|e| e.unwrap().path())
         .filter(|p| p.extension().is_some_and(|e| e == "json"))
+        .filter(|p| !COMPRESSORS.iter().any(|c| p.file_stem().is_some_and(|s| s == *c)))
         .collect();
     paths.sort();
-    assert!(paths.len() >= 40, "oracle fixtures missing: run `just oracle`");
+    assert!(paths.len() >= 50, "oracle fixtures missing: run `just oracle`");
     paths.iter().map(|p| load(p)).collect()
 }
 
@@ -64,7 +68,7 @@ fn worst(ours: &[Option<f64>], theirs: &[Option<f64>]) -> f64 {
     ours.iter().zip(theirs).filter_map(|(a, b)| Some((a.as_ref()? - b.as_ref()?).abs())).fold(0.0, f64::max)
 }
 
-/// 1 mbar plus 0.15 % of the hydrostatic head to the nearest fixed pressure, in bar.
+/// 1 mbar plus 0.04 % of the hydrostatic head to the nearest fixed pressure, in bar.
 fn pressure_tolerance(net: &Network) -> Vec<f64> {
     let fixed: Vec<f64> = net
         .feeds
@@ -77,7 +81,7 @@ fn pressure_tolerance(net: &Network) -> Vec<f64> {
         .iter()
         .map(|j| {
             let dz = fixed.iter().map(|z| (j.elevation.0 - z).abs()).fold(f64::INFINITY, f64::min);
-            1e-3 + 1.5e-3 * 1000.0 * 9.81 * if dz.is_finite() { dz } else { 0.0 } / 1e5
+            1e-3 + 4e-4 * 1000.0 * 9.81 * if dz.is_finite() { dz } else { 0.0 } / 1e5
         })
         .collect()
 }
@@ -161,12 +165,43 @@ fn agrees_with_pandapipes_and_references() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+/// pandapipes' gas examples with a pump are refused, naming the pump table.
+#[test]
+fn gas_compressors_are_refused() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/oracle");
+    for name in COMPRESSORS {
+        let v: Value =
+            serde_json::from_str(&std::fs::read_to_string(dir.join(format!("{name}.json"))).unwrap())
+                .unwrap();
+        let e = Network::from_pandapipes_json(v["network"].as_str().unwrap()).unwrap_err();
+        assert!(
+            matches!(e, pipegrid::Error::Unsupported { ref what } if what.contains("\"pump\"")),
+            "{name}: {e}"
+        );
+    }
+}
+
+/// A gas flows at one ground temperature: junction temperatures that differ are refused.
+#[test]
+fn gas_with_differing_junction_temperatures_is_refused() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/oracle");
+    let v: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("gas_one_pipe2_stanet.json")).unwrap())
+            .unwrap();
+    let mut net: Value = serde_json::from_str(v["network"].as_str().unwrap()).unwrap();
+    let frame = &mut net["_object"]["junction"]["_object"];
+    let text = frame.as_str().unwrap().replacen("283.149999999999977", "290.15", 1);
+    *frame = Value::String(text);
+    let e = Network::from_pandapipes_json(&net.to_string()).unwrap_err();
+    assert!(matches!(e, pipegrid::Error::Unsupported { ref what } if what.contains("tfluid_k")), "{e}");
+}
+
 /// The 2,559-junction Schutterwald network solves in well under 100 ms (release builds).
 #[test]
 #[cfg_attr(debug_assertions, ignore = "timed in release builds: cargo test --release")]
 fn schutterwald_is_fast() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/oracle");
-    for name in ["schutterwald_water", "schutterwald_heat_stanet"] {
+    for name in ["schutterwald_water", "schutterwald_heat_stanet", "schutterwald_gas"] {
         let c = load(&dir.join(format!("{name}.json")));
         let _ = c.net.solve().unwrap();
         let start = Instant::now();
@@ -188,8 +223,65 @@ fn schutterwald_heat_couples_in_few_iterations() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/oracle");
     let c = load(&dir.join("schutterwald_heat_stanet.json"));
     let report = c.net.solve().unwrap().report().clone();
-    assert!(report.coupling_iterations <= 6, "{:?}", report.temperature_changes);
-    for w in report.temperature_changes.windows(2).skip(1) {
-        assert!(w[1] < w[0], "{:?}", report.temperature_changes);
+    assert!(report.coupling_iterations <= 6, "{:?}", report.coupling_changes);
+    for w in report.coupling_changes.windows(2).skip(1) {
+        assert!(w[1] < w[0], "{:?}", report.coupling_changes);
     }
+}
+
+/// A year of quarter-hours (35,040 scenarios) on Schutterwald with a heat-demand profile
+/// (seasonal and daily swing around each consumer's design demand) and a supply temperature
+/// that follows the season. On one thread, the batch
+/// (warm starts, reused systems) against the same scenarios solved one by one from cold.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "timed in release builds: cargo test --release")]
+fn schutterwald_year_is_fast() {
+    use pipegrid::{Batch, Kind, Options};
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/oracle");
+    let net = load(&dir.join("schutterwald_heat_stanet.json")).net;
+    let design: Vec<f64> = net.consumers.iter().map(|c| c.demand.0 / 1e3).collect();
+    let ids: Vec<usize> = (0..design.len()).collect();
+    let supply_c = net.plants[0].supply_temperature.0 - 273.15;
+    let year = |scenarios: usize| {
+        let season = |k: usize| 0.55 + 0.45 * (2.0 * std::f64::consts::PI * (k / 96) as f64 / 365.0).cos();
+        let values: Vec<f64> = (0..scenarios)
+            .flat_map(|k| {
+                let hour = (k % 96) as f64 / 4.0;
+                let daily = 1.0 + 0.25 * (2.0 * std::f64::consts::PI * (hour - 7.0) / 24.0).cos();
+                design.iter().map(move |d| d * (season(k) * daily).max(0.05))
+            })
+            .collect();
+        let supply: Vec<f64> = (0..scenarios).map(|k| supply_c - 10.0 * (1.0 - season(k))).collect();
+        Batch::new(scenarios).set(Kind::Consumer, "heat_kw", &ids, values).set(
+            Kind::Plant,
+            "supply_c",
+            &[0],
+            supply,
+        )
+    };
+
+    let batch = year(35_040);
+    let start = Instant::now();
+    let solved = net.solve_batch(&batch, &Options::default()).unwrap();
+    let s = start.elapsed().as_secs_f64();
+    assert_eq!(solved.failed(), 0);
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    println!("a year of quarter-hours: {s:.2} s on {threads} threads");
+    assert!(s < 10.0, "{s:.2} s");
+
+    let part = year(2_000).threads(1);
+    let start = Instant::now();
+    let _ = net.solve_batch(&part, &Options::default()).unwrap();
+    let warm = start.elapsed().as_secs_f64();
+    let start = Instant::now();
+    for k in 0..part.len() {
+        let _ = part.network(&net, k).unwrap().solve().unwrap();
+    }
+    let cold = start.elapsed().as_secs_f64();
+    println!(
+        "one thread, 2,000 scenarios: {warm:.2} s as a batch, {cold:.2} s one by one ({:.2}×)",
+        cold / warm
+    );
+    // Measured 1.45×; the margin absorbs timing noise.
+    assert!(cold >= 1.3 * warm, "batch {warm:.2} s vs one by one {cold:.2} s");
 }

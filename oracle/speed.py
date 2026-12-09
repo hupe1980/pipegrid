@@ -9,7 +9,7 @@ import time
 import warnings
 
 import pandapipes as pp
-from pandapipes.networks import schutterwald, schutterwald_heat
+from pandapipes.networks import schutterwald, schutterwald_gas, schutterwald_heat
 
 warnings.filterwarnings("ignore")
 
@@ -38,3 +38,4 @@ if __name__ == "__main__":
     print(f"pandapipes {pp.__version__}")
     print(f"schutterwald_water: {median_ms(water, 'hydraulics'):.1f} ms")
     print(f"schutterwald_heat_stanet: {median_ms(schutterwald_heat, 'bidirectional'):.1f} ms")
+    print(f"schutterwald_gas: {median_ms(schutterwald_gas, 'hydraulics'):.1f} ms")

@@ -1,8 +1,9 @@
-//! Bounds on untrusted input, checked before parsing (bytes) and before building (elements).
+//! Bounds on untrusted input, checked before parsing (bytes), before building (elements) and
+//! before solving a batch (scenarios).
 
 use crate::error::Error;
 
-/// Limits on the size of a network file.
+/// Limits on the size of a network file and of a batch.
 ///
 /// The defaults suit trusted files. Solve time grows with how densely a network is meshed,
 /// not only with its size, so a service that solves networks from untrusted users should
@@ -13,11 +14,13 @@ pub struct Limits {
     pub bytes: u64,
     /// The largest number of junctions and elements together (default 10 million).
     pub elements: u64,
+    /// The largest number of scenarios of a batch (default 1 million).
+    pub scenarios: u64,
 }
 
 impl Default for Limits {
     fn default() -> Limits {
-        Limits { bytes: 256 * 1024 * 1024, elements: 10_000_000 }
+        Limits { bytes: 256 * 1024 * 1024, elements: 10_000_000, scenarios: 1_000_000 }
     }
 }
 
@@ -34,6 +37,14 @@ impl Limits {
         let actual = count as u64;
         if actual > self.elements {
             return Err(Error::Limit { what: "elements", limit: self.elements, actual });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_scenarios(&self, count: usize) -> Result<(), Error> {
+        let actual = count as u64;
+        if actual > self.scenarios {
+            return Err(Error::Limit { what: "scenarios", limit: self.scenarios, actual });
         }
         Ok(())
     }

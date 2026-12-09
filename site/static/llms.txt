@@ -1,20 +1,24 @@
 # pipegrid
 
-> Steady-state flow in district-heating networks in pure Rust: pressures, mass flows, velocities, temperatures, heat losses and consumer differential pressures for radial and meshed networks. Reads pandapipes JSON. Converged within a stated tolerance, or an error naming the element, stage, iteration and residual. Builds for WebAssembly. MIT OR Apache-2.0.
+> Steady-state flow in district-heating and gas networks in Rust and Python: pressures, mass flows, velocities, temperatures, heat losses and consumer differential pressures for radial and meshed heat networks; pressures and normal volume flows of methane, hydrogen and natural-gas networks with real-gas compressibility; one steady state or a year of hours in one call. Reads pandapipes JSON (heat and gas). Converged within a stated tolerance, or an error naming the element, stage, iteration and residual. Builds for WebAssembly. MIT OR Apache-2.0.
 
-Install: `cargo add pipegrid` (Rust 1.85+).
+Install: `cargo add pipegrid` (Rust 1.85+) or `pip install pipegrid` (Python 3.11+, NumPy; results bit for bit equal to the crate's).
 
 ## Docs
 
 - [Getting started](https://hupe1980.github.io/pipegrid/docs/getting-started/): build or load a network, solve it, read results and errors
 - [The model](https://hupe1980.github.io/pipegrid/docs/model/): elements, units, pipegrid JSON format, result table columns
-- [Methods](https://hupe1980.github.io/pipegrid/docs/methods/): Global Gradient Algorithm, Colebrook–White (Clamond), exponential heat loss, enthalpy mixing, water properties; with citations
-- [Verification](https://hupe1980.github.io/pipegrid/docs/verification/): agreement with pandapipes, OpenModelica and STANET on 43 networks; speed
+- [Time series](https://hupe1980.github.io/pipegrid/docs/time-series/): solve_batch with profiles per field (heat demand, supply temperature, in_service, ...), results as scenario × element arrays, failures per scenario, thread-count independent
+- [Gas networks](https://hupe1980.github.io/pipegrid/docs/gas/): Fluid::methane/hydrogen/ideal_gas/real_gas/linear_gas, Feed::gas, isothermal p² law, virial compressibility vs NIST, vdot_norm_m3_per_h columns, errors, pandapipes gas files
+- [Methods](https://hupe1980.github.io/pipegrid/docs/methods/): Global Gradient Algorithm, Colebrook–White (Clamond), exponential heat loss, enthalpy mixing, water properties, gas law and compressibility, standard atmosphere; with citations
+- [Verification](https://hupe1980.github.io/pipegrid/docs/verification/): agreement with pandapipes, OpenModelica and STANET on 54 networks (heat, water, gas), NIST compressibilities; speed
 - [From pandapipes](https://hupe1980.github.io/pipegrid/docs/pandapipes/): which tables are read, where results differ and why
+- [Python](https://hupe1980.github.io/pipegrid/docs/python/): Network builder with unit-named keywords, load/loads/from_pandapipes, tables as NumPy arrays, pandas, polars, exception classes
 - [Scope](https://hupe1980.github.io/pipegrid/docs/scope/): what it computes and what it leaves to other tools
 
 ## Links
 
 - Crate: https://crates.io/crates/pipegrid
+- Python package: https://pypi.org/project/pipegrid/
 - API reference: https://docs.rs/pipegrid
 - Source: https://github.com/hupe1980/pipegrid

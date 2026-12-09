@@ -1,0 +1,505 @@
+//! The native module `pipegrid._native`: the crate behind a typed Python layer.
+//!
+//! Elements arrive as pipegrid JSON objects and go through the crate's own reader
+//! ([`pipegrid::Network::add_json`]), so fields, defaults and units have one implementation.
+//! Tables cross as little-endian bytes that the Python layer wraps with `numpy.frombuffer`.
+//! Parsing and solving run with the GIL released.
+#![forbid(unsafe_code)]
+
+use pipegrid::prelude::{KelvinDelta, Pascals};
+use pipegrid::{
+    Batch, BatchSolution as RsBatchSolution, ElementRef, Error as RsError, Kind, Limits,
+    Network as RsNetwork, Options, Solution as RsSolution, Summary, Values,
+};
+use pyo3::exceptions::PyValueError;
+use pyo3::prelude::*;
+use pyo3::types::{PyBytes, PyDict, PyList};
+
+pyo3::create_exception!(pipegrid, Error, PyValueError, "A network that cannot be loaded or solved.");
+pyo3::create_exception!(
+    pipegrid,
+    ParseError,
+    Error,
+    "The input is not well-formed: JSON syntax, a wrong type, a missing or unknown field."
+);
+pyo3::create_exception!(
+    pipegrid,
+    LimitError,
+    Error,
+    "The input is larger than a size limit (`max_bytes`, `max_elements`)."
+);
+pyo3::create_exception!(
+    pipegrid,
+    UnsupportedError,
+    Error,
+    "The input uses something pipegrid does not model."
+);
+pyo3::create_exception!(
+    pipegrid,
+    InvalidNetworkError,
+    Error,
+    "The network has problems; `problems` lists all of them."
+);
+pyo3::create_exception!(
+    pipegrid,
+    NotConvergedError,
+    Error,
+    "A stage of the solve did not reach its tolerance."
+);
+pyo3::create_exception!(
+    pipegrid,
+    UnsuppliedError,
+    Error,
+    "Parts of the network carry demand but have no feed or plant."
+);
+pyo3::create_exception!(pipegrid, InfeasibleError, Error, "The network cannot work as specified.");
+
+fn kind(name: &str) -> PyResult<Kind> {
+    Ok(match name {
+        "junction" => Kind::Junction,
+        "pipe" => Kind::Pipe,
+        "valve" => Kind::Valve,
+        "pump" => Kind::Pump,
+        "plant" => Kind::Plant,
+        "feed" => Kind::Feed,
+        "sink" => Kind::Sink,
+        "source" => Kind::Source,
+        "consumer" => Kind::Consumer,
+        other => return Err(PyValueError::new_err(format!("no element kind {other:?}"))),
+    })
+}
+
+fn table_kind(name: &str) -> PyResult<Kind> {
+    pipegrid::TABLE_KINDS.into_iter().find(|k| table_name(*k) == name).ok_or_else(|| {
+        let names: Vec<&str> = pipegrid::TABLE_KINDS.into_iter().map(table_name).collect();
+        PyValueError::new_err(format!("no table {name:?}; use one of {}", names.join(", ")))
+    })
+}
+
+/// A table name, or `network` for the network's own fields.
+fn profile_kind(name: &str) -> PyResult<Kind> {
+    if name == "network" { Ok(Kind::Network) } else { table_kind(name) }
+}
+
+const fn table_name(k: Kind) -> &'static str {
+    match k {
+        Kind::Junction => "junctions",
+        Kind::Pipe => "pipes",
+        Kind::Valve => "valves",
+        Kind::Pump => "pumps",
+        Kind::Plant => "plants",
+        Kind::Feed => "feeds",
+        Kind::Sink => "sinks",
+        Kind::Source => "sources",
+        _ => "consumers",
+    }
+}
+
+fn element<'py>(py: Python<'py>, e: &ElementRef) -> PyResult<Bound<'py, PyDict>> {
+    let d = PyDict::new(py);
+    d.set_item("element", e.kind.as_str())?;
+    d.set_item("index", e.index)?;
+    d.set_item("name", e.name.as_deref())?;
+    Ok(d)
+}
+
+fn attributes(py: Python<'_>, value: &Bound<'_, PyAny>, e: &RsError) -> PyResult<()> {
+    value.setattr("kind", e.kind())?;
+    let problems = PyList::empty(py);
+    for p in e.problems() {
+        let d = element(py, &p.element)?;
+        d.set_item("field", p.field)?;
+        d.set_item("rule", &p.rule)?;
+        d.set_item("fix", &p.fix)?;
+        problems.append(d)?;
+    }
+    value.setattr("problems", problems)?;
+    match e {
+        RsError::Limit { what, limit, actual } => {
+            value.setattr("what", *what)?;
+            value.setattr("limit", *limit)?;
+            value.setattr("actual", *actual)?;
+        }
+        RsError::NotConverged(nc) => {
+            value.setattr("stage", nc.stage.as_str())?;
+            value.setattr("iterations", nc.iterations)?;
+            value.setattr("residual", nc.residual)?;
+            value.setattr("tolerance", nc.tolerance)?;
+            value.setattr("unit", nc.unit)?;
+            let worst = nc.worst.as_ref().map(|w| element(py, w)).transpose()?;
+            value.setattr("worst", worst)?;
+        }
+        RsError::Unsupplied { junctions, demand_kg_per_s } => {
+            value.setattr("junctions", junctions.iter().map(|j| j.index).collect::<Vec<_>>())?;
+            value.setattr("demand_kg_per_s", *demand_kg_per_s)?;
+        }
+        RsError::Infeasible { element: at, fix, .. } => {
+            value.setattr("element", element(py, at)?)?;
+            value.setattr("fix", fix)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Convert a crate error into the `pipegrid.Error` subclass of its kind, with its details as
+/// attributes.
+fn to_py(py: Python<'_>, e: &RsError) -> PyErr {
+    let message = e.to_string();
+    let err = match e {
+        RsError::Parse { .. } => ParseError::new_err(message),
+        RsError::Limit { .. } => LimitError::new_err(message),
+        RsError::Unsupported { .. } => UnsupportedError::new_err(message),
+        RsError::Invalid(_) => InvalidNetworkError::new_err(message),
+        RsError::NotConverged(_) => NotConvergedError::new_err(message),
+        RsError::Unsupplied { .. } => UnsuppliedError::new_err(message),
+        RsError::Infeasible { .. } => InfeasibleError::new_err(message),
+        _ => Error::new_err(message),
+    };
+    match attributes(py, err.value(py).as_any(), e) {
+        Ok(()) => err,
+        Err(other) => other,
+    }
+}
+
+fn options(
+    pressure_tolerance_pa: Option<f64>,
+    temperature_tolerance_k: Option<f64>,
+    max_iterations: Option<u32>,
+    max_coupling_iterations: Option<u32>,
+) -> Options {
+    let d = Options::default();
+    Options {
+        pressure_tolerance: pressure_tolerance_pa.map_or(d.pressure_tolerance, Pascals),
+        temperature_tolerance: temperature_tolerance_k.map_or(d.temperature_tolerance, KelvinDelta),
+        max_iterations: max_iterations.unwrap_or(d.max_iterations),
+        max_coupling_iterations: max_coupling_iterations.unwrap_or(d.max_coupling_iterations),
+    }
+}
+
+fn f64_bytes<'py>(py: Python<'py>, values: impl IntoIterator<Item = f64>) -> Bound<'py, PyBytes> {
+    PyBytes::new(py, &values.into_iter().flat_map(f64::to_le_bytes).collect::<Vec<u8>>())
+}
+
+fn i64_bytes<'py>(py: Python<'py>, values: impl IntoIterator<Item = i64>) -> Bound<'py, PyBytes> {
+    PyBytes::new(py, &values.into_iter().flat_map(i64::to_le_bytes).collect::<Vec<u8>>())
+}
+
+/// An element id as a table value; -1 for none.
+fn id(i: Option<usize>) -> i64 {
+    i.and_then(|i| i64::try_from(i).ok()).unwrap_or(-1)
+}
+
+/// A profile as it crosses: (kind, field, ids or `None` for every element, scenario-major
+/// little-endian f64 values).
+type RawProfile = (String, String, Option<Vec<usize>>, Vec<u8>);
+
+fn limits(max_bytes: Option<u64>, max_elements: Option<u64>) -> Limits {
+    let d = Limits::default();
+    Limits { bytes: max_bytes.unwrap_or(d.bytes), elements: max_elements.unwrap_or(d.elements), ..d }
+}
+
+#[pymodule]
+mod _native {
+    use super::*;
+
+    #[pymodule_init]
+    fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
+        let py = m.py();
+        m.add("__version__", env!("CARGO_PKG_VERSION"))?;
+        m.add("Error", py.get_type::<Error>())?;
+        m.add("ParseError", py.get_type::<ParseError>())?;
+        m.add("LimitError", py.get_type::<LimitError>())?;
+        m.add("UnsupportedError", py.get_type::<UnsupportedError>())?;
+        m.add("InvalidNetworkError", py.get_type::<InvalidNetworkError>())?;
+        m.add("NotConvergedError", py.get_type::<NotConvergedError>())?;
+        m.add("UnsuppliedError", py.get_type::<UnsuppliedError>())?;
+        m.add("InfeasibleError", py.get_type::<InfeasibleError>())?;
+        let d = Limits::default();
+        m.add("MAX_BYTES", d.bytes)?;
+        m.add("MAX_ELEMENTS", d.elements)
+    }
+
+    /// A network being built or loaded.
+    #[pyclass(module = "pipegrid._native")]
+    struct Network(RsNetwork);
+
+    #[pymethods]
+    impl Network {
+        /// A network from pipegrid JSON text.
+        #[staticmethod]
+        #[pyo3(signature = (text, max_bytes=None, max_elements=None))]
+        fn from_json(
+            py: Python<'_>,
+            text: &str,
+            max_bytes: Option<u64>,
+            max_elements: Option<u64>,
+        ) -> PyResult<Network> {
+            let l = limits(max_bytes, max_elements);
+            py.detach(|| RsNetwork::from_json_with(text, &l)).map(Network).map_err(|e| to_py(py, &e))
+        }
+
+        /// A network from pandapipes JSON text.
+        #[staticmethod]
+        #[pyo3(signature = (text, max_bytes=None, max_elements=None))]
+        fn from_pandapipes_json(
+            py: Python<'_>,
+            text: &str,
+            max_bytes: Option<u64>,
+            max_elements: Option<u64>,
+        ) -> PyResult<Network> {
+            let l = limits(max_bytes, max_elements);
+            py.detach(|| RsNetwork::from_pandapipes_json_with(text, &l))
+                .map(Network)
+                .map_err(|e| to_py(py, &e))
+        }
+
+        /// Add one element given as a pipegrid JSON object; returns its id.
+        fn add(&mut self, py: Python<'_>, kind_name: &str, element: &str) -> PyResult<usize> {
+            let k = kind(kind_name)?;
+            self.0.add_json(k, element).map_err(|e| to_py(py, &e))
+        }
+
+        /// The network as pipegrid JSON.
+        fn to_json(&self) -> String {
+            self.0.to_json()
+        }
+
+        fn __len__(&self) -> usize {
+            self.0.len()
+        }
+
+        /// The number of elements of a table's kind (1 for `network`).
+        fn count(&self, kind_name: &str) -> PyResult<usize> {
+            Ok(self.0.count(profile_kind(kind_name)?))
+        }
+
+        /// Solve `scenarios` variants of the network. A profile is (kind, field, ids or `None`
+        /// for every element, scenario-major little-endian f64 values).
+        #[pyo3(signature = (scenarios, profiles, keep=None, threads=None, max_scenarios=None, pressure_tolerance_pa=None, temperature_tolerance_k=None, max_iterations=None, max_coupling_iterations=None))]
+        #[allow(clippy::too_many_arguments)]
+        fn solve_batch(
+            &self,
+            py: Python<'_>,
+            scenarios: usize,
+            profiles: Vec<RawProfile>,
+            keep: Option<Vec<String>>,
+            threads: Option<usize>,
+            max_scenarios: Option<u64>,
+            pressure_tolerance_pa: Option<f64>,
+            temperature_tolerance_k: Option<f64>,
+            max_iterations: Option<u32>,
+            max_coupling_iterations: Option<u32>,
+        ) -> PyResult<BatchSolution> {
+            let mut batch = Batch::new(scenarios);
+            for (kind_name, field, ids, bytes) in profiles {
+                let k = profile_kind(&kind_name)?;
+                let ids = ids.unwrap_or_else(|| (0..self.0.count(k)).collect());
+                if bytes.len() % 8 != 0 {
+                    return Err(PyValueError::new_err("profile values must be float64 bytes"));
+                }
+                let values = bytes
+                    .chunks_exact(8)
+                    .map(|c| f64::from_le_bytes(c.try_into().unwrap_or([0; 8])))
+                    .collect();
+                batch = batch.set(k, &field, &ids, values);
+            }
+            if let Some(keep) = keep {
+                let kinds = keep.iter().map(|n| table_kind(n)).collect::<PyResult<Vec<_>>>()?;
+                batch = batch.keep(&kinds);
+            }
+            if let Some(n) = threads {
+                batch = batch.threads(n);
+            }
+            if let Some(n) = max_scenarios {
+                batch = batch.limits(Limits { scenarios: n, ..Limits::default() });
+            }
+            let o = options(
+                pressure_tolerance_pa,
+                temperature_tolerance_k,
+                max_iterations,
+                max_coupling_iterations,
+            );
+            let net = &self.0;
+            py.detach(|| net.solve_batch(&batch, &o)).map(BatchSolution).map_err(|e| to_py(py, &e))
+        }
+
+        /// Solve; `None` keeps the crate's default.
+        #[pyo3(signature = (pressure_tolerance_pa=None, temperature_tolerance_k=None, max_iterations=None, max_coupling_iterations=None))]
+        fn solve(
+            &self,
+            py: Python<'_>,
+            pressure_tolerance_pa: Option<f64>,
+            temperature_tolerance_k: Option<f64>,
+            max_iterations: Option<u32>,
+            max_coupling_iterations: Option<u32>,
+        ) -> PyResult<Solution> {
+            let o = options(
+                pressure_tolerance_pa,
+                temperature_tolerance_k,
+                max_iterations,
+                max_coupling_iterations,
+            );
+            let net = &self.0;
+            py.detach(|| net.solve_with(&o)).map(Solution).map_err(|e| to_py(py, &e))
+        }
+    }
+
+    /// A converged steady state.
+    #[pyclass(module = "pipegrid._native", frozen)]
+    struct Solution(RsSolution);
+
+    #[pymethods]
+    impl Solution {
+        /// One table as (column, dtype, payload) triples: bytes for numbers and flags, a list
+        /// for text.
+        fn table<'py>(
+            &self,
+            py: Python<'py>,
+            name: &str,
+        ) -> PyResult<Vec<(&'static str, &'static str, Bound<'py, PyAny>)>> {
+            let t = py.detach(|| table_kind(name).map(|k| self.0.table(k)))?;
+            t.columns
+                .iter()
+                .map(|c| {
+                    let (dtype, payload) = match &c.values {
+                        Values::F64(v) => (
+                            "f8",
+                            PyBytes::new(py, &v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())
+                                .into_any(),
+                        ),
+                        Values::I64(v) => (
+                            "i8",
+                            PyBytes::new(py, &v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())
+                                .into_any(),
+                        ),
+                        Values::Bool(v) => (
+                            "bool",
+                            PyBytes::new(py, &v.iter().map(|x| u8::from(*x)).collect::<Vec<u8>>()).into_any(),
+                        ),
+                        Values::Text(v) => {
+                            ("str", PyList::new(py, v.iter().map(Option::as_deref))?.into_any())
+                        }
+                    };
+                    Ok((c.name, dtype, payload))
+                })
+                .collect()
+        }
+
+        /// The planner's summary, units in the keys.
+        fn summary<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+            let s = self.0.summary();
+            let d = PyDict::new(py);
+            d.set_item("plant_heat_kw", s.plant_heat.kw())?;
+            d.set_item("consumer_heat_kw", s.consumer_heat.kw())?;
+            d.set_item("heat_loss_kw", s.heat_loss.kw())?;
+            d.set_item("pump_power_kw", s.pump_power.kw())?;
+            d.set_item("worst_consumer", s.worst_consumer.map(|(id, _)| id.index()))?;
+            d.set_item("worst_consumer_dp_bar", s.worst_consumer.map(|(_, p)| p.bar()))?;
+            d.set_item("max_velocity_pipe", s.max_velocity.map(|(id, _)| id.index()))?;
+            d.set_item("max_velocity_m_per_s", s.max_velocity.map(|(_, v)| v.0))?;
+            d.set_item("min_pressure_junction", s.min_pressure.map(|(id, _)| id.index()))?;
+            d.set_item("min_pressure_bar", s.min_pressure.map(|(_, p)| p.bar()))?;
+            Ok(d)
+        }
+
+        /// How the solution was computed.
+        fn report<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
+            let r = self.0.report();
+            let d = PyDict::new(py);
+            d.set_item("version", r.version)?;
+            d.set_item("method", r.method)?;
+            d.set_item("pressure_tolerance_pa", r.pressure_tolerance)?;
+            d.set_item("temperature_tolerance_k", r.temperature_tolerance)?;
+            d.set_item("coupling_iterations", r.coupling_iterations)?;
+            d.set_item("hydraulic_iterations", r.hydraulic_iterations)?;
+            d.set_item("residuals_pa", r.residuals.clone())?;
+            d.set_item("coupling_changes", r.coupling_changes.clone())?;
+            Ok(d)
+        }
+    }
+
+    /// The solutions of a batch, scenario by scenario.
+    #[pyclass(module = "pipegrid._native", frozen)]
+    struct BatchSolution(RsBatchSolution);
+
+    #[pymethods]
+    impl BatchSolution {
+        fn __len__(&self) -> usize {
+            self.0.len()
+        }
+
+        /// One byte per scenario: 1 solved, 0 failed.
+        fn ok<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+            PyBytes::new(py, &(0..self.0.len()).map(|k| u8::from(self.0.ok(k))).collect::<Vec<u8>>())
+        }
+
+        /// The failed scenarios with their exceptions.
+        fn errors(&self, py: Python<'_>) -> Vec<(usize, PyErr)> {
+            (0..self.0.len()).filter_map(|k| self.0.error(k).map(|e| (k, to_py(py, e)))).collect()
+        }
+
+        /// The summary of every scenario as (column, dtype, bytes); NaN and -1 where a scenario
+        /// failed or a value does not exist.
+        fn summary<'py>(&self, py: Python<'py>) -> Vec<(&'static str, &'static str, Bound<'py, PyBytes>)> {
+            let n = self.0.len();
+            let s: Vec<Option<&Summary>> = (0..n).map(|k| self.0.summary(k)).collect();
+            let f = |g: &dyn Fn(&Summary) -> Option<f64>| {
+                f64_bytes(py, s.iter().map(|x| x.and_then(g).unwrap_or(f64::NAN)))
+            };
+            let i =
+                |g: &dyn Fn(&Summary) -> Option<usize>| i64_bytes(py, s.iter().map(|x| id(x.and_then(g))));
+            let iterations = |g: &dyn Fn(&pipegrid::Scenario) -> u32| {
+                i64_bytes(
+                    py,
+                    (0..n).map(|k| match self.0.scenario(k) {
+                        Some(Ok(sc)) => i64::from(g(sc)),
+                        _ => 0,
+                    }),
+                )
+            };
+            vec![
+                ("plant_heat_kw", "f8", f(&|s| Some(s.plant_heat.kw()))),
+                ("consumer_heat_kw", "f8", f(&|s| Some(s.consumer_heat.kw()))),
+                ("heat_loss_kw", "f8", f(&|s| Some(s.heat_loss.kw()))),
+                ("pump_power_kw", "f8", f(&|s| Some(s.pump_power.kw()))),
+                ("worst_consumer", "i8", i(&|s| s.worst_consumer.map(|(c, _)| c.index()))),
+                ("worst_consumer_dp_bar", "f8", f(&|s| s.worst_consumer.map(|(_, p)| p.bar()))),
+                ("max_velocity_pipe", "i8", i(&|s| s.max_velocity.map(|(p, _)| p.index()))),
+                ("max_velocity_m_per_s", "f8", f(&|s| s.max_velocity.map(|(_, v)| v.0))),
+                ("min_pressure_junction", "i8", i(&|s| s.min_pressure.map(|(j, _)| j.index()))),
+                ("min_pressure_bar", "f8", f(&|s| s.min_pressure.map(|(_, p)| p.bar()))),
+                ("hydraulic_iterations", "i8", iterations(&|sc| sc.hydraulic_iterations)),
+                ("coupling_iterations", "i8", iterations(&|sc| sc.coupling_iterations)),
+            ]
+        }
+
+        /// The names of the kept tables.
+        fn kept(&self) -> Vec<&'static str> {
+            self.0.tables().iter().map(|t| t.name).collect()
+        }
+
+        /// A kept table as (rows, [(column, bytes)]), each column scenario-major; `None` if
+        /// the table was not kept.
+        #[allow(clippy::type_complexity)]
+        fn table<'py>(
+            &self,
+            py: Python<'py>,
+            name: &str,
+        ) -> PyResult<Option<(usize, Vec<(&'static str, Bound<'py, PyBytes>)>)>> {
+            let k = table_kind(name)?;
+            Ok(self.0.table(k).map(|t| {
+                (
+                    t.rows,
+                    t.columns.iter().map(|c| (c.name, f64_bytes(py, c.values.iter().copied()))).collect(),
+                )
+            }))
+        }
+
+        /// Scenario `k` solved again on its own, with every table.
+        fn solution(&self, py: Python<'_>, k: usize) -> PyResult<Solution> {
+            let b = &self.0;
+            py.detach(|| b.solution(k)).map(Solution).map_err(|e| to_py(py, &e))
+        }
+    }
+}

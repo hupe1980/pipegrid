@@ -7,8 +7,9 @@
 //! tables the same quantities are plain numbers whose name carries the unit (`p_bar`, `t_c`,
 //! `mdot_kg_per_s`).
 //!
-//! Pressures are **gauge** pressures (relative to the atmosphere, 101 325 Pa), as in
-//! district-heating and pandapipes practice.
+//! Pressures are **gauge** pressures, relative to the atmosphere at the junction's height above
+//! sea level ([`atmosphere`]: 101 325 Pa at sea level), as in district-heating, gas and
+//! pandapipes practice.
 
 use core::fmt;
 use core::ops::{Add, Neg, Sub};
@@ -109,8 +110,17 @@ unit!(
 pub(crate) const ZERO_CELSIUS: f64 = 273.15;
 /// Pascals per bar.
 pub(crate) const PA_PER_BAR: f64 = 1e5;
-/// Standard atmosphere in pascals: the reference of gauge pressures.
+/// Standard atmosphere at sea level in pascals.
 pub(crate) const ATMOSPHERE: f64 = 101_325.0;
+
+/// The pressure of the ISO 2533 standard atmosphere at `elevation` metres above sea level, Pa:
+/// the reference of gauge pressures. In the troposphere, `p = p₀·(1 − L·z/T₀)^(g·M/(R·L))`
+/// with `p₀` = 101 325 Pa, `T₀` = 288.15 K, lapse rate `L` = 0.0065 K/m and exponent 5.25588
+/// (ISO 2533:1975, Standard Atmosphere). Air at sea level weighs 12.0 Pa per metre.
+#[must_use]
+pub fn atmosphere(elevation: Metres) -> Pascals {
+    Pascals(ATMOSPHERE * (1.0 - 0.0065 / 288.15 * elevation.0).powf(5.255_88))
+}
 
 /// Pascals.
 #[must_use]

@@ -36,24 +36,27 @@ pub(crate) struct System {
     pub row: Vec<Option<usize>>,
     pattern: Pattern,
     entries: usize,
-    /// (row, column) → entry position, for the possible couplings (both directions of every
-    /// branch, consumer inlet → outlet).
-    lookup: std::collections::HashMap<(usize, usize), usize>,
+    /// (row, column, entry position) of the possible couplings (both directions of every
+    /// branch, consumer inlet → outlet), sorted for binary search.
+    lookup: Vec<(usize, usize, usize)>,
 }
 
 impl System {
     pub(crate) fn new(row: Vec<Option<usize>>, couplings: &[(usize, usize)]) -> Result<System, Singular> {
         let n = row.iter().flatten().count();
+        let mut off: Vec<(usize, usize)> = couplings
+            .iter()
+            .filter_map(|&(down, up)| {
+                Some((row.get(down).copied().flatten()?, row.get(up).copied().flatten()?))
+            })
+            .filter(|(rd, ru)| rd != ru)
+            .collect();
+        off.sort_unstable();
+        off.dedup();
+        let lookup: Vec<(usize, usize, usize)> =
+            off.iter().enumerate().map(|(k, &(rd, ru))| (rd, ru, n + k)).collect();
         let mut entries: Vec<(usize, usize)> = (0..n).map(|i| (i, i)).collect();
-        let mut lookup = std::collections::HashMap::new();
-        for &(down, up) in couplings {
-            if let (Some(rd), Some(ru)) = (row.get(down).copied().flatten(), row.get(up).copied().flatten()) {
-                if rd != ru && !lookup.contains_key(&(rd, ru)) {
-                    lookup.insert((rd, ru), entries.len());
-                    entries.push((rd, ru));
-                }
-            }
-        }
+        entries.extend(off);
         let pattern = Pattern::new(n, &entries)?;
         Ok(System { row, pattern, entries: entries.len(), lookup })
     }
@@ -134,7 +137,12 @@ pub(crate) fn solve(
         let w = tr.mass * c0 * tr.a / x;
         if rd == ru {
             add(&mut values, rd, -w);
-        } else if let Some(&k) = sys.lookup.get(&(rd, ru)) {
+        } else if let Some(&(_, _, k)) = sys
+            .lookup
+            .binary_search_by_key(&(rd, ru), |&(a, b, _)| (a, b))
+            .ok()
+            .and_then(|i| sys.lookup.get(i))
+        {
             add(&mut values, k, -w);
         }
         add(&mut rhs, rd, tr.mass * (h0 - c0 * t0 + c0 * tr.b) / x);

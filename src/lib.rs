@@ -1,5 +1,5 @@
-//! Steady-state flow in district-heating networks in pure Rust: pressures, mass flows and
-//! temperatures, radial and meshed.
+//! Steady-state flow in district-heating and gas networks in pure Rust: pressures, mass flows
+//! and temperatures, radial and meshed.
 //!
 //! Describe a network — junctions, pipes, valves, pumps, plants, feeds, sinks, sources and
 //! consumers — in code, in pipegrid JSON or from a pandapipes file, and solve it. The result
@@ -20,7 +20,20 @@
 //! # Ok::<(), pipegrid::Error>(())
 //! ```
 //!
-//! A heat network with a plant and consumers: see `examples/heat_ring.rs`.
+//! A heat network with a plant and consumers: see `examples/heat_ring.rs`. A gas network
+//! takes [`Fluid::methane`], [`Fluid::hydrogen`] or a gas of your own, and [`Feed::gas`].
+//!
+//! ```
+//! use pipegrid::prelude::*;
+//!
+//! let mut net = Network::with_fluid(Fluid::methane());
+//! let [a, b] = net.junctions();
+//! net.add(Feed::gas(a, bar(0.05)));
+//! net.add(Pipe::new(a, b, m(300.0), mm(100.0)));
+//! net.add(Sink::new(b, kg_per_s(0.01)));
+//! assert!(net.solve()?.pressure(b).unwrap().bar() < 0.05);
+//! # Ok::<(), pipegrid::Error>(())
+//! ```
 //!
 //! # How results are computed
 //!
@@ -33,12 +46,16 @@
 //!   and mass-weighted mixing, solved as one sparse linear system.
 //! - Water properties depend on temperature (Popiel & Wojtkowiak 1998); hydraulics and
 //!   temperatures alternate until they agree.
+//! - Gas: isothermal flow in the squared pressure (Osiadacz 1987; Menon 2005), real-gas
+//!   compressibility by the virial equation (Smith, Van Ness & Abbott 2005), checked against
+//!   NIST.
 //!
 //! The results are compared in the test suite with pandapipes and with the `OpenModelica` and
 //! STANET reference values that ship with pandapipes' example networks.
 #![forbid(unsafe_code)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
+mod batch;
 mod error;
 mod fluid;
 mod friction;
@@ -52,6 +69,7 @@ mod solve;
 pub mod units;
 mod validate;
 
+pub use batch::{BLOCK, Batch, BatchColumn, BatchSolution, BatchTable, Profile, Scenario};
 pub use error::{ElementRef, Error, Kind, NotConverged, Problem, Stage};
 pub use fluid::{Fluid, Property};
 pub use limits::Limits;
@@ -77,6 +95,10 @@ mod docs {
     struct Model;
     #[doc = include_str!("../site/content/docs/pandapipes.md")]
     struct Pandapipes;
+    #[doc = include_str!("../site/content/docs/time-series.md")]
+    struct TimeSeries;
+    #[doc = include_str!("../site/content/docs/gas.md")]
+    struct Gas;
 }
 
 /// Everything for building and solving a network: `use pipegrid::prelude::*;`.

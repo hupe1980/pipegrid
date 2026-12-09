@@ -26,17 +26,18 @@
 <section class="hero">
   <div class="wrap hero-grid">
     <div>
-      <p class="eyebrow">Open source · Rust · MIT or Apache-2.0</p>
-      <h1>Steady-state flow in <span class="hl">district-heating networks</span></h1>
+      <p class="eyebrow">Open source · Rust and Python · MIT or Apache-2.0</p>
+      <h1>Steady-state flow in <span class="hl">district-heating and gas networks</span></h1>
       <p class="lede">Pressures, mass flows, temperatures, heat losses and the differential
-        pressure at every consumer, for radial and meshed networks. Converged within a stated
-        tolerance, or an error that says what is wrong and where. Pure Rust, runs in the
-        browser, reads pandapipes files.</p>
+        pressure at every consumer of a heat network; pressures and normal volume flows of
+        methane, hydrogen and natural gas; radial and meshed. Converged within a stated
+        tolerance, or an error that says what is wrong and where. Pure Rust with a typed Python
+        package, runs in the browser, reads pandapipes files.</p>
       <div class="cta">
         <a class="btn btn-primary" href="{{ get_url(path='@/docs/getting-started.md') }}">Get started</a>
         <a class="btn" href="{{ config.extra.repository }}">View on GitHub</a>
       </div>
-      <p class="install"><code>cargo add pipegrid</code></p>
+      <p class="install"><code>cargo add pipegrid</code> <code>pip install pipegrid</code></p>
     </div>
     <div>{{ section.extra.example | markdown | safe }}</div>
   </div>

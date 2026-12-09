@@ -1,0 +1,116 @@
+from typing import Any, final
+
+__all__ = [
+    "MAX_BYTES",
+    "MAX_ELEMENTS",
+    "BatchSolution",
+    "Error",
+    "InfeasibleError",
+    "InvalidNetworkError",
+    "LimitError",
+    "Network",
+    "NotConvergedError",
+    "ParseError",
+    "Solution",
+    "UnsuppliedError",
+    "UnsupportedError",
+    "__version__",
+]
+
+__version__: str
+MAX_BYTES: int
+MAX_ELEMENTS: int
+
+class Error(ValueError):
+    """A network that cannot be loaded or solved."""
+
+    kind: str
+    problems: list[dict[str, Any]]
+
+class ParseError(Error):
+    """The input is not well-formed: JSON syntax, a wrong type, a missing or unknown field."""
+
+class LimitError(Error):
+    """The input is larger than a size limit (`max_bytes`, `max_elements`)."""
+
+    what: str
+    limit: int
+    actual: int
+
+class UnsupportedError(Error):
+    """The input uses something pipegrid does not model."""
+
+class InvalidNetworkError(Error):
+    """The network has problems; `problems` lists all of them."""
+
+class NotConvergedError(Error):
+    """A stage of the solve did not reach its tolerance."""
+
+    stage: str
+    iterations: int
+    residual: float
+    tolerance: float
+    unit: str
+    worst: dict[str, Any] | None
+
+class UnsuppliedError(Error):
+    """Parts of the network carry demand but have no feed or plant."""
+
+    junctions: list[int]
+    demand_kg_per_s: float
+
+class InfeasibleError(Error):
+    """The network cannot work as specified."""
+
+    element: dict[str, Any]
+    fix: str
+
+@final
+class Network:
+    @staticmethod
+    def from_json(
+        text: str, max_bytes: int | None = None, max_elements: int | None = None
+    ) -> Network: ...
+    @staticmethod
+    def from_pandapipes_json(
+        text: str, max_bytes: int | None = None, max_elements: int | None = None
+    ) -> Network: ...
+    def add(self, kind_name: str, element: str) -> int: ...
+    def to_json(self) -> str: ...
+    def __len__(self) -> int: ...
+    def count(self, kind_name: str) -> int: ...
+    def solve_batch(
+        self,
+        scenarios: int,
+        profiles: list[tuple[str, str, list[int] | None, bytes]],
+        keep: list[str] | None = None,
+        threads: int | None = None,
+        max_scenarios: int | None = None,
+        pressure_tolerance_pa: float | None = None,
+        temperature_tolerance_k: float | None = None,
+        max_iterations: int | None = None,
+        max_coupling_iterations: int | None = None,
+    ) -> BatchSolution: ...
+    def solve(
+        self,
+        pressure_tolerance_pa: float | None = None,
+        temperature_tolerance_k: float | None = None,
+        max_iterations: int | None = None,
+        max_coupling_iterations: int | None = None,
+    ) -> Solution: ...
+
+@final
+class Solution:
+    def table(self, name: str) -> list[tuple[str, str, Any]]: ...
+    def summary(self) -> dict[str, Any]: ...
+    def report(self) -> dict[str, Any]: ...
+
+@final
+class BatchSolution:
+    def __len__(self) -> int: ...
+    def ok(self) -> bytes: ...
+    def errors(self) -> list[tuple[int, Error]]: ...
+    def summary(self) -> list[tuple[str, str, bytes]]: ...
+    def kept(self) -> list[str]: ...
+    def table(self, name: str) -> tuple[int, list[tuple[str, bytes]]] | None: ...
+    def solution(self, k: int) -> Solution: ...

@@ -11,18 +11,23 @@ Every element can be named and taken out of service.
 
 | Element | Connects | Given | Defaults |
 |---|---|---|---|
-| Junction | | elevation | 0 m |
+| Junction | | elevation above sea level | 0 m |
 | Pipe | from → to | length (≥ 0), inner diameter | roughness 0.1 mm, heat loss 0 W/(m·K), ambient of the network (10 °C), loss coefficient ζ 0 |
 | Valve | from → to | diameter | ζ 0, open |
 | Pump | suction → discharge | lift as a quadratic in volume flow | |
 | Plant | inlet (return) → outlet (supply) | supply pressure, supply temperature, and a pressure lift or a mass flow | |
-| Feed | junction | pressure and temperature | |
+| Feed | junction | pressure, and for a liquid the temperature | |
 | Sink | junction | mass flow drawn | |
 | Source | junction | mass flow fed in; optionally its temperature | enters at its junction's temperature |
 | Consumer | inlet (supply) → outlet (return) | heat demand, and a temperature drop, a return temperature or a mass flow | |
 
-An elevated junction is `net.add(Junction::at(m(12.0)))`; `net.ambient = celsius(8.0)` sets
-the temperature of the surroundings for pipes without their own.
+An elevated junction is `net.add(Junction::at(m(112.0)))`; `net.ambient = celsius(8.0)` sets
+the temperature of the surroundings for pipes without their own, and the temperature a gas
+flows at.
+
+A gas network has junctions, pipes (without heat loss), valves, feeds (`Feed::gas`), sinks
+and sources; plants, consumers and pumps belong to heat networks. See
+[Gas networks](@/docs/gas.md).
 
 A pipe of length 0 without loss coefficient and an open valve with ζ = 0 are ideal
 connections: their two junctions share one pressure, apart from the difference in elevation.
@@ -37,11 +42,16 @@ water.
 capacity depending on temperature. `Fluid::constant(ρ, μ, c_p)` and `Fluid::custom` take
 other liquids; each property is constant, linear in temperature or a table.
 
+`Fluid::methane()` and `Fluid::hydrogen()` are real gases; `Fluid::ideal_gas`,
+`Fluid::real_gas` (from critical constants) and `Fluid::linear_gas` (pandapipes' model) take
+other gases.
+
 ## Units
 
 In Rust, every quantity is a type: `Pascals`, `Kelvin`, `KelvinDelta`, `Metres`,
 `KilogramsPerSecond`, `Watts` and so on, made with `bar(…)`, `celsius(…)`, `k(…)`, `m(…)`,
-`mm(…)`, `kg_per_s(…)`, `kw(…)`, `w_per_mk(…)`. Pressures are gauge pressures.
+`mm(…)`, `kg_per_s(…)`, `kw(…)`, `w_per_mk(…)`. Pressures are gauge pressures, relative to
+the standard atmosphere at the junction's height (`units::atmosphere`).
 
 In JSON and in the result tables the unit is part of the field name: `pressure_bar`,
 `supply_c`, `inner_diameter_mm`, `heat_kw`, `mdot_kg_per_s`.
@@ -66,9 +76,13 @@ In JSON and in the result tables the unit is part of the field name: `pressure_b
 
 - Junctions are referred to by their position in `junctions`.
 - Unknown fields are refused, so a misspelt field is an error, not a silent default.
-- `fluid` is `"water"` or an object with `density_kg_per_m3`, `viscosity_pa_s` and
-  `heat_capacity_j_per_kgk`, each a number, `{"linear_k": [value at 0 K, change per K]}` or
-  `{"table_c": [[°C, value], …]}`.
+- `fluid` is `"water"`, `"methane"`, `"hydrogen"`, a liquid object with
+  `density_kg_per_m3`, `viscosity_pa_s` and `heat_capacity_j_per_kgk`, each a number,
+  `{"linear_k": [value at 0 K, change per K]}` or `{"table_c": [[°C, value], …]}`, or a gas
+  object with `molar_mass_g_per_mol` and `viscosity_pa_s`, plus either
+  `critical_temperature_k`, `critical_pressure_bar` and `acentric_factor` (real gas) or
+  `compressibility_linear_bar: [z0, slope]`, or neither (ideal gas).
+- A feed's `temperature_c` is required for a liquid and left out for a gas.
 - A pump's `lift_bar` is `[a0, a1, a2]`: lift in bar for a volume flow `V` in m³/h,
   `a0 + a1·V + a2·V²`.
 - A plant has exactly one of `lift_bar` and `mdot_kg_per_s`; a consumer exactly one of
@@ -97,8 +111,12 @@ element out of service, a junction without supply).
 `t_in_c` and `t_out_c` are where the water enters and leaves; `dp_bar` is `p_from − p_to`
 for pipes and valves and the differential pressure available across a consumer.
 
+A gas network's tables leave out the heat columns (`t_in_c`, `t_out_c`, `heat_loss_kw`, and
+`t_c` of feeds, sinks and sources) and add `vdot_norm_m3_per_h`, the flow as volume at 0 °C
+and 1.01325 bar, after `mdot_kg_per_s` in pipes, feeds, sinks and sources.
+
 ## Options
 
 `net.solve_with(&Options { .. })` changes the tolerances and iteration limits. The defaults
 need no tuning: 1 mPa for pressures and mass balance, 0.1 mK for temperatures, 100 hydraulic
-and 100 coupling iterations.
+and 100 coupling iterations. A gas network's coupling converges on the pressure tolerance.

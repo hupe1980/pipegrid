@@ -1,0 +1,815 @@
+"""Steady-state flow in district-heating and gas networks, backed by the Rust crate ``pipegrid``.
+
+    >>> import pipegrid
+    >>> net = pipegrid.Network()
+    >>> a, b = net.junctions(2)
+    >>> net.feed(a, pressure_bar=3, temperature_c=70)
+    0
+    >>> net.pipe(a, b, length_m=200, inner_diameter_mm=80)
+    0
+    >>> net.sink(b, mdot_kg_per_s=2)
+    0
+    >>> round(float(net.solve().junctions["p_bar"][b]), 4)
+    2.9525
+
+Keyword arguments are named as in pipegrid JSON, with the unit in the name; an argument left
+out takes the crate's default. Networks also load from pipegrid or pandapipes JSON
+(:func:`load`, :func:`loads`) or from a pandapipes object (:func:`from_pandapipes`). Results
+are :class:`Table` objects of read-only NumPy arrays. Every failure is a :class:`Error`
+subclass that says what is wrong, where, and how to fix it.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import os
+from collections.abc import Iterator, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, TypedDict, cast
+
+import numpy as np
+import numpy.typing as npt
+
+from . import _native
+from ._native import (
+    Error,
+    InfeasibleError,
+    InvalidNetworkError,
+    LimitError,
+    NotConvergedError,
+    ParseError,
+    UnsuppliedError,
+    UnsupportedError,
+    __version__,
+)
+
+if TYPE_CHECKING:
+    import pandas
+    import polars
+
+__all__ = [
+    "BatchSolution",
+    "BatchTable",
+    "Error",
+    "InfeasibleError",
+    "InvalidNetworkError",
+    "LimitError",
+    "Network",
+    "NotConvergedError",
+    "ParseError",
+    "Report",
+    "Solution",
+    "Summary",
+    "Table",
+    "UnsuppliedError",
+    "UnsupportedError",
+    "__version__",
+    "from_pandapipes",
+    "load",
+    "loads",
+]
+
+_DTYPES = {"f8": "<f8", "i8": "<i8", "bool": "?"}
+_TABLES = (
+    "junctions",
+    "pipes",
+    "valves",
+    "pumps",
+    "plants",
+    "feeds",
+    "sinks",
+    "sources",
+    "consumers",
+)
+
+
+def _column(dtype: str, payload: Any) -> npt.NDArray[Any]:
+    if dtype == "str":
+        array = np.array(payload, dtype=object)
+        array.flags.writeable = False
+        return array
+    return np.frombuffer(payload, dtype=_DTYPES[dtype])
+
+
+class Table(Mapping[str, "npt.NDArray[Any]"]):
+    """Columns of read-only NumPy arrays, one row per element in id order.
+
+    Column names carry their unit (``p_bar``, ``mdot_kg_per_s``, ``t_c``); ``NaN`` marks a
+    value that does not exist, such as the pressure of an unsupplied junction.
+    """
+
+    def __init__(self, columns: dict[str, npt.NDArray[Any]]) -> None:
+        self._columns = columns
+
+    def __getitem__(self, name: str) -> npt.NDArray[Any]:
+        return self._columns[name]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._columns)
+
+    def __len__(self) -> int:
+        """Number of columns; ``rows`` is the number of rows."""
+        return len(self._columns)
+
+    @property
+    def rows(self) -> int:
+        """Number of rows."""
+        return len(next(iter(self._columns.values()), ()))
+
+    def __repr__(self) -> str:
+        return f"Table({self.rows} rows: {', '.join(self._columns)})"
+
+    def to_pandas(self) -> pandas.DataFrame:
+        """A pandas DataFrame (needs pandas)."""
+        import pandas
+
+        return pandas.DataFrame(dict(self._columns))
+
+    def to_polars(self) -> polars.DataFrame:
+        """A polars DataFrame (needs polars)."""
+        import polars
+
+        return polars.DataFrame(dict(self._columns))
+
+
+class Summary(TypedDict):
+    """The figures a planner looks at first; ids are ``None`` when there is no such element."""
+
+    plant_heat_kw: float
+    consumer_heat_kw: float
+    heat_loss_kw: float
+    pump_power_kw: float
+    worst_consumer: int | None
+    worst_consumer_dp_bar: float | None
+    max_velocity_pipe: int | None
+    max_velocity_m_per_s: float | None
+    min_pressure_junction: int | None
+    min_pressure_bar: float | None
+
+
+class Report(TypedDict):
+    """How a solution was computed."""
+
+    version: str
+    method: str
+    pressure_tolerance_pa: float
+    temperature_tolerance_k: float
+    coupling_iterations: int
+    hydraulic_iterations: int
+    residuals_pa: list[float]
+    coupling_changes: list[float]
+    """Largest change of every coupling iteration: K for a liquid, Pa for a gas."""
+
+
+class Solution:
+    """A converged steady state: one :class:`Table` per element kind, a summary, a report."""
+
+    def __init__(self, native: _native.Solution) -> None:
+        self._native = native
+        self._tables: dict[str, Table] = {}
+
+    def table(self, name: str) -> Table:
+        """The table ``junctions``, ``pipes``, ``valves``, ``pumps``, ``plants``, ``feeds``,
+        ``sinks``, ``sources`` or ``consumers``."""
+        if name not in self._tables:
+            columns = self._native.table(name)
+            self._tables[name] = Table({c: _column(dtype, data) for c, dtype, data in columns})
+        return self._tables[name]
+
+    def tables(self) -> dict[str, Table]:
+        """Every table by name."""
+        return {name: self.table(name) for name in _TABLES}
+
+    @property
+    def junctions(self) -> Table:
+        """Pressure ``p_bar`` and temperature ``t_c`` of every junction."""
+        return self.table("junctions")
+
+    @property
+    def pipes(self) -> Table:
+        """Mass flow, velocity, pressure drop, temperatures and heat loss of every pipe."""
+        return self.table("pipes")
+
+    @property
+    def valves(self) -> Table:
+        """Mass flow and pressure drop of every valve."""
+        return self.table("valves")
+
+    @property
+    def pumps(self) -> Table:
+        """Mass flow, lift and power of every pump."""
+        return self.table("pumps")
+
+    @property
+    def plants(self) -> Table:
+        """Mass flow, pressures, temperatures, heat and pump power of every plant."""
+        return self.table("plants")
+
+    @property
+    def feeds(self) -> Table:
+        """Mass flow delivered by every feed."""
+        return self.table("feeds")
+
+    @property
+    def sinks(self) -> Table:
+        """Every sink with the pressure and temperature at its junction."""
+        return self.table("sinks")
+
+    @property
+    def sources(self) -> Table:
+        """Every source with the pressure at its junction and its temperature."""
+        return self.table("sources")
+
+    @property
+    def consumers(self) -> Table:
+        """Mass flow, temperatures, differential pressure and heat of every consumer."""
+        return self.table("consumers")
+
+    @property
+    def summary(self) -> Summary:
+        """Plant heat, consumer heat, heat loss and pump power (kW); the worst consumer, the
+        fastest pipe and the lowest pressure with their ids."""
+        return cast(Summary, self._native.summary())
+
+    @property
+    def report(self) -> Report:
+        """Crate version, method, tolerances reached, iteration counts and residuals."""
+        return cast(Report, self._native.report())
+
+    def __repr__(self) -> str:
+        r = self.report
+        return (
+            f"Solution({r['hydraulic_iterations']} hydraulic and "
+            f"{r['coupling_iterations']} coupling iterations)"
+        )
+
+
+class BatchTable(Mapping[str, "npt.NDArray[np.float64]"]):
+    """The numeric columns of one table over a batch: read-only arrays of shape
+    ``(scenarios, rows)``, ``NaN`` where a scenario failed or a value does not exist."""
+
+    def __init__(
+        self, scenarios: int, rows: int, columns: dict[str, npt.NDArray[np.float64]]
+    ) -> None:
+        self._scenarios = scenarios
+        self._rows = rows
+        self._columns = columns
+
+    def __getitem__(self, name: str) -> npt.NDArray[np.float64]:
+        return self._columns[name]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._columns)
+
+    def __len__(self) -> int:
+        """Number of columns."""
+        return len(self._columns)
+
+    @property
+    def scenarios(self) -> int:
+        """Number of scenarios (the first dimension)."""
+        return self._scenarios
+
+    @property
+    def rows(self) -> int:
+        """Number of elements (the second dimension)."""
+        return self._rows
+
+    def scenario(self, k: int) -> Table:
+        """Scenario ``k`` as a :class:`Table`."""
+        return Table({name: column[k] for name, column in self._columns.items()})
+
+    def __repr__(self) -> str:
+        columns = ", ".join(self._columns)
+        return f"BatchTable({self._scenarios} scenarios, {self._rows} rows: {columns})"
+
+
+class BatchSolution:
+    """The solutions of a batch: the summary of every scenario, the kept tables as
+    ``(scenarios, rows)`` arrays, and the error of every failed scenario."""
+
+    def __init__(self, native: _native.BatchSolution) -> None:
+        self._native = native
+        self._tables: dict[str, BatchTable] = {}
+        self._kept = tuple(native.kept())
+        self._summary: Table | None = None
+
+    def __len__(self) -> int:
+        """Number of scenarios."""
+        return len(self._native)
+
+    @property
+    def ok(self) -> npt.NDArray[np.bool_]:
+        """Per scenario: whether it solved."""
+        return np.frombuffer(self._native.ok(), dtype="?")
+
+    @property
+    def failed(self) -> int:
+        """Number of failed scenarios."""
+        return int(len(self) - np.count_nonzero(self.ok))
+
+    @property
+    def errors(self) -> dict[int, Error]:
+        """The error of every failed scenario, by scenario."""
+        return dict(self._native.errors())
+
+    @property
+    def summary(self) -> Table:
+        """One row per scenario: the columns of :attr:`Solution.summary` plus the iteration
+        counts; ``NaN`` and ``-1`` where a scenario failed."""
+        if self._summary is None:
+            self._summary = Table(
+                {c: _column(dtype, data) for c, dtype, data in self._native.summary()}
+            )
+        return self._summary
+
+    def table(self, name: str) -> BatchTable:
+        """A kept table (see ``keep`` of :meth:`Network.solve_batch`)."""
+        if name not in self._tables:
+            got = self._native.table(name)
+            if got is None:
+                kept = ", ".join(self._kept) or "none"
+                raise KeyError(
+                    f"the table {name!r} was not kept (kept: {kept}); pass keep=(..., {name!r})"
+                )
+            rows, columns = got
+            n = len(self)
+            self._tables[name] = BatchTable(
+                n,
+                rows,
+                {c: np.frombuffer(data, dtype="<f8").reshape(n, rows) for c, data in columns},
+            )
+        return self._tables[name]
+
+    def tables(self) -> dict[str, BatchTable]:
+        """Every kept table by name."""
+        return {name: self.table(name) for name in self._kept}
+
+    @property
+    def junctions(self) -> BatchTable:
+        """The kept junction table."""
+        return self.table("junctions")
+
+    @property
+    def pipes(self) -> BatchTable:
+        """The kept pipe table."""
+        return self.table("pipes")
+
+    @property
+    def valves(self) -> BatchTable:
+        """The kept valve table."""
+        return self.table("valves")
+
+    @property
+    def pumps(self) -> BatchTable:
+        """The kept pump table."""
+        return self.table("pumps")
+
+    @property
+    def plants(self) -> BatchTable:
+        """The kept plant table."""
+        return self.table("plants")
+
+    @property
+    def feeds(self) -> BatchTable:
+        """The kept feed table."""
+        return self.table("feeds")
+
+    @property
+    def sinks(self) -> BatchTable:
+        """The kept sink table."""
+        return self.table("sinks")
+
+    @property
+    def sources(self) -> BatchTable:
+        """The kept source table."""
+        return self.table("sources")
+
+    @property
+    def consumers(self) -> BatchTable:
+        """The kept consumer table."""
+        return self.table("consumers")
+
+    def solution(self, k: int) -> Solution:
+        """Scenario ``k`` solved again on its own, with every table (equal to the batch's
+        values within the tolerances)."""
+        return Solution(self._native.solution(k))
+
+    def __repr__(self) -> str:
+        kept = ", ".join(self._kept) or "no tables"
+        return f"BatchSolution({len(self)} scenarios, {self.failed} failed; kept: {kept})"
+
+
+def _number(value: Any, kind: str, field: str) -> Any:
+    if isinstance(value, bool) or not isinstance(value, int | float | np.integer | np.floating):
+        return value
+    x = float(value) if isinstance(value, float | np.floating) else int(value)
+    if isinstance(x, float) and not math.isfinite(x):
+        error = InvalidNetworkError(
+            f"1 problem in the network:\n  - {kind}: `{field}` is {x}; give a finite number"
+        )
+        error.kind = "invalid"
+        error.problems = [
+            {
+                "element": kind,
+                "index": None,
+                "name": None,
+                "field": field,
+                "rule": f"is {x}",
+                "fix": "give a finite number",
+            }
+        ]
+        raise error
+    return x
+
+
+class Network:
+    """A district-heating or gas network to build, load, save and solve.
+
+    Element methods take junction ids positionally and everything else as keyword arguments
+    named as in pipegrid JSON; each returns the new element's id. Values are checked when the
+    network is solved, all problems at once.
+    """
+
+    def __init__(
+        self, *, ambient_c: float = 10.0, fluid: str | Mapping[str, Any] = "water"
+    ) -> None:
+        """An empty network. ``fluid`` is ``"water"``, ``"methane"``, ``"hydrogen"``, a
+        liquid given as a mapping with ``density_kg_per_m3``, ``viscosity_pa_s`` and
+        ``heat_capacity_j_per_kgk``, or a gas given as a mapping with
+        ``molar_mass_g_per_mol`` and ``viscosity_pa_s`` (ideal), plus
+        ``critical_temperature_k``, ``critical_pressure_bar`` and ``acentric_factor`` (real).
+        A gas flows at ``ambient_c``, the ground temperature."""
+        header = {"format": "pipegrid", "version": 1, "fluid": fluid, "ambient_c": ambient_c}
+        self._native = _native.Network.from_json(json.dumps(header))
+
+    @classmethod
+    def _wrap(cls, native: _native.Network) -> Network:
+        net = cls.__new__(cls)
+        net._native = native
+        return net
+
+    def _add(self, kind: str, **fields: Any) -> int:
+        element = {k: _number(v, kind, k) for k, v in fields.items() if v is not None}
+        return self._native.add(kind, json.dumps(element))
+
+    def junction(self, *, elevation_m: float = 0.0, name: str | None = None) -> int:
+        """Add a junction at ``elevation_m`` above sea level."""
+        return self._add("junction", elevation_m=elevation_m, name=name)
+
+    def junctions(self, n: int, *, elevation_m: float = 0.0) -> list[int]:
+        """Add ``n`` junctions at ``elevation_m``."""
+        return [self.junction(elevation_m=elevation_m) for _ in range(n)]
+
+    def pipe(
+        self,
+        from_: int,
+        to: int,
+        /,
+        *,
+        length_m: float,
+        inner_diameter_mm: float,
+        roughness_mm: float | None = None,
+        heat_loss_w_per_mk: float | None = None,
+        ambient_c: float | None = None,
+        loss_coefficient: float | None = None,
+        in_service: bool | None = None,
+        name: str | None = None,
+    ) -> int:
+        """Add a pipe (roughness 0.1 mm, no heat loss and the network's ambient by default)."""
+        return self._add(
+            "pipe",
+            **{"from": from_, "to": to},
+            length_m=length_m,
+            inner_diameter_mm=inner_diameter_mm,
+            roughness_mm=roughness_mm,
+            heat_loss_w_per_mk=heat_loss_w_per_mk,
+            ambient_c=ambient_c,
+            loss_coefficient=loss_coefficient,
+            in_service=in_service,
+            name=name,
+        )
+
+    def valve(
+        self,
+        from_: int,
+        to: int,
+        /,
+        *,
+        diameter_mm: float,
+        loss_coefficient: float | None = None,
+        open: bool | None = None,
+        in_service: bool | None = None,
+        name: str | None = None,
+    ) -> int:
+        """Add a valve (open, no loss by default)."""
+        return self._add(
+            "valve",
+            **{"from": from_, "to": to},
+            diameter_mm=diameter_mm,
+            loss_coefficient=loss_coefficient,
+            open=open,
+            in_service=in_service,
+            name=name,
+        )
+
+    def pump(
+        self,
+        from_: int,
+        to: int,
+        /,
+        *,
+        lift_bar: tuple[float, float, float],
+        in_service: bool | None = None,
+        name: str | None = None,
+    ) -> int:
+        """Add a fixed-speed pump with lift ``a0 + a1·V + a2·V²`` in bar, ``V`` in m³/h."""
+        curve = [_number(c, "pump", "lift_bar") for c in lift_bar]
+        return self._add(
+            "pump", **{"from": from_, "to": to}, lift_bar=curve, in_service=in_service, name=name
+        )
+
+    def plant(
+        self,
+        inlet: int,
+        outlet: int,
+        /,
+        *,
+        supply_pressure_bar: float,
+        supply_c: float,
+        lift_bar: float | None = None,
+        mdot_kg_per_s: float | None = None,
+        in_service: bool | None = None,
+        name: str | None = None,
+    ) -> int:
+        """Add a plant from the return (``inlet``) to the supply (``outlet``): it holds the
+        supply pressure and temperature, and either the lift or the mass flow."""
+        return self._add(
+            "plant",
+            inlet=inlet,
+            outlet=outlet,
+            supply_pressure_bar=supply_pressure_bar,
+            supply_c=supply_c,
+            lift_bar=lift_bar,
+            mdot_kg_per_s=mdot_kg_per_s,
+            in_service=in_service,
+            name=name,
+        )
+
+    def feed(
+        self,
+        junction: int,
+        /,
+        *,
+        pressure_bar: float,
+        temperature_c: float | None = None,
+        in_service: bool | None = None,
+        name: str | None = None,
+    ) -> int:
+        """Add a feed: a fixed pressure and, for a liquid, the temperature of what flows in
+        (a gas flows at the ground temperature)."""
+        return self._add(
+            "feed",
+            junction=junction,
+            pressure_bar=pressure_bar,
+            temperature_c=temperature_c,
+            in_service=in_service,
+            name=name,
+        )
+
+    def sink(
+        self,
+        junction: int,
+        /,
+        *,
+        mdot_kg_per_s: float,
+        in_service: bool | None = None,
+        name: str | None = None,
+    ) -> int:
+        """Add a sink drawing ``mdot_kg_per_s``."""
+        return self._add(
+            "sink", junction=junction, mdot_kg_per_s=mdot_kg_per_s, in_service=in_service, name=name
+        )
+
+    def source(
+        self,
+        junction: int,
+        /,
+        *,
+        mdot_kg_per_s: float,
+        temperature_c: float | None = None,
+        in_service: bool | None = None,
+        name: str | None = None,
+    ) -> int:
+        """Add a source injecting ``mdot_kg_per_s`` (at the junction's temperature by default)."""
+        return self._add(
+            "source",
+            junction=junction,
+            mdot_kg_per_s=mdot_kg_per_s,
+            temperature_c=temperature_c,
+            in_service=in_service,
+            name=name,
+        )
+
+    def consumer(
+        self,
+        inlet: int,
+        outlet: int,
+        /,
+        *,
+        heat_kw: float,
+        dt_k: float | None = None,
+        return_c: float | None = None,
+        mdot_kg_per_s: float | None = None,
+        in_service: bool | None = None,
+        name: str | None = None,
+    ) -> int:
+        """Add a consumer drawing ``heat_kw`` from supply (``inlet``) to return (``outlet``),
+        controlled by exactly one of ``dt_k``, ``return_c`` and ``mdot_kg_per_s``."""
+        return self._add(
+            "consumer",
+            inlet=inlet,
+            outlet=outlet,
+            heat_kw=heat_kw,
+            dt_k=dt_k,
+            return_c=return_c,
+            mdot_kg_per_s=mdot_kg_per_s,
+            in_service=in_service,
+            name=name,
+        )
+
+    def solve(
+        self,
+        *,
+        pressure_tolerance_pa: float | None = None,
+        temperature_tolerance_k: float | None = None,
+        max_iterations: int | None = None,
+        max_coupling_iterations: int | None = None,
+    ) -> Solution:
+        """Solve for pressures, mass flows and temperatures (defaults: 1 mPa, 0.1 mK, 100
+        iterations each). Raises an :class:`Error` subclass if the network is invalid,
+        unsupplied, infeasible or does not converge."""
+        return Solution(
+            self._native.solve(
+                pressure_tolerance_pa,
+                temperature_tolerance_k,
+                max_iterations,
+                max_coupling_iterations,
+            )
+        )
+
+    def solve_batch(
+        self,
+        profiles: Mapping[str, Mapping[str, Any]] | None = None,
+        *,
+        scenarios: int | None = None,
+        keep: Sequence[str] | None = None,
+        threads: int | None = None,
+        max_scenarios: int | None = None,
+        pressure_tolerance_pa: float | None = None,
+        temperature_tolerance_k: float | None = None,
+        max_iterations: int | None = None,
+        max_coupling_iterations: int | None = None,
+    ) -> BatchSolution:
+        """Solve many variants of the network at once, such as the hours of a year.
+
+        ``profiles`` maps a table name (or ``"network"``) to fields and their values per
+        scenario: an array of shape ``(scenarios, elements)``, or ``(scenarios,)`` for the
+        same value at every element. ``"id"`` selects the elements (default: all, in order).
+        ``NaN`` keeps the network's value; ``in_service`` and ``open`` take 0 and 1.
+        ``scenarios`` is needed only without profiles. ``keep`` names the tables to return
+        (default: all but junctions and pipes); ``threads`` defaults to every core. A failed
+        scenario does not stop the others: see :attr:`BatchSolution.errors`.
+
+            >>> import numpy as np
+            >>> net = Network()
+            >>> a, b = net.junctions(2)
+            >>> net.feed(a, pressure_bar=3, temperature_c=70)
+            0
+            >>> net.pipe(a, b, length_m=200, inner_diameter_mm=80)
+            0
+            >>> net.sink(b, mdot_kg_per_s=2)
+            0
+            >>> flows = np.linspace(1, 3, 24)
+            >>> day = net.solve_batch({"sinks": {"mdot_kg_per_s": flows}}, keep=("feeds",))
+            >>> day.feeds["mdot_kg_per_s"].shape
+            (24, 1)
+        """
+        raw: list[tuple[str, str, list[int] | None, bytes]] = []
+        n = scenarios
+        for kind, fields in (profiles or {}).items():
+            fields = dict(fields)
+            ids = fields.pop("id", None)
+            id_list = (
+                None if ids is None else [int(i) for i in np.asarray(ids, dtype=np.int64).ravel()]
+            )
+            width = len(id_list) if id_list is not None else self._native.count(kind)
+            for field, values in fields.items():
+                a = np.asarray(values, dtype=np.float64)
+                where = f"profiles[{kind!r}][{field!r}]"
+                if a.ndim not in (1, 2):
+                    raise ValueError(
+                        f"{where}: shape (scenarios,) or (scenarios, elements), not {a.shape}"
+                    )
+                if n is None:
+                    n = a.shape[0]
+                elif a.shape[0] != n:
+                    raise ValueError(f"{where}: {a.shape[0]} scenarios, not {n}")
+                if a.ndim == 1:
+                    a = np.broadcast_to(a[:, None], (n, width))
+                elif a.shape[1] != width:
+                    raise ValueError(f"{where}: {a.shape[1]} elements, not {width}")
+                raw.append((kind, field, id_list, np.ascontiguousarray(a, dtype="<f8").tobytes()))
+        if n is None:
+            raise ValueError("give profiles or the number of scenarios")
+        return BatchSolution(
+            self._native.solve_batch(
+                n,
+                raw,
+                None if keep is None else list(keep),
+                threads,
+                max_scenarios,
+                pressure_tolerance_pa,
+                temperature_tolerance_k,
+                max_iterations,
+                max_coupling_iterations,
+            )
+        )
+
+    def to_json(self) -> str:
+        """The network as pipegrid JSON."""
+        return self._native.to_json()
+
+    def save(self, path: str | os.PathLike[str]) -> None:
+        """Write the network as pipegrid JSON to ``path``."""
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(self.to_json())
+
+    def __len__(self) -> int:
+        """Number of junctions and elements."""
+        return len(self._native)
+
+    def __repr__(self) -> str:
+        return f"Network({len(self)} junctions and elements)"
+
+
+def _limit_error(limit: int, actual: int) -> LimitError:
+    error = LimitError(
+        f"input exceeds the limit of {limit} bytes (found {actual}); raise the limit"
+    )
+    error.kind = "limit"
+    error.problems = []
+    error.what = "bytes"
+    error.limit = limit
+    error.actual = actual
+    return error
+
+
+def loads(text: str, *, max_bytes: int | None = None, max_elements: int | None = None) -> Network:
+    """A network from pipegrid JSON or pandapipes JSON text, the format told by the content.
+
+    ``text`` is never taken for a path; use :func:`load` for files. Input above ``max_bytes``
+    (256 MiB) or ``max_elements`` (10 million) raises :class:`LimitError`.
+    """
+    if not isinstance(text, str):
+        raise TypeError(f"loads takes text (str), not {type(text).__name__}")
+    if '"pandapipesNet"' in text[:4096]:
+        native = _native.Network.from_pandapipes_json(text, max_bytes, max_elements)
+    else:
+        native = _native.Network.from_json(text, max_bytes, max_elements)
+    return Network._wrap(native)
+
+
+def load(
+    path: str | os.PathLike[str], *, max_bytes: int | None = None, max_elements: int | None = None
+) -> Network:
+    """A network from a pipegrid JSON or pandapipes JSON file.
+
+    A file above ``max_bytes`` raises :class:`LimitError` before it is read.
+    """
+    limit = _native.MAX_BYTES if max_bytes is None else max_bytes
+    size = os.stat(path).st_size
+    if size > limit:
+        raise _limit_error(limit, size)
+    with open(path, "rb") as f:
+        data = f.read(limit + 1)
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError as e:
+        error = ParseError(f"input is not UTF-8: {e.reason} at byte {e.start}")
+        error.kind = "parse"
+        error.problems = []
+        raise error from None
+    return loads(text, max_bytes=max_bytes, max_elements=max_elements)
+
+
+def from_pandapipes(
+    net: Any, *, max_bytes: int | None = None, max_elements: int | None = None
+) -> Network:
+    """A network from a pandapipes network object (needs pandapipes, which serialises it)."""
+    import importlib
+
+    pandapipes: Any = importlib.import_module("pandapipes")
+    text: str = pandapipes.to_json(net)
+    native = _native.Network.from_pandapipes_json(text, max_bytes, max_elements)
+    return Network._wrap(native)

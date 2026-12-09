@@ -91,7 +91,7 @@ impl Check<'_> {
 
 /// A value in SI units shown in the unit its field name states.
 fn in_unit_of(field: &str, si: f64) -> f64 {
-    if field.ends_with("_mm") {
+    if field.ends_with("_mm") || field.ends_with("_g_per_mol") {
         si * 1e3
     } else if field.ends_with("_bar") {
         si / crate::units::PA_PER_BAR
@@ -119,13 +119,51 @@ pub(crate) fn validate(net: &Network) -> Result<(), Error> {
         }
     }
     let network = ElementRef::network();
-    if !(net.ambient.0.is_finite() && net.ambient.0 > 0.0) {
+    let gas = net.fluid.is_gas();
+    if gas {
+        // The ground temperature is the gas's: it must lie in the gas model's range.
+        c.temperature(&network, "ambient_c", net.ambient.0);
+    } else if !(net.ambient.0.is_finite() && net.ambient.0 > 0.0) {
         c.push(&network, "ambient_c", "must be above absolute zero", "give the soil temperature in °C");
     }
+    if let Some(g) = net.fluid.gas_properties() {
+        c.positive(&fluid, "molar_mass_g_per_mol", g.molar_mass);
+        c.positive(&fluid, "viscosity_pa_s", g.viscosity);
+        if let crate::fluid::Compressibility::Virial {
+            critical_temperature,
+            critical_pressure,
+            acentric_factor,
+        } = g.compressibility
+        {
+            c.positive(&fluid, "critical_temperature_k", critical_temperature);
+            c.positive(&fluid, "critical_pressure_bar", critical_pressure);
+            c.finite(&fluid, "acentric_factor", acentric_factor);
+        }
+        if let crate::fluid::Compressibility::Linear { z0, slope } = g.compressibility {
+            c.positive(&fluid, "compressibility_linear_bar", z0);
+            c.finite(&fluid, "compressibility_linear_bar", slope);
+        }
+    }
+    // Elements a gas network does not have: every one is a problem.
+    let not_gas = |c: &mut Check<'_>, e: &ElementRef| {
+        c.push(
+            e,
+            "fluid",
+            &format!("is not part of a gas network (the fluid is {})", net.fluid.name()),
+            "remove it: a gas network has feeds, sinks, sources, pipes and valves",
+        );
+    };
 
     for (i, x) in net.junctions.iter().enumerate() {
         let e = ElementRef::new(Kind::Junction, i, x.name.as_deref());
-        c.finite(&e, "elevation_m", x.elevation.0);
+        if !(x.elevation.0.is_finite() && (-1_000.0..=10_000.0).contains(&x.elevation.0)) {
+            c.push(
+                &e,
+                "elevation_m",
+                &format!("must be a height above sea level from −1,000 m to 10,000 m, is {}", x.elevation.0),
+                "give the junction's height above sea level",
+            );
+        }
     }
     for (i, x) in net.pipes.iter().enumerate() {
         let e = ElementRef::new(Kind::Pipe, i, x.name.as_deref());
@@ -137,6 +175,22 @@ pub(crate) fn validate(net: &Network) -> Result<(), Error> {
         c.non_negative(&e, "roughness_mm", x.roughness.0);
         c.non_negative(&e, "heat_loss_w_per_mk", x.heat_loss.0);
         c.non_negative(&e, "loss_coefficient", x.loss_coefficient);
+        if gas && x.heat_loss.0 != 0.0 {
+            c.push(
+                &e,
+                "heat_loss_w_per_mk",
+                "must be zero in a gas network, which flows at the ground temperature",
+                "leave the heat loss out",
+            );
+        }
+        if gas && x.ambient.is_some() {
+            c.push(
+                &e,
+                "ambient_c",
+                "must be left out in a gas network, which flows at the network's ground temperature",
+                "set the network's ambient temperature instead",
+            );
+        }
         if let Some(t) = x.ambient {
             if !(t.0.is_finite() && t.0 > 0.0) {
                 c.push(
@@ -158,6 +212,9 @@ pub(crate) fn validate(net: &Network) -> Result<(), Error> {
     }
     for (i, x) in net.pumps.iter().enumerate() {
         let e = ElementRef::new(Kind::Pump, i, x.name.as_deref());
+        if gas {
+            not_gas(&mut c, &e);
+        }
         c.junction(&e, "from", x.from);
         c.junction(&e, "to", x.to);
         c.distinct(&e, "to", x.from, x.to);
@@ -198,6 +255,9 @@ pub(crate) fn validate(net: &Network) -> Result<(), Error> {
     };
     for (i, x) in net.plants.iter().enumerate() {
         let e = ElementRef::new(Kind::Plant, i, x.name.as_deref());
+        if gas {
+            not_gas(&mut c, &e);
+        }
         c.junction(&e, "inlet", x.inlet);
         c.junction(&e, "outlet", x.outlet);
         c.distinct(&e, "outlet", x.inlet, x.outlet);
@@ -218,7 +278,22 @@ pub(crate) fn validate(net: &Network) -> Result<(), Error> {
         let e = ElementRef::new(Kind::Feed, i, x.name.as_deref());
         c.junction(&e, "junction", x.junction);
         c.finite(&e, "pressure_bar", x.pressure.0);
-        c.temperature(&e, "temperature_c", x.temperature.0);
+        match (x.temperature, gas) {
+            (Some(t), false) => c.temperature(&e, "temperature_c", t.0),
+            (None, false) => c.push(
+                &e,
+                "temperature_c",
+                &format!("is required: the feed delivers {}", net.fluid.name()),
+                "give the temperature of what it delivers",
+            ),
+            (Some(_), true) => c.push(
+                &e,
+                "temperature_c",
+                "must be left out in a gas network, which flows at the ground temperature",
+                "leave the temperature out",
+            ),
+            (None, true) => {}
+        }
         if x.in_service {
             fix(&mut c, x.junction, &e, "junction");
         }
@@ -232,12 +307,22 @@ pub(crate) fn validate(net: &Network) -> Result<(), Error> {
         let e = ElementRef::new(Kind::Source, i, x.name.as_deref());
         c.junction(&e, "junction", x.junction);
         c.non_negative(&e, "mdot_kg_per_s", x.mass_flow.0);
-        if let Some(t) = x.temperature {
-            c.temperature(&e, "temperature_c", t.0);
+        match x.temperature {
+            Some(_) if gas => c.push(
+                &e,
+                "temperature_c",
+                "must be left out in a gas network, which flows at the ground temperature",
+                "leave the temperature out",
+            ),
+            Some(t) => c.temperature(&e, "temperature_c", t.0),
+            None => {}
         }
     }
     for (i, x) in net.consumers.iter().enumerate() {
         let e = ElementRef::new(Kind::Consumer, i, x.name.as_deref());
+        if gas {
+            not_gas(&mut c, &e);
+        }
         c.junction(&e, "inlet", x.inlet);
         c.junction(&e, "outlet", x.outlet);
         c.distinct(&e, "outlet", x.inlet, x.outlet);

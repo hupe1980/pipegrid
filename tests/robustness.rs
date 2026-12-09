@@ -3,8 +3,8 @@
 
 use std::path::Path;
 
-use pipegrid::Limits;
 use pipegrid::prelude::*;
+use pipegrid::{Kind, Limits};
 
 const PIPEGRID: &str = r#"{"format": "pipegrid", "version": 1,
   "junctions": [{}, {"elevation_m": 5}, {}, {}],
@@ -234,5 +234,49 @@ fn the_report_says_how_the_solution_was_computed() {
     assert!(report.pressure_tolerance > 0.0 && report.temperature_tolerance > 0.0);
     assert!(report.coupling_iterations >= 1);
     assert_eq!(report.residuals.len(), report.hydraulic_iterations as usize);
-    assert_eq!(report.temperature_changes.len(), report.coupling_iterations as usize);
+    assert_eq!(report.coupling_changes.len(), report.coupling_iterations as usize);
+}
+
+#[test]
+fn add_json_builds_the_same_network_as_a_file() {
+    let file = r#"{"format":"pipegrid","version":1,
+        "junctions":[{},{"elevation_m":2},{}],
+        "pipes":[{"from":0,"to":1,"length_m":200,"inner_diameter_mm":80,"heat_loss_w_per_mk":0.3}],
+        "valves":[{"from":1,"to":2,"diameter_mm":80}],
+        "feeds":[{"junction":0,"pressure_bar":3,"temperature_c":70}],
+        "sinks":[{"junction":2,"mdot_kg_per_s":2}]}"#;
+    let mut net = Network::new();
+    for j in [r"{}", r#"{"elevation_m":2}"#, r"{}"] {
+        net.add_json(Kind::Junction, j).unwrap();
+    }
+    net.add_json(
+        Kind::Pipe,
+        r#"{"from":0,"to":1,"length_m":200,"inner_diameter_mm":80,"heat_loss_w_per_mk":0.3}"#,
+    )
+    .unwrap();
+    net.add_json(Kind::Valve, r#"{"from":1,"to":2,"diameter_mm":80}"#).unwrap();
+    net.add_json(Kind::Feed, r#"{"junction":0,"pressure_bar":3,"temperature_c":70}"#).unwrap();
+    assert_eq!(net.add_json(Kind::Sink, r#"{"junction":2,"mdot_kg_per_s":2}"#).unwrap(), 0);
+    assert_eq!(net.to_json(), Network::from_json(file).unwrap().to_json());
+    assert_eq!(net.solve().unwrap(), Network::from_json(file).unwrap().solve().unwrap());
+}
+
+#[test]
+fn add_json_refuses_bad_elements_and_adds_nothing() {
+    let mut net = Network::new();
+    net.add_json(Kind::Junction, "{}").unwrap();
+    let unknown =
+        net.add_json(Kind::Pipe, r#"{"from":0,"to":0,"length":1,"inner_diameter_mm":1}"#).unwrap_err();
+    assert_eq!(unknown.kind(), "parse");
+    assert!(unknown.to_string().contains("length"), "{unknown}");
+    assert_eq!(net.add_json(Kind::Junction, "[").unwrap_err().kind(), "parse");
+    assert_eq!(net.add_json(Kind::Fluid, "{}").unwrap_err().kind(), "unsupported");
+    net.add_json(Kind::Junction, "{}").unwrap();
+    net.add_json(Kind::Consumer, r#"{"inlet":0,"outlet":1,"heat_kw":10,"dt_k":30}"#).unwrap();
+    let both = net
+        .add_json(Kind::Consumer, r#"{"inlet":0,"outlet":1,"heat_kw":10,"dt_k":30,"return_c":40}"#)
+        .unwrap_err();
+    assert_eq!(both.problems().len(), 1);
+    assert_eq!(both.problems()[0].element.index, 1);
+    assert_eq!(net.len(), 3);
 }
