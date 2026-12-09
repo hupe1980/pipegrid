@@ -1,5 +1,8 @@
 {% extends "base.html" %}
 
+{#- The landing page. Copy lives in content/_index.md (`extra.example`, `extra.stats`,
+    `extra.features`, `extra.faq`); this template only lays it out. -#}
+
 {% block structured_data %}
 {{ super() }}
 <script type="application/ld+json">
@@ -20,24 +23,66 @@
 {% endblock %}
 
 {% block content %}
-<div class="wrap">
-  <section class="hero">
-    <p class="eyebrow">Rust library · MIT or Apache-2.0</p>
-    <h1>Flow in heat and gas networks</h1>
-    <p class="lede">Pressures, mass flows and temperatures in district-heating and gas networks, radial and meshed, in pure Rust. Reserved: version 0.0.1 has no API yet.</p>
-    <p class="install"><code>cargo add pipegrid</code></p>
-    <div class="cta">
-      <a class="btn btn-primary" href="{{ get_url(path='@/docs/status.md') }}">Status</a>
-      <a class="btn" href="{{ config.extra.repository }}">Source</a>
+<section class="hero">
+  <div class="wrap hero-grid">
+    <div>
+      <p class="eyebrow">Open source · Rust · MIT or Apache-2.0</p>
+      <h1>Steady-state flow in <span class="hl">district-heating networks</span></h1>
+      <p class="lede">Pressures, mass flows, temperatures, heat losses and the differential
+        pressure at every consumer, for radial and meshed networks. Converged within a stated
+        tolerance, or an error that says what is wrong and where. Pure Rust, runs in the
+        browser, reads pandapipes files.</p>
+      <div class="cta">
+        <a class="btn btn-primary" href="{{ get_url(path='@/docs/getting-started.md') }}">Get started</a>
+        <a class="btn" href="{{ config.extra.repository }}">View on GitHub</a>
+      </div>
+      <p class="install"><code>cargo add pipegrid</code></p>
     </div>
-  </section>
+    <div>{{ section.extra.example | markdown | safe }}</div>
+  </div>
+</section>
 
-  <section aria-labelledby="faq">
-    <h2 id="faq">Questions</h2>
-    {%- for item in section.extra.faq %}
-    <h3>{{ item.q }}</h3>
-    <p>{{ item.a }}</p>
+<section class="stats" aria-label="Verification and speed">
+  <div class="wrap">
+    <dl>
+      {%- for s in section.extra.stats %}
+      <div><dt>{{ s.label }}</dt><dd>{{ s.value }}</dd><p>{{ s.text }}</p></div>
+      {%- endfor %}
+    </dl>
+    <p class="note"><a href="{{ get_url(path='@/docs/verification.md') }}">Every case, the machine and the scripts to reproduce →</a></p>
+  </div>
+</section>
+
+<section class="wrap" aria-labelledby="features">
+  <h2 id="features" class="section-title">What it does</h2>
+  <div class="grid features">
+    {%- for f in section.extra.features %}
+    <a class="card card-link" href="{{ get_url(path=f.link) }}">
+      <h3>{{ f.title }}</h3>
+      <p>{{ f.text }}</p>
+    </a>
     {%- endfor %}
-  </section>
-</div>
+  </div>
+</section>
+
+<section class="wrap" aria-labelledby="faq">
+  <h2 id="faq" class="section-title">Questions</h2>
+  <div class="faq">
+    {%- for item in section.extra.faq %}
+    <details{% if loop.first %} open{% endif %}>
+      <summary>{{ item.q }}</summary>
+      <p>{{ item.a }}</p>
+    </details>
+    {%- endfor %}
+  </div>
+</section>
+
+<section class="wrap closing">
+  <h2>Solve your first network</h2>
+  <p>Build it in Rust, load pipegrid JSON or a pandapipes file, and read the results as tables.</p>
+  <div class="cta">
+    <a class="btn btn-primary" href="{{ get_url(path='@/docs/getting-started.md') }}">Get started</a>
+    <a class="btn" href="{{ get_url(path='@/docs/model.md') }}">The model</a>
+  </div>
+</section>
 {% endblock %}

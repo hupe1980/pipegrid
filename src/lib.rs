@@ -1,5 +1,90 @@
-//! Steady-state flow in district-heating and gas networks in pure Rust: pressures, mass flows and temperatures, radial and meshed.
+//! Steady-state flow in district-heating networks in pure Rust: pressures, mass flows and
+//! temperatures, radial and meshed.
 //!
-//! Version 0.0.1 reserves the name and holds the project setup; it has no API yet.
+//! Describe a network — junctions, pipes, valves, pumps, plants, feeds, sinks, sources and
+//! consumers — in code, in pipegrid JSON or from a pandapipes file, and solve it. The result
+//! is either converged within the stated tolerance, with pressures, flows, temperatures,
+//! heat losses and a planner's summary, or an error that says what is wrong, where, and how
+//! to fix it.
+//!
+//! ```
+//! use pipegrid::prelude::*;
+//!
+//! let mut net = Network::new();
+//! let [a, b] = net.junctions();
+//! net.add(Feed::new(a, bar(3.0), celsius(70.0)));
+//! net.add(Pipe::new(a, b, m(200.0), mm(80.0)));
+//! net.add(Sink::new(b, kg_per_s(2.0)));
+//! let p = net.solve()?.pressure(b).unwrap();
+//! assert!(p.bar() < 3.0);
+//! # Ok::<(), pipegrid::Error>(())
+//! ```
+//!
+//! A heat network with a plant and consumers: see `examples/heat_ring.rs`.
+//!
+//! # How results are computed
+//!
+//! - Friction: Darcy–Weisbach with Colebrook–White solved exactly (Clamond 2009), laminar
+//!   flow, and a smooth transition ([`friction`](crate) module docs).
+//! - Hydraulics: the Global Gradient Algorithm (Todini & Pilati 1988) with an exact line
+//!   search on the network's convex content (Collins et al. 1978), so no damping factor has
+//!   to be chosen and zero and reverse flows need no special case.
+//! - Temperatures: the exact exponential decay along each pipe (Frederiksen & Werner 2013)
+//!   and mass-weighted mixing, solved as one sparse linear system.
+//! - Water properties depend on temperature (Popiel & Wojtkowiak 1998); hydraulics and
+//!   temperatures alternate until they agree.
+//!
+//! The results are compared in the test suite with pandapipes and with the `OpenModelica` and
+//! STANET reference values that ship with pandapipes' example networks.
 #![forbid(unsafe_code)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
+
+mod error;
+mod fluid;
+mod friction;
+mod json;
+mod limits;
+mod linalg;
+mod model;
+mod pandapipes;
+mod results;
+mod solve;
+pub mod units;
+mod validate;
+
+pub use error::{ElementRef, Error, Kind, NotConverged, Problem, Stage};
+pub use fluid::{Fluid, Property};
+pub use limits::Limits;
+pub use model::{
+    Consumer, ConsumerControl, ConsumerId, Element, Feed, FeedId, Junction, JunctionId, Network, Pipe,
+    PipeId, Plant, PlantControl, PlantId, Pump, PumpCurve, PumpId, Sink, SinkId, Source, SourceId, Valve,
+    ValveId,
+};
+pub use results::{
+    Column, ConsumerResult, FeedResult, JunctionResult, PipeResult, PlantResult, PumpResult, Report,
+    Solution, Summary, TABLE_KINDS, Table, Values, ValveResult,
+};
+pub use solve::Options;
+
+/// The README and the site's guides compile and run as doctests.
+#[cfg(doctest)]
+mod docs {
+    #[doc = include_str!("../README.md")]
+    struct Readme;
+    #[doc = include_str!("../site/content/docs/getting-started.md")]
+    struct GettingStarted;
+    #[doc = include_str!("../site/content/docs/model.md")]
+    struct Model;
+    #[doc = include_str!("../site/content/docs/pandapipes.md")]
+    struct Pandapipes;
+}
+
+/// Everything for building and solving a network: `use pipegrid::prelude::*;`.
+pub mod prelude {
+    pub use crate::units::*;
+    pub use crate::{
+        Consumer, ConsumerId, Error, Feed, FeedId, Fluid, Junction, JunctionId, Network, Options, Pipe,
+        PipeId, Plant, PlantId, Pump, PumpCurve, PumpId, Sink, SinkId, Solution, Source, SourceId, Valve,
+        ValveId,
+    };
+}

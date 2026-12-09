@@ -1,9 +1,20 @@
 # pipegrid
 
-> Steady-state flow in district-heating and gas networks in pure Rust: pressures, mass flows and temperatures, radial and meshed. MIT OR Apache-2.0. Version 0.0.1 reserves the name; it has no API yet.
+> Steady-state flow in district-heating networks in pure Rust: pressures, mass flows, velocities, temperatures, heat losses and consumer differential pressures for radial and meshed networks. Reads pandapipes JSON. Converged within a stated tolerance, or an error naming the element, stage, iteration and residual. Builds for WebAssembly. MIT OR Apache-2.0.
+
+Install: `cargo add pipegrid` (Rust 1.85+).
+
+## Docs
+
+- [Getting started](https://hupe1980.github.io/pipegrid/docs/getting-started/): build or load a network, solve it, read results and errors
+- [The model](https://hupe1980.github.io/pipegrid/docs/model/): elements, units, pipegrid JSON format, result table columns
+- [Methods](https://hupe1980.github.io/pipegrid/docs/methods/): Global Gradient Algorithm, Colebrook–White (Clamond), exponential heat loss, enthalpy mixing, water properties; with citations
+- [Verification](https://hupe1980.github.io/pipegrid/docs/verification/): agreement with pandapipes, OpenModelica and STANET on 43 networks; speed
+- [From pandapipes](https://hupe1980.github.io/pipegrid/docs/pandapipes/): which tables are read, where results differ and why
+- [Scope](https://hupe1980.github.io/pipegrid/docs/scope/): what it computes and what it leaves to other tools
+
+## Links
 
 - Crate: https://crates.io/crates/pipegrid
-- Python: https://pypi.org/project/pipegrid/
 - API reference: https://docs.rs/pipegrid
 - Source: https://github.com/hupe1980/pipegrid
-- Status: https://hupe1980.github.io/pipegrid/docs/status/

@@ -5,17 +5,18 @@ export RUSTFLAGS := "-D warnings"
 default: ci
 
 # Everything CI gates on, runnable locally (site aside).
-ci: test lint deny
+ci: test lint wasm deny
 
 # Check the tools the recipes need.
 doctor:
     #!/usr/bin/env bash
     set -uo pipefail
-    for tool in cargo rustup just zola cargo-deny; do
+    for tool in cargo rustup just zola cargo-deny uv; do
         if command -v "$tool" >/dev/null; then echo "ok       $tool"; else echo "missing  $tool"; fi
     done
     rustup toolchain list | grep -q '^1.85.0' && echo "ok       rust 1.85.0 (MSRV)" || echo "missing  rustup toolchain install 1.85.0"
     rustup toolchain list | grep -q '^nightly' && echo "ok       nightly (docs)" || echo "missing  rustup toolchain install nightly"
+    rustup target list --installed | grep -q '^wasm32-unknown-unknown' && echo "ok       wasm32 target" || echo "missing  rustup target add wasm32-unknown-unknown"
 
 test:
     cargo test --locked
@@ -31,6 +32,22 @@ lint:
 
 fmt:
     cargo fmt --all
+
+# The crate builds for WebAssembly.
+wasm:
+    cargo build --locked --target wasm32-unknown-unknown
+
+# The solve of the 2,559-junction Schutterwald network, timed (release build).
+speed:
+    cargo test --locked --release --test oracle schutterwald_is_fast -- --nocapture
+
+# Rewrite the pandapipes fixtures in tests/data/oracle (needs uv; runs outside the crate).
+oracle:
+    uv run --project oracle python oracle/generate.py
+
+# pandapipes on the networks `just speed` times (needs uv).
+speed-pandapipes:
+    uv run --project oracle python oracle/speed.py
 
 # Licences, advisories, sources (deny.toml).
 deny:

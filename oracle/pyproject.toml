@@ -1,0 +1,12 @@
+[project]
+name = "pipegrid-oracle"
+version = "0"
+description = "Reference answers for pipegrid's tests from pandapipes (not published)"
+requires-python = ">=3.12,<3.14"
+dependencies = [
+    "pandapipes==0.18.0",
+    "numpy>=2",
+]
+
+[tool.uv]
+package = false

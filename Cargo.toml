@@ -1,19 +1,23 @@
 [package]
 name = "pipegrid"
-version = "0.0.1"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.85"
-description = "Steady-state flow in district-heating and gas networks in pure Rust: pressures, mass flows and temperatures, radial and meshed"
+description = "Steady-state flow in district-heating networks in pure Rust: pressures, mass flows and temperatures, radial and meshed"
 documentation = "https://docs.rs/pipegrid"
 homepage = "https://hupe1980.github.io/pipegrid/"
 repository = "https://github.com/hupe1980/pipegrid"
 readme = "README.md"
 license = "MIT OR Apache-2.0"
-keywords = ["district-heating", "gas-network", "hydraulics", "pipe-network", "energy"]
+keywords = ["district-heating", "heat-network", "hydraulics", "pipe-network", "energy"]
 categories = ["science", "simulation", "mathematics"]
-include = ["/src", "/README.md", "/CHANGELOG.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
+include = ["/src", "/examples", "/README.md", "/CHANGELOG.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
 
 [dependencies]
+# Sparse LU (MIT). No default features: no rayon (deterministic, wasm), no rand, no npy.
+faer = { version = "0.24", default-features = false, features = ["std", "sparse-linalg"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["float_roundtrip"] }
 
 [package.metadata.docs.rs]
 all-features = true
@@ -26,5 +30,18 @@ unexpected_cfgs = { level = "warn", check-cfg = ["cfg(docsrs)"] }
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }
+# Library code never panics on input; modules that read untrusted
+# input also deny indexing (`#![deny(clippy::indexing_slicing)]` at their top).
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+# Numerical code converts between index and float types deliberately.
+cast_precision_loss = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+similar_names = "allow"
+many_single_char_names = "allow"
+too_many_lines = "allow"
 module_name_repetitions = "allow"
 must_use_candidate = "allow"

@@ -1,10 +1,16 @@
 target/
 
-# Internal design notes and feature specifications: local only, like every sibling.
+# Internal design notes: local only, like every sibling.
 /concepts/
+
+# Feature specifications and the GitHub Spec Kit machinery that produces them
+# (`specs/NNN-slug/` with spec, plan, tasks and the threatspec threat model;
+# `.specify/` with the constitution, templates and extensions; the `/speckit-*`
+# agent skills). Internal: nothing published may point into them.
 /specs/
 /.specify/
 /.claude/
+/.agents/skills/speckit-*/
 
 .DS_Store
 
@@ -14,5 +20,12 @@ target/
 # The built documentation site
 /site/public/
 
-# Python placeholder builds
+# Python build and tool output (python/, the pandapipes oracle harness)
+__pycache__/
+*.so
+*.pyd
 /python/dist/
+/python/.pytest_cache/
+/python/.ruff_cache/
+/python/.mypy_cache/
+/oracle/.venv/

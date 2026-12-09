@@ -1,0 +1,826 @@
+//! Solving a network: hydraulics and temperatures, alternated until they agree.
+//!
+//! 1. Validation (every problem at once).
+//! 2. Islands: the parts connected through pipes, open valves and pumps. A part with a fixed
+//!    pressure (a feed or a plant) is solved; a part without one is unsupplied, which is an
+//!    error if anything in it draws or delivers water.
+//! 3. The coupling loop: fluid properties and consumer flows from the current temperatures →
+//!    pressures and flows ([`hydraulic`]) → temperatures ([`thermal`]); until the
+//!    temperatures change by less than the tolerance. Every loop has an iteration limit;
+//!    reaching it is an error that says where.
+//! 4. Physical checks of the result (temperatures in the fluid's range, absolute pressures
+//!    above zero, consumers' supply above their return temperature) and the results.
+
+pub(crate) mod hydraulic;
+pub(crate) mod thermal;
+
+use crate::error::{ElementRef, Error, Kind, NotConverged, Stage};
+use crate::model::{ConsumerControl, ConsumerId, JunctionId, Network, PipeId, PlantControl};
+use crate::results::{
+    ConsumerResult, FeedResult, JunctionResult, PipeResult, PlantResult, PumpResult, Report, Solution,
+    Summary, ValveResult,
+};
+use crate::units::{ATMOSPHERE, Kelvin, KelvinDelta, KilogramsPerSecond, MetresPerSecond, Pascals, Watts};
+use hydraulic::{Edge, Law};
+use thermal::Transfer;
+
+/// Standard gravity, m/s².
+const G: f64 = 9.806_65;
+
+/// Settings of a solve. The defaults need no tuning.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Options {
+    /// Largest pressure residual of any branch at convergence, and largest pressure correction
+    /// a junction's remaining mass imbalance would call for (default 1 mPa).
+    pub pressure_tolerance: Pascals,
+    /// Largest change of any junction temperature between the last two coupling iterations
+    /// (default 0.1 mK). Much finer is not meaningful: a junction next to a near-stagnant
+    /// pipe in a mesh mixes in a flow that floating point resolves only to about 10⁻⁸ kg/s.
+    pub temperature_tolerance: KelvinDelta,
+    /// Iteration limit of each hydraulic solve (default 100).
+    pub max_iterations: u32,
+    /// Iteration limit of the coupling of hydraulics and temperatures (default 100).
+    pub max_coupling_iterations: u32,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        Options {
+            pressure_tolerance: Pascals(1e-3),
+            temperature_tolerance: KelvinDelta(1e-4),
+            max_iterations: 100,
+            max_coupling_iterations: 100,
+        }
+    }
+}
+
+impl Network {
+    /// Solve with default options.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Invalid`] with every problem of the network; [`Error::Unsupplied`] when parts
+    /// with demand have no pressure reference; [`Error::NotConverged`] when a stage does not
+    /// reach its tolerance; [`Error::Infeasible`] when the network cannot work as specified.
+    pub fn solve(&self) -> Result<Solution, Error> {
+        self.solve_with(&Options::default())
+    }
+
+    /// Solve with `options`.
+    ///
+    /// # Errors
+    ///
+    /// As [`Network::solve`].
+    pub fn solve_with(&self, options: &Options) -> Result<Solution, Error> {
+        crate::validate::validate(self)?;
+        solve(self, options)
+    }
+}
+
+/// Which element a hydraulic branch is.
+#[derive(Clone, Copy, Debug)]
+enum Of {
+    Pipe(usize),
+    Valve(usize),
+    Pump(usize),
+}
+
+/// Union–find with path halving.
+fn find(parent: &mut [usize], mut x: usize) -> usize {
+    while let Some(&p) = parent.get(x) {
+        if p == x {
+            break;
+        }
+        let gp = parent.get(p).copied().unwrap_or(p);
+        if let Some(slot) = parent.get_mut(x) {
+            *slot = gp;
+        }
+        x = gp;
+    }
+    x
+}
+
+/// A consumer's mass flow at inlet temperature `t_in`: its demand over the enthalpy drop.
+fn consumer_flow(c: &crate::model::Consumer, t_in: f64, fluid: &crate::fluid::Fluid) -> f64 {
+    let h = |t: f64| fluid.enthalpy(Kelvin(t));
+    match c.control {
+        ConsumerControl::TemperatureDrop(dt) => c.demand.0 / (h(t_in) - h(t_in - dt.0)),
+        ConsumerControl::ReturnTemperature(tr) => c.demand.0 / (h(t_in) - h(tr.0.min(t_in - 1e-3))),
+        ConsumerControl::MassFlow(m) => m.0,
+    }
+}
+
+/// A consumer's outlet temperature as `a·T_in + b`, exact at `t_in`.
+fn consumer_transfer(
+    c: &crate::model::Consumer,
+    mass: f64,
+    t_in: f64,
+    fluid: &crate::fluid::Fluid,
+) -> (f64, f64) {
+    match c.control {
+        ConsumerControl::TemperatureDrop(dt) => (1.0, -dt.0),
+        ConsumerControl::ReturnTemperature(tr) => (0.0, tr.0),
+        ConsumerControl::MassFlow(_) => {
+            if mass > 0.0 {
+                let h_out = fluid.enthalpy(Kelvin(t_in)) - c.demand.0 / mass;
+                let guess = Kelvin(t_in - c.demand.0 / (mass * fluid.heat_capacity(Kelvin(t_in))));
+                (1.0, fluid.temperature_at(h_out, guess).0 - t_in)
+            } else {
+                (1.0, 0.0)
+            }
+        }
+    }
+}
+
+/// Whether a consumer draws water at all.
+fn consumer_flows(c: &crate::model::Consumer) -> bool {
+    c.in_service
+        && match c.control {
+            ConsumerControl::MassFlow(m) => m.0 > 0.0,
+            _ => c.demand.0 > 0.0,
+        }
+}
+
+fn junction_ref(net: &Network, j: usize) -> ElementRef {
+    ElementRef::new(Kind::Junction, j, net.junctions.get(j).and_then(|x| x.name.as_deref()))
+}
+
+fn edge_ref(net: &Network, of: Of) -> ElementRef {
+    match of {
+        Of::Pipe(i) => ElementRef::new(Kind::Pipe, i, net.pipes.get(i).and_then(|x| x.name.as_deref())),
+        Of::Valve(i) => ElementRef::new(Kind::Valve, i, net.valves.get(i).and_then(|x| x.name.as_deref())),
+        Of::Pump(i) => ElementRef::new(Kind::Pump, i, net.pumps.get(i).and_then(|x| x.name.as_deref())),
+    }
+}
+
+#[inline]
+fn at(v: &[f64], i: usize) -> f64 {
+    v.get(i).copied().unwrap_or(f64::NAN)
+}
+
+#[inline]
+fn add(v: &mut [f64], i: usize, x: f64) {
+    if let Some(slot) = v.get_mut(i) {
+        *slot += x;
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn solve(net: &Network, options: &Options) -> Result<Solution, Error> {
+    let nj = net.junctions.len();
+    let fluid = &net.fluid;
+    let ambient = net.ambient.0;
+
+    // Fixed pressures and fixed injections (sinks, sources, mass-flow plants).
+    let mut fixed: Vec<Option<f64>> = vec![None; nj];
+    let mut s_base = vec![0.0; nj];
+    for f in net.feeds.iter().filter(|f| f.in_service) {
+        if let Some(slot) = fixed.get_mut(f.junction.0) {
+            *slot = Some(f.pressure.0);
+        }
+    }
+    for p in net.plants.iter().filter(|p| p.in_service) {
+        if let Some(slot) = fixed.get_mut(p.outlet.0) {
+            *slot = Some(p.supply_pressure.0);
+        }
+        match p.control {
+            PlantControl::Lift(lift) => {
+                if let Some(slot) = fixed.get_mut(p.inlet.0) {
+                    *slot = Some(p.supply_pressure.0 - lift.0);
+                }
+            }
+            PlantControl::MassFlow(m) => add(&mut s_base, p.inlet.0, -m.0),
+        }
+    }
+    for s in net.sinks.iter().filter(|s| s.in_service) {
+        add(&mut s_base, s.junction.0, -s.mass_flow.0);
+    }
+    for s in net.sources.iter().filter(|s| s.in_service) {
+        add(&mut s_base, s.junction.0, s.mass_flow.0);
+    }
+
+    // Branches and islands.
+    let mut branches: Vec<(usize, usize, Of)> = Vec::new();
+    for (i, p) in net.pipes.iter().enumerate().filter(|(_, p)| p.in_service) {
+        branches.push((p.from.0, p.to.0, Of::Pipe(i)));
+    }
+    for (i, v) in net.valves.iter().enumerate().filter(|(_, v)| v.in_service && v.open) {
+        branches.push((v.from.0, v.to.0, Of::Valve(i)));
+    }
+    for (i, p) in net.pumps.iter().enumerate().filter(|(_, p)| p.in_service) {
+        branches.push((p.from.0, p.to.0, Of::Pump(i)));
+    }
+    let mut parent: Vec<usize> = (0..nj).collect();
+    for &(f, t, _) in &branches {
+        let (a, b) = (find(&mut parent, f), find(&mut parent, t));
+        if a != b {
+            if let Some(slot) = parent.get_mut(a) {
+                *slot = b;
+            }
+        }
+    }
+    let root: Vec<usize> = (0..nj).map(|j| find(&mut parent, j)).collect();
+    let mut has_fixed = vec![false; nj];
+    for (j, fx) in fixed.iter().enumerate() {
+        if fx.is_some() {
+            if let Some(slot) = root.get(j).and_then(|&r| has_fixed.get_mut(r)) {
+                *slot = true;
+            }
+        }
+    }
+    let supplied: Vec<bool> = root.iter().map(|&r| has_fixed.get(r).copied().unwrap_or(false)).collect();
+    // Demand in unsupplied parts.
+    let mut demand_at = vec![0.0; nj];
+    for (j, s) in s_base.iter().enumerate() {
+        add(&mut demand_at, j, s.abs());
+    }
+    for c in net.consumers.iter().filter(|c| consumer_flows(c)) {
+        add(&mut demand_at, c.inlet.0, 1.0);
+        add(&mut demand_at, c.outlet.0, 1.0);
+    }
+    let mut dead_roots: Vec<usize> = Vec::new();
+    let mut demand_kg_per_s = 0.0;
+    for (j, (&r, &d)) in root.iter().zip(&demand_at).enumerate() {
+        if d > 0.0 && !supplied.get(j).copied().unwrap_or(false) {
+            dead_roots.push(r);
+            demand_kg_per_s += s_base.get(j).copied().unwrap_or(0.0).abs();
+        }
+    }
+    for c in net.consumers.iter().filter(|c| consumer_flows(c)) {
+        let unsupplied_end = !supplied.get(c.inlet.0).copied().unwrap_or(false)
+            || !supplied.get(c.outlet.0).copied().unwrap_or(false);
+        if unsupplied_end {
+            demand_kg_per_s += consumer_flow(c, ambient + 50.0, fluid).abs();
+        }
+    }
+    if !dead_roots.is_empty() {
+        dead_roots.sort_unstable();
+        dead_roots.dedup();
+        let junctions = (0..nj)
+            .filter(|&j| root.get(j).is_some_and(|r| dead_roots.binary_search(r).is_ok()))
+            .map(|j| junction_ref(net, j))
+            .collect();
+        return Err(Error::Unsupplied { junctions, demand_kg_per_s });
+    }
+
+    // The two linear systems.
+    let active: Vec<(usize, usize, Of)> =
+        branches.into_iter().filter(|(f, _, _)| supplied.get(*f).copied().unwrap_or(false)).collect();
+    let singular = |message: &str, fix: &str| Error::Infeasible {
+        element: ElementRef::network(),
+        message: message.into(),
+        fix: fix.into(),
+    };
+    let pairs: Vec<(usize, usize)> = active.iter().map(|&(f, t, _)| (f, t)).collect();
+    let ideal: Vec<bool> = active
+        .iter()
+        .map(|&(_, _, of)| match of {
+            Of::Pipe(i) => net.pipes.get(i).is_some_and(|x| x.length.0 == 0.0 && x.loss_coefficient == 0.0),
+            Of::Valve(i) => net.valves.get(i).is_some_and(|x| x.loss_coefficient == 0.0),
+            Of::Pump(_) => false,
+        })
+        .collect();
+    let hsys = hydraulic::System::new(&pairs, ideal, &fixed, &supplied).map_err(|e| match e {
+        hydraulic::Build::TwoFixed(a, b) => Error::Infeasible {
+            element: junction_ref(net, b),
+            message: format!(
+                "its fixed pressure and the one at {} are joined by valves or zero-length pipes without loss",
+                junction_ref(net, a)
+            ),
+            fix:
+                "give one of the connecting valves or pipes a loss coefficient, or remove one fixed pressure"
+                    .into(),
+        },
+        hydraulic::Build::Singular => {
+            singular("the pressure equations cannot be set up", "report this network as a bug")
+        }
+    })?;
+    let mut row = vec![None; nj];
+    let mut n_rows = 0;
+    for (j, sup) in supplied.iter().enumerate() {
+        if *sup {
+            if let Some(slot) = row.get_mut(j) {
+                *slot = Some(n_rows);
+            }
+            n_rows += 1;
+        }
+    }
+    let mut couplings: Vec<(usize, usize)> = Vec::new();
+    for &(f, t, _) in &active {
+        couplings.push((t, f));
+        couplings.push((f, t));
+    }
+    for c in net.consumers.iter().filter(|c| consumer_flows(c)) {
+        couplings.push((c.outlet.0, c.inlet.0));
+    }
+    let tsys = thermal::System::new(row, &couplings).map_err(|_| {
+        singular("the temperature equations cannot be set up", "report this network as a bug")
+    })?;
+
+    // Start: every junction at the hottest inflow temperature.
+    let hottest = net
+        .plants
+        .iter()
+        .filter(|p| p.in_service)
+        .map(|p| p.supply_temperature.0)
+        .chain(net.feeds.iter().filter(|f| f.in_service).map(|f| f.temperature.0))
+        .chain(net.sources.iter().filter(|s| s.in_service).filter_map(|s| s.temperature.map(|t| t.0)))
+        .fold(f64::NAN, f64::max);
+    let t0 = if hottest.is_finite() { hottest } else { ambient };
+    let mut t: Vec<f64> =
+        (0..nj).map(|j| if supplied.get(j).copied().unwrap_or(false) { t0 } else { f64::NAN }).collect();
+    let mut p = vec![f64::NAN; nj];
+    let mut q: Vec<f64> = active
+        .iter()
+        .map(|&(_, _, of)| match of {
+            Of::Pipe(i) => net.pipes.get(i).map_or(0.0, |x| 100.0 * area(x.diameter.0)),
+            Of::Valve(i) => net.valves.get(i).map_or(0.0, |x| 100.0 * area(x.diameter.0)),
+            Of::Pump(i) => net.pumps.get(i).map_or(0.0, |x| 1000.0 * start_flow(&x.curve)),
+        })
+        .collect();
+
+    let settings = hydraulic::Settings {
+        tolerance: options.pressure_tolerance.0,
+        max_iterations: options.max_iterations,
+    };
+    let mut residuals = Vec::new();
+    // Stagnant water reaches its surroundings: a junction nothing flows into takes the mean
+    // ambient temperature of its pipes. Fluid properties are evaluated inside the fluid's
+    // range: a stagnant junction may lie outside it without anything flowing there.
+    let mut stagnant = vec![0.0; nj];
+    let mut pipes_at = vec![0.0; nj];
+    for &(f, to, of) in &active {
+        if let Some(x) = match of {
+            Of::Pipe(i) => net.pipes.get(i),
+            _ => None,
+        } {
+            let ta = x.ambient.map_or(ambient, |v| v.0);
+            for j in [f, to] {
+                add(&mut stagnant, j, ta);
+                add(&mut pipes_at, j, 1.0);
+            }
+        }
+    }
+    for (s, n) in stagnant.iter_mut().zip(&pipes_at) {
+        *s = if *n > 0.0 { *s / n } else { ambient };
+    }
+    let mut still = vec![false; nj];
+    let range = fluid.range();
+    let props = |t: f64| Kelvin(range.map_or(t, |(lo, hi)| t.clamp(lo.0, hi.0)));
+
+    let mut changes = Vec::new();
+    let mut hydraulic_iterations = 0;
+    let mut coupling = 0;
+    let mut cflow = vec![0.0; net.consumers.len()];
+    let mut injection = vec![0.0; nj];
+    let mut edges: Vec<Edge> = Vec::with_capacity(active.len());
+    loop {
+        coupling += 1;
+        // Laws from the current temperatures.
+        edges.clear();
+        for &(f, to, of) in &active {
+            let tm = props(f64::midpoint(at(&t, f), at(&t, to)));
+            let rho = fluid.density(tm);
+            let dz = net.junctions.get(to).map_or(0.0, |j| j.elevation.0)
+                - net.junctions.get(f).map_or(0.0, |j| j.elevation.0);
+            let law = match of {
+                Of::Pipe(i) => {
+                    let x = net.pipes.get(i);
+                    let (d, l, k, zeta) = x.map_or((1.0, 1.0, 0.0, 0.0), |x| {
+                        (x.diameter.0, x.length.0, x.roughness.0, x.loss_coefficient)
+                    });
+                    let a = area(d);
+                    let mu = fluid.viscosity(tm);
+                    Law::Pipe {
+                        c1: mu * l / (2.0 * rho * d * d * a),
+                        kappa: 4.0 / (core::f64::consts::PI * d * mu),
+                        rel: k / d,
+                        c2: zeta / (2.0 * rho * a * a),
+                    }
+                }
+                Of::Valve(i) => {
+                    let x = net.valves.get(i);
+                    let (d, zeta) = x.map_or((1.0, 0.0), |x| (x.diameter.0, x.loss_coefficient));
+                    let a = area(d);
+                    Law::Valve { c2: zeta / (2.0 * rho * a * a) }
+                }
+                Of::Pump(i) => Law::Pump {
+                    curve: net
+                        .pumps
+                        .get(i)
+                        .map_or(crate::model::PumpCurve::coefficients(0.0, 0.0, 0.0), |x| x.curve),
+                    rho,
+                },
+            };
+            edges.push(Edge { from: f, to, c: rho * G * dz, law });
+        }
+        // Consumer flows from the current temperatures.
+        let mut s = s_base.clone();
+        for (i, c) in net.consumers.iter().enumerate() {
+            let m = if consumer_flows(c) {
+                let t_in = at(&t, c.inlet.0);
+                if coupling > 1 {
+                    if let ConsumerControl::ReturnTemperature(tr) = c.control {
+                        if t_in - tr.0 <= 1e-3 {
+                            return Err(return_too_high(net, i, t_in, tr.0));
+                        }
+                    }
+                }
+                consumer_flow(c, t_in, fluid)
+            } else {
+                0.0
+            };
+            if let Some(slot) = cflow.get_mut(i) {
+                *slot = m;
+            }
+            if m > 0.0 {
+                add(&mut s, c.inlet.0, -m);
+                add(&mut s, c.outlet.0, m);
+            }
+        }
+
+        let outcome =
+            hydraulic::solve(&hsys, &edges, &s, &mut q, &mut p, &settings).map_err(|e| match e {
+                hydraulic::Failure::NotConverged { iterations, residual, worst } => {
+                    Error::NotConverged(Box::new(NotConverged {
+                        stage: Stage::Hydraulic,
+                        iterations,
+                        residual,
+                        tolerance: settings.tolerance,
+                        unit: "Pa",
+                        worst: active.get(worst).map(|&(_, _, of)| edge_ref(net, of)),
+                    }))
+                }
+                hydraulic::Failure::Singular => singular(
+                    "the pressure equations are singular or diverge",
+                    "check for loops of pumps or ideal connections between different fixed pressures",
+                ),
+            })?;
+        hydraulic_iterations += outcome.iterations;
+        residuals.extend(outcome.residuals);
+
+        // Injections of fixed-pressure junctions: what balances them.
+        injection.fill(0.0);
+        for (b, &(f, to, _)) in active.iter().enumerate() {
+            add(&mut injection, f, at(&q, b));
+            add(&mut injection, to, -at(&q, b));
+        }
+        for ((inj, sj), fx) in injection.iter_mut().zip(&s).zip(&fixed) {
+            *inj = if fx.is_some() { *inj - sj } else { 0.0 };
+        }
+
+        // Temperatures.
+        // Flows at round-off level carry nothing (a dead end's flow is zero up to its sign).
+        let mut transfers = Vec::with_capacity(active.len() + net.consumers.len());
+        let noise = 1e-12 * q.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+        for (b, &(f, to, of)) in active.iter().enumerate() {
+            let qb = at(&q, b);
+            let (up, down) = if qb >= 0.0 { (f, to) } else { (to, f) };
+            let mass = if qb.abs() > noise { qb.abs() } else { 0.0 };
+            let (a, bb) = match of {
+                Of::Pipe(i) => match net.pipes.get(i) {
+                    Some(x) if mass > 0.0 => {
+                        let cp = fluid.heat_capacity(props(at(&t, up)));
+                        let ta = x.ambient.map_or(ambient, |v| v.0);
+                        let a = (-x.heat_loss.0 * x.length.0 / (mass * cp)).exp();
+                        (a, ta * (1.0 - a))
+                    }
+                    _ => (1.0, 0.0),
+                },
+                Of::Valve(_) | Of::Pump(_) => (1.0, 0.0),
+            };
+            transfers.push(Transfer { up, down, mass, a, b: bb });
+        }
+        for (i, c) in net.consumers.iter().enumerate() {
+            let m = at(&cflow, i);
+            if m > 0.0 {
+                let (a, b) = consumer_transfer(c, m, at(&t, c.inlet.0), fluid);
+                transfers.push(Transfer { up: c.inlet.0, down: c.outlet.0, mass: m, a, b });
+            }
+        }
+        let mut inflows: Vec<(usize, f64, f64)> = Vec::new();
+        // A source without a temperature enters at its junction's: it does not take part in
+        // the junction's mixing.
+        for src in net.sources.iter().filter(|s| s.in_service && s.mass_flow.0 > 0.0) {
+            if let Some(ts) = src.temperature {
+                inflows.push((src.junction.0, src.mass_flow.0, ts.0));
+            }
+        }
+        for f in net.feeds.iter().filter(|f| f.in_service) {
+            let m = at(&injection, f.junction.0);
+            if m > 0.0 {
+                inflows.push((f.junction.0, m, f.temperature.0));
+            }
+        }
+        for pl in net.plants.iter().filter(|p| p.in_service) {
+            let m = at(&injection, pl.outlet.0);
+            if m > 0.0 {
+                inflows.push((pl.outlet.0, m, pl.supply_temperature.0));
+            }
+        }
+        let mut t_new = t.clone();
+        thermal::solve(&tsys, &transfers, &inflows, &stagnant, fluid, &props, &mut t_new, &mut still).map_err(|_| {
+            singular(
+                "the temperatures are undetermined: water circulates in a loop without heat loss or inflow",
+                "give a pipe in the loop a heat-loss coefficient or connect the loop to a plant",
+            )
+        })?;
+        let mut change: f64 = 0.0;
+        let mut worst = 0;
+        for (j, (a, b)) in t_new.iter().zip(&t).enumerate() {
+            if supplied.get(j).copied().unwrap_or(false) {
+                let d = (a - b).abs();
+                // A NaN change is the largest.
+                if d.is_nan() || d > change {
+                    change = d;
+                    worst = j;
+                }
+            }
+        }
+        t = t_new;
+        changes.push(change);
+        if coupling > 1 && change <= options.temperature_tolerance.0 {
+            break;
+        }
+        if coupling >= options.max_coupling_iterations {
+            return Err(Error::NotConverged(Box::new(NotConverged {
+                stage: Stage::Coupling,
+                iterations: coupling,
+                residual: change,
+                tolerance: options.temperature_tolerance.0,
+                unit: "K",
+                worst: Some(junction_ref(net, worst)),
+            })));
+        }
+    }
+
+    // Physical checks.
+    for j in 0..nj {
+        if !supplied.get(j).copied().unwrap_or(false) {
+            continue;
+        }
+        let (pj, tj) = (at(&p, j), at(&t, j));
+        if !pj.is_finite() || !tj.is_finite() {
+            return Err(singular("the solution is not finite", "report this network as a bug"));
+        }
+        if pj + ATMOSPHERE < 0.0 {
+            return Err(Error::Infeasible {
+                element: junction_ref(net, j),
+                message: format!(
+                    "the absolute pressure would be {:.3} bar, below vacuum",
+                    (pj + ATMOSPHERE) / 1e5
+                ),
+                fix: "raise the supply pressure or lift, enlarge the pipes or reduce the demand".into(),
+            });
+        }
+        let out_of_range = !still.get(j).copied().unwrap_or(false)
+            && match range {
+                Some((lo, hi)) => tj < lo.0 - 1e-9 || tj > hi.0 + 1e-9,
+                None => !fluid.valid_at(Kelvin(tj)),
+            };
+        if out_of_range {
+            let (lo, hi) = range.map_or((f64::NAN, f64::NAN), |(a, b)| (a.celsius(), b.celsius()));
+            return Err(Error::Infeasible {
+                element: junction_ref(net, j),
+                message: if range.is_some() {
+                    format!(
+                        "the temperature would be {:.2} °C, outside {lo}–{hi} °C, the range of the {} properties",
+                        tj - 273.15,
+                        fluid.name()
+                    )
+                } else {
+                    format!("the fluid properties are not positive at {:.2} °C", tj - 273.15)
+                },
+                fix: "check supply, return and ambient temperatures and the heat demand".into(),
+            });
+        }
+    }
+
+    // Results.
+    let mut junctions = vec![None; nj];
+    for (j, slot) in junctions.iter_mut().enumerate() {
+        if supplied.get(j).copied().unwrap_or(false) {
+            *slot = Some(JunctionResult { pressure: Pascals(at(&p, j)), temperature: Kelvin(at(&t, j)) });
+        }
+    }
+    let mut pipes = vec![None; net.pipes.len()];
+    let mut valves = vec![None; net.valves.len()];
+    let mut pumps = vec![None; net.pumps.len()];
+    let mut summary = Summary::default();
+    for (b, &(f, to, of)) in active.iter().enumerate() {
+        let qb = at(&q, b);
+        let (up, down) = if qb >= 0.0 { (f, to) } else { (to, f) };
+        let tm = props(f64::midpoint(at(&t, f), at(&t, to)));
+        let rho = fluid.density(tm);
+        let dp = at(&p, f) - at(&p, to);
+        match of {
+            Of::Pipe(i) => {
+                let Some(x) = net.pipes.get(i) else { continue };
+                let a = area(x.diameter.0);
+                let mu = fluid.viscosity(tm);
+                let re = 4.0 * qb.abs() / (core::f64::consts::PI * x.diameter.0 * mu);
+                let t_in = at(&t, up);
+                let cp = fluid.heat_capacity(Kelvin(t_in));
+                let ta = x.ambient.map_or(ambient, |v| v.0);
+                let mass = qb.abs();
+                let t_out = if mass > 0.0 {
+                    let k = (-x.heat_loss.0 * x.length.0 / (mass * cp)).exp();
+                    ta + (t_in - ta) * k
+                } else {
+                    at(&t, down)
+                };
+                let heat_loss = if mass > 0.0 {
+                    mass * (fluid.enthalpy(Kelvin(t_in)) - fluid.enthalpy(Kelvin(t_out)))
+                } else {
+                    0.0
+                };
+                summary.heat_loss.0 += heat_loss;
+                let v = qb / (rho * a);
+                if summary.max_velocity.is_none_or(|(_, m)| v.abs() > m.0) {
+                    summary.max_velocity = Some((PipeId(i), MetresPerSecond(v.abs())));
+                }
+                if let Some(slot) = pipes.get_mut(i) {
+                    *slot = Some(PipeResult {
+                        mass_flow: KilogramsPerSecond(qb),
+                        velocity: MetresPerSecond(v),
+                        pressure_drop: Pascals(dp),
+                        inlet_temperature: Kelvin(t_in),
+                        outlet_temperature: Kelvin(t_out),
+                        heat_loss: Watts(heat_loss),
+                        reynolds: re,
+                        friction_factor: crate::friction::factor(re, x.roughness.0 / x.diameter.0),
+                    });
+                }
+            }
+            Of::Valve(i) => {
+                if let Some(slot) = valves.get_mut(i) {
+                    *slot =
+                        Some(ValveResult { mass_flow: KilogramsPerSecond(qb), pressure_drop: Pascals(dp) });
+                }
+            }
+            Of::Pump(i) => {
+                let power = qb / rho * (-dp);
+                summary.pump_power.0 += power;
+                if let Some(slot) = pumps.get_mut(i) {
+                    *slot = Some(PumpResult {
+                        mass_flow: KilogramsPerSecond(qb),
+                        lift: Pascals(-dp),
+                        power: Watts(power),
+                    });
+                }
+            }
+        }
+    }
+    // Closed valves between supplied junctions.
+    for (i, v) in net.valves.iter().enumerate() {
+        if v.in_service && !v.open {
+            let both = supplied.get(v.from.0).copied().unwrap_or(false)
+                && supplied.get(v.to.0).copied().unwrap_or(false);
+            if both {
+                if let Some(slot) = valves.get_mut(i) {
+                    *slot = Some(ValveResult {
+                        mass_flow: KilogramsPerSecond(0.0),
+                        pressure_drop: Pascals(at(&p, v.from.0) - at(&p, v.to.0)),
+                    });
+                }
+            }
+        }
+    }
+    let mut plants = vec![None; net.plants.len()];
+    for (i, pl) in net.plants.iter().enumerate() {
+        if !pl.in_service || !supplied.get(pl.outlet.0).copied().unwrap_or(false) {
+            continue;
+        }
+        let m = at(&injection, pl.outlet.0);
+        let (t_in, t_out) = (at(&t, pl.inlet.0), pl.supply_temperature.0);
+        let rho = fluid.density(Kelvin(t_in));
+        let (p_in, p_out) = (at(&p, pl.inlet.0), at(&p, pl.outlet.0));
+        let heat = m * (fluid.enthalpy(Kelvin(t_out)) - fluid.enthalpy(Kelvin(t_in)));
+        let power = m / rho * (p_out - p_in);
+        summary.plant_heat.0 += heat;
+        summary.pump_power.0 += power;
+        if let Some(slot) = plants.get_mut(i) {
+            *slot = Some(PlantResult {
+                mass_flow: KilogramsPerSecond(m),
+                inlet_pressure: Pascals(p_in),
+                outlet_pressure: Pascals(p_out),
+                inlet_temperature: Kelvin(t_in),
+                outlet_temperature: Kelvin(t_out),
+                heat: Watts(heat),
+                pump_power: Watts(power),
+            });
+        }
+    }
+    let feeds = net
+        .feeds
+        .iter()
+        .map(|f| {
+            (f.in_service && supplied.get(f.junction.0).copied().unwrap_or(false))
+                .then(|| FeedResult { mass_flow: KilogramsPerSecond(at(&injection, f.junction.0)) })
+        })
+        .collect();
+    let mut consumers = vec![None; net.consumers.len()];
+    for (i, c) in net.consumers.iter().enumerate() {
+        let both = supplied.get(c.inlet.0).copied().unwrap_or(false)
+            && supplied.get(c.outlet.0).copied().unwrap_or(false);
+        if !c.in_service || !both {
+            continue;
+        }
+        let m = at(&cflow, i);
+        let t_in = at(&t, c.inlet.0);
+        let (a, b) = consumer_transfer(c, m, t_in, fluid);
+        let t_out = if m > 0.0 { a * t_in + b } else { t_in };
+        let heat =
+            if m > 0.0 { m * (fluid.enthalpy(Kelvin(t_in)) - fluid.enthalpy(Kelvin(t_out))) } else { 0.0 };
+        if m > 0.0 {
+            if let Some((lo, _)) = range {
+                if t_out < lo.0 {
+                    return Err(Error::Infeasible {
+                        element: ElementRef::new(Kind::Consumer, i, c.name.as_deref()),
+                        message: format!(
+                            "its return temperature would be {:.2} °C, below freezing",
+                            t_out - 273.15
+                        ),
+                        fix: "raise its mass flow or lower its heat demand".into(),
+                    });
+                }
+            }
+        }
+        let dp = at(&p, c.inlet.0) - at(&p, c.outlet.0);
+        summary.consumer_heat.0 += heat;
+        if m > 0.0 && summary.worst_consumer.is_none_or(|(_, w)| dp < w.0) {
+            summary.worst_consumer = Some((ConsumerId(i), Pascals(dp)));
+        }
+        if let Some(slot) = consumers.get_mut(i) {
+            *slot = Some(ConsumerResult {
+                mass_flow: KilogramsPerSecond(m),
+                inlet_temperature: Kelvin(t_in),
+                outlet_temperature: Kelvin(t_out),
+                differential_pressure: Pascals(dp),
+                heat: Watts(heat),
+            });
+        }
+    }
+    for (j, r) in junctions.iter().enumerate() {
+        if let Some(r) = r {
+            if summary.min_pressure.is_none_or(|(_, m)| r.pressure.0 < m.0) {
+                summary.min_pressure = Some((JunctionId(j), r.pressure));
+            }
+        }
+    }
+
+    Ok(Solution {
+        network: net.clone(),
+        junctions,
+        pipes,
+        valves,
+        pumps,
+        plants,
+        feeds,
+        consumers,
+        summary,
+        report: Report {
+            version: env!("CARGO_PKG_VERSION"),
+            method: "global gradient algorithm with exact line search; linear temperature system; fixed-point coupling",
+            pressure_tolerance: options.pressure_tolerance.0,
+            temperature_tolerance: options.temperature_tolerance.0,
+            coupling_iterations: coupling,
+            hydraulic_iterations,
+            residuals,
+            temperature_changes: changes,
+        },
+    })
+}
+
+fn return_too_high(net: &Network, i: usize, t_in: f64, t_return: f64) -> Error {
+    let c = net.consumers.get(i);
+    Error::Infeasible {
+        element: ElementRef::new(Kind::Consumer, i, c.and_then(|c| c.name.as_deref())),
+        message: format!(
+            "the supply temperature reaching it, {:.2} °C, is not above its return temperature {:.2} °C",
+            t_in - 273.15,
+            t_return - 273.15
+        ),
+        fix: "raise the supply temperature, insulate the pipes to it, or lower its return temperature".into(),
+    }
+}
+
+fn area(d: f64) -> f64 {
+    core::f64::consts::PI * d * d / 4.0
+}
+
+/// A volume flow on the falling part of a pump curve to start from.
+fn start_flow(curve: &crate::model::PumpCurve) -> f64 {
+    // Where the lift has fallen to half, if the curve gets there; else a small flow.
+    let (a0, a1, a2) = (curve.a0, curve.a1, curve.a2);
+    let half = 0.5 * a0;
+    let v = if a2 < 0.0 {
+        let disc = a1 * a1 + 4.0 * a2 * half;
+        if disc >= 0.0 { (-a1 - disc.sqrt()) / (2.0 * a2) } else { f64::NAN }
+    } else if a1 < 0.0 {
+        -half / a1
+    } else {
+        f64::NAN
+    };
+    if v.is_finite() && v > 0.0 { v } else { 0.01 }
+}

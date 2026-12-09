@@ -1,11 +1,14 @@
 # Security policy
 
-pipegrid will read network models from files and other parties. On any input, each of these
-is a bug; please report it privately:
+pipegrid reads network models from files that may come from other parties. On any input
+within the configured `Limits`, each of these is a bug; please report it privately:
 
-- a panic, a hang, or unbounded memory;
+- a panic, a hang, or memory beyond what the input size explains;
 - a result reported as converged that does not satisfy the network equations within the stated tolerance;
-- a network accepted that is physically or topologically inconsistent without a warning.
+- a physically or topologically inconsistent network accepted without an error.
+
+Solve time grows with how densely a network is meshed. A service that solves networks from
+untrusted users should set `Limits` well below the defaults and bound the time it allows.
 
 ## Reporting
 

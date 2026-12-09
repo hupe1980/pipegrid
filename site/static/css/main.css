@@ -303,3 +303,29 @@ section[aria-labelledby] { margin: 3.5rem 0; }
 .faq summary { cursor: pointer; font-weight: 650; }
 .faq summary:hover { color: var(--accent); }
 .faq details p { margin: 0.6rem 0 0; color: var(--fg-muted); }
+
+/* Landing page: hero with an example, figures, features, questions, closing call. */
+.hero-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2.5rem; align-items: center; }
+@media (min-width: 64rem) { .hero-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr); gap: 3.5rem; } }
+.hero .hl { color: var(--accent); }
+.hero-grid pre { margin: 0; }
+.note { color: var(--fg-muted); font-size: 0.88rem; }
+.stats { border-block: 1px solid var(--line); background: var(--bg-raised); padding: 2rem 0 1.4rem; }
+.stats dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(14rem, 100%), 1fr)); gap: 1.5rem; margin: 0; }
+.stats dt { font-size: 0.8rem; color: var(--fg-faint); text-transform: uppercase; letter-spacing: 0.05em; }
+.stats dd { margin: 0.2rem 0; font-size: 1.9rem; font-weight: 700; letter-spacing: -0.02em; font-variant-numeric: tabular-nums; }
+.stats dl p { margin: 0; font-size: 0.88rem; color: var(--fg-muted); }
+.stats .note { margin: 1.2rem 0 0; }
+.section-title { font-size: clamp(1.5rem, 1.2rem + 1vw, 2rem); margin: 4.5rem 0 1.2rem; }
+.features { grid-template-columns: repeat(auto-fit, minmax(min(19rem, 100%), 1fr)); }
+.faq details { max-width: var(--measure); border-bottom: 1px solid var(--line); padding: 0.95rem 0; }
+.faq summary { cursor: pointer; font-weight: 650; list-style: none; display: flex; justify-content: space-between; gap: 1rem; }
+.faq summary::-webkit-details-marker { display: none; }
+.faq summary::after { content: "+"; color: var(--fg-faint); font-weight: 400; }
+.faq details[open] summary::after { content: "−"; }
+.faq summary:hover { color: var(--accent); }
+.faq details p { margin: 0.6rem 0 0; color: var(--fg-muted); }
+.closing { margin: 4.5rem auto 0; padding: 3rem 1.5rem; text-align: center; border: 1px solid var(--line); border-radius: calc(var(--radius) + 6px); background: var(--bg-raised); max-width: 73rem; }
+.closing h2 { margin: 0 0 0.5rem; }
+.closing p { margin: 0 auto; color: var(--fg-muted); }
+.closing .cta { justify-content: center; }

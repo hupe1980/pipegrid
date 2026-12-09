@@ -1,0 +1,104 @@
++++
+title = "The model"
+description = "Elements, units, pipegrid JSON and the result tables."
+weight = 20
++++
+
+## Elements
+
+A network is a set of junctions and the elements that connect them or attach to them.
+Every element can be named and taken out of service.
+
+| Element | Connects | Given | Defaults |
+|---|---|---|---|
+| Junction | | elevation | 0 m |
+| Pipe | from → to | length (≥ 0), inner diameter | roughness 0.1 mm, heat loss 0 W/(m·K), ambient of the network (10 °C), loss coefficient ζ 0 |
+| Valve | from → to | diameter | ζ 0, open |
+| Pump | suction → discharge | lift as a quadratic in volume flow | |
+| Plant | inlet (return) → outlet (supply) | supply pressure, supply temperature, and a pressure lift or a mass flow | |
+| Feed | junction | pressure and temperature | |
+| Sink | junction | mass flow drawn | |
+| Source | junction | mass flow fed in; optionally its temperature | enters at its junction's temperature |
+| Consumer | inlet (supply) → outlet (return) | heat demand, and a temperature drop, a return temperature or a mass flow | |
+
+An elevated junction is `net.add(Junction::at(m(12.0)))`; `net.ambient = celsius(8.0)` sets
+the temperature of the surroundings for pipes without their own.
+
+A pipe of length 0 without loss coefficient and an open valve with ζ = 0 are ideal
+connections: their two junctions share one pressure, apart from the difference in elevation.
+
+Flow direction is a result. A pipe's mass flow is positive from `from` to `to`; a negative
+value means the water flows the other way, and its inlet and outlet temperatures follow the
+water.
+
+## The fluid
+
+`Fluid::water()` is liquid water from 0 °C to 150 °C with density, viscosity and heat
+capacity depending on temperature. `Fluid::constant(ρ, μ, c_p)` and `Fluid::custom` take
+other liquids; each property is constant, linear in temperature or a table.
+
+## Units
+
+In Rust, every quantity is a type: `Pascals`, `Kelvin`, `KelvinDelta`, `Metres`,
+`KilogramsPerSecond`, `Watts` and so on, made with `bar(…)`, `celsius(…)`, `k(…)`, `m(…)`,
+`mm(…)`, `kg_per_s(…)`, `kw(…)`, `w_per_mk(…)`. Pressures are gauge pressures.
+
+In JSON and in the result tables the unit is part of the field name: `pressure_bar`,
+`supply_c`, `inner_diameter_mm`, `heat_kw`, `mdot_kg_per_s`.
+
+## pipegrid JSON
+
+```json
+{
+  "format": "pipegrid",
+  "version": 1,
+  "fluid": "water",
+  "ambient_c": 10,
+  "junctions": [{ "name": "plant out" }, {}, {}, { "elevation_m": 4 }],
+  "plants": [{ "inlet": 3, "outlet": 0, "supply_pressure_bar": 6, "lift_bar": 3, "supply_c": 80 }],
+  "pipes": [
+    { "from": 0, "to": 1, "length_m": 300, "inner_diameter_mm": 100, "heat_loss_w_per_mk": 0.25 },
+    { "from": 2, "to": 3, "length_m": 300, "inner_diameter_mm": 100, "heat_loss_w_per_mk": 0.25 }
+  ],
+  "consumers": [{ "inlet": 1, "outlet": 2, "heat_kw": 250, "return_c": 45 }]
+}
+```
+
+- Junctions are referred to by their position in `junctions`.
+- Unknown fields are refused, so a misspelt field is an error, not a silent default.
+- `fluid` is `"water"` or an object with `density_kg_per_m3`, `viscosity_pa_s` and
+  `heat_capacity_j_per_kgk`, each a number, `{"linear_k": [value at 0 K, change per K]}` or
+  `{"table_c": [[°C, value], …]}`.
+- A pump's `lift_bar` is `[a0, a1, a2]`: lift in bar for a volume flow `V` in m³/h,
+  `a0 + a1·V + a2·V²`.
+- A plant has exactly one of `lift_bar` and `mdot_kg_per_s`; a consumer exactly one of
+  `dt_k`, `return_c` and `mdot_kg_per_s`. A source's `temperature_c` is optional.
+- `Network::to_json` writes a network back; reading it gives the same network.
+- Loading checks size limits first (`Limits`: 256 MiB and 10 million elements by default) and
+  reports every problem of the network at once.
+
+## Result tables
+
+Each table has one row per element in id order and `NaN` where a value does not exist (an
+element out of service, a junction without supply).
+
+| Table | Columns |
+|---|---|
+| junctions | id, name, elevation_m, supplied, p_bar, t_c |
+| pipes | id, name, from, to, mdot_kg_per_s, v_m_per_s, dp_bar, t_in_c, t_out_c, heat_loss_kw, reynolds, friction_factor |
+| valves | id, name, from, to, open, mdot_kg_per_s, dp_bar |
+| pumps | id, name, from, to, mdot_kg_per_s, lift_bar, power_kw |
+| plants | id, name, inlet, outlet, control, mdot_kg_per_s, p_in_bar, p_out_bar, t_in_c, t_out_c, heat_kw, pump_power_kw |
+| feeds | id, name, junction, mdot_kg_per_s, p_bar, t_c |
+| sinks | id, name, junction, mdot_kg_per_s, p_bar, t_c |
+| sources | id, name, junction, mdot_kg_per_s, p_bar, t_c |
+| consumers | id, name, inlet, outlet, mdot_kg_per_s, t_in_c, t_out_c, dp_bar, heat_kw |
+
+`t_in_c` and `t_out_c` are where the water enters and leaves; `dp_bar` is `p_from − p_to`
+for pipes and valves and the differential pressure available across a consumer.
+
+## Options
+
+`net.solve_with(&Options { .. })` changes the tolerances and iteration limits. The defaults
+need no tuning: 1 mPa for pressures and mass balance, 0.1 mK for temperatures, 100 hydraulic
+and 100 coupling iterations.

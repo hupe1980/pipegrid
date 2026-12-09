@@ -1,0 +1,170 @@
+//! Temperatures for fixed mass flows: one sparse linear system.
+//!
+//! Along a pipe with heat-loss coefficient U′ per metre and surroundings at `T_a`, the steady
+//! energy balance `ṁ·c_p·dT/dx` = −U′·(T − `T_a`) gives the outlet temperature
+//! `T_out = T_a + (T_in − T_a)·exp(−U′·L/(ṁ·c_p))` (Frederiksen, S. & Werner, S. (2013),
+//! District Heating and Cooling, Studentlitteratur, ch. 5), exact for constant properties
+//! along the pipe. Every element passes temperature on affinely, `T_out = a·T_in + b`: a pipe
+//! as above, a valve or pump unchanged, a consumer by its control. A junction mixes what flows
+//! into it at constant enthalpy, `M·h(T_j) = Σ ṁ_b·h(T_b)`, with `h(T)` linearised around the
+//! previous temperatures, `h(T) ≈ h(T₀) + c_p(T₀)·(T − T₀)`: the equations stay linear, and at
+//! the fixed point of the coupling iteration the mixing conserves enthalpy exactly, so plant
+//! heat equals consumer heat plus pipe losses. A supplied junction nothing flows into holds
+//! stagnant water, which in steady state has reached its surroundings: it takes the given
+//! stagnation temperature (the mean ambient temperature of its pipes). With the
+//! flows fixed these are linear equations in the junction temperatures, solved at once by
+//! sparse LU, which also covers circulations without a fixed temperature in them.
+
+use crate::fluid::Fluid;
+use crate::linalg::{Pattern, Singular};
+use crate::units::Kelvin;
+
+/// A transfer from an upstream junction into a downstream junction: `T = a·T_up + b`,
+/// carried by `mass` kg/s (≥ 0).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Transfer {
+    pub up: usize,
+    pub down: usize,
+    pub mass: f64,
+    pub a: f64,
+    pub b: f64,
+}
+
+/// The fixed structure of the temperature system over the supplied junctions.
+pub(crate) struct System {
+    /// Junction → row.
+    pub row: Vec<Option<usize>>,
+    pattern: Pattern,
+    entries: usize,
+    /// (row, column) → entry position, for the possible couplings (both directions of every
+    /// branch, consumer inlet → outlet).
+    lookup: std::collections::HashMap<(usize, usize), usize>,
+}
+
+impl System {
+    pub(crate) fn new(row: Vec<Option<usize>>, couplings: &[(usize, usize)]) -> Result<System, Singular> {
+        let n = row.iter().flatten().count();
+        let mut entries: Vec<(usize, usize)> = (0..n).map(|i| (i, i)).collect();
+        let mut lookup = std::collections::HashMap::new();
+        for &(down, up) in couplings {
+            if let (Some(rd), Some(ru)) = (row.get(down).copied().flatten(), row.get(up).copied().flatten()) {
+                if rd != ru && !lookup.contains_key(&(rd, ru)) {
+                    lookup.insert((rd, ru), entries.len());
+                    entries.push((rd, ru));
+                }
+            }
+        }
+        let pattern = Pattern::new(n, &entries)?;
+        Ok(System { row, pattern, entries: entries.len(), lookup })
+    }
+}
+
+/// Junction temperatures (kelvin, per junction; in: the linearisation point, out: the new
+/// temperatures; unsupplied junctions keep their value) from transfers and fixed-temperature
+/// inflows `(junction, mass, temperature)`; junctions nothing flows into take `stagnant` (per
+/// junction) and are marked in `still`. `props` maps a temperature to the one the fluid's
+/// properties are evaluated at.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn solve(
+    sys: &System,
+    transfers: &[Transfer],
+    inflows: &[(usize, f64, f64)],
+    stagnant: &[f64],
+    fluid: &Fluid,
+    props: &dyn Fn(f64) -> Kelvin,
+    t: &mut [f64],
+    still: &mut [bool],
+) -> Result<(), Singular> {
+    // h(T₀) and c_p(T₀) of the linearised enthalpy h(T) ≈ h₀ + c·(T − T₀).
+    let lin = |t0: f64| (fluid.enthalpy(props(t0)), fluid.heat_capacity(props(t0)));
+    let n = sys.row.iter().flatten().count();
+    let mut inflow = vec![0.0; n];
+    for tr in transfers {
+        if let Some(r) = sys.row.get(tr.down).copied().flatten() {
+            add(&mut inflow, r, tr.mass);
+        }
+    }
+    for &(j, m, _) in inflows {
+        if let Some(r) = sys.row.get(j).copied().flatten() {
+            add(&mut inflow, r, m);
+        }
+    }
+    // Each row divided by M·c_p(T₀_j), so its diagonal is 1.
+    let mut values = vec![0.0; sys.entries];
+    let mut rhs = vec![0.0; n];
+    for v in values.iter_mut().take(n) {
+        *v = 1.0;
+    }
+    let mut scale = vec![0.0; n];
+    for (j, r) in sys.row.iter().enumerate() {
+        if let Some(r) = *r {
+            let total = inflow.get(r).copied().unwrap_or(0.0);
+            let none = total <= 0.0;
+            if none {
+                if let Some(x) = rhs.get_mut(r) {
+                    *x = stagnant.get(j).copied().unwrap_or(f64::NAN);
+                }
+            } else {
+                // M·(h₀_j + c_j·(T_j − T₀_j)) = Σ inflows: the constant −M·h₀_j + M·c_j·T₀_j.
+                let t0 = t.get(j).copied().unwrap_or(f64::NAN);
+                let (h0, c0) = lin(t0);
+                if let Some(x) = scale.get_mut(r) {
+                    *x = total * c0;
+                }
+                add(&mut rhs, r, (c0 * t0 - h0) / c0);
+            }
+            if let Some(s) = still.get_mut(j) {
+                *s = none;
+            }
+        }
+    }
+    // Each inflow ṁ·(h₀_b + c_b·(a·T_up + b − T₀_b)), linearised at T₀_b = a·T₀_up + b.
+    for tr in transfers {
+        let (Some(rd), Some(ru)) =
+            (sys.row.get(tr.down).copied().flatten(), sys.row.get(tr.up).copied().flatten())
+        else {
+            continue;
+        };
+        let x = scale.get(rd).copied().unwrap_or(0.0);
+        if x <= 0.0 || tr.mass <= 0.0 {
+            continue;
+        }
+        let t0 = tr.a * t.get(tr.up).copied().unwrap_or(f64::NAN) + tr.b;
+        let (h0, c0) = lin(t0);
+        let w = tr.mass * c0 * tr.a / x;
+        if rd == ru {
+            add(&mut values, rd, -w);
+        } else if let Some(&k) = sys.lookup.get(&(rd, ru)) {
+            add(&mut values, k, -w);
+        }
+        add(&mut rhs, rd, tr.mass * (h0 - c0 * t0 + c0 * tr.b) / x);
+    }
+    for &(j, m, temp) in inflows {
+        if let Some(r) = sys.row.get(j).copied().flatten() {
+            let x = scale.get(r).copied().unwrap_or(0.0);
+            if x > 0.0 && m > 0.0 {
+                add(&mut rhs, r, m * fluid.enthalpy(props(temp)) / x);
+            }
+        }
+    }
+    if n > 0 {
+        let factor = sys.pattern.factor(&values)?;
+        factor.solve_vec(&mut rhs);
+    }
+    if !rhs.iter().all(|v| v.is_finite()) {
+        return Err(Singular);
+    }
+    for (j, r) in sys.row.iter().enumerate() {
+        if let (Some(r), Some(slot)) = (r, t.get_mut(j)) {
+            *slot = rhs.get(*r).copied().unwrap_or(f64::NAN);
+        }
+    }
+    Ok(())
+}
+
+#[inline]
+fn add(v: &mut [f64], i: usize, x: f64) {
+    if let Some(slot) = v.get_mut(i) {
+        *slot += x;
+    }
+}
