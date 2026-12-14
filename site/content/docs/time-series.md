@@ -1,6 +1,6 @@
 +++
 title = "Time series and batch solves"
-description = "Run hourly profiles, select result columns, estimate memory and replay individual scenarios."
+description = "Run hourly profiles or independent design cases, estimate memory and inspect a single scenario without replay."
 weight = 25
 +++
 
@@ -127,6 +127,7 @@ year = net.solve_batch(
     keep=("consumers", "plants"),
 )
 year.consumers["dp_bar"].min()  # (8760, 2) array
+year.summary_at(-1)["heat_loss_kw"][0]  # final hour only
 year.summary["heat_loss_kw"].sum() / 1e3  # MWh
 year.plants.scenario(0).to_pandas()  # one hour as a table
 ```
@@ -141,10 +142,11 @@ GIL.
 
 ## Failures
 
-A failed scenario does not stop the others. `year.error(k)` (Python: `year.errors[k]`) is
-the error a single solve of that scenario raises; its rows are `NaN`, its summary ids -1.
-`failed()` counts them. More than a million scenarios is a `LimitError`
-(`Limits::scenarios`, Python `max_scenarios`).
+A failed scenario leaves the other results available. In Rust and Python,
+`year.error(k)` returns the failure or `None`. Failed rows have NaN measurements,
+−1 for IDs and zero iterations. Count failures with Rust `year.failed()` or
+Python `year.failed`. The default limit is one million scenarios
+(`Limits::scenarios` in Rust, `max_scenarios` in Python).
 
 ## Should I use independent scenarios?
 

@@ -57,7 +57,7 @@ link = "@/docs/supply-temperature.md"
 
 [[extra.features]]
 title = "Run a year of scenarios"
-text = "Run hourly profiles or independent design cases. Estimate output size and keep selected columns."
+text = "Estimate memory, run hourly profiles or independent design cases and inspect one result at a time."
 link = "@/docs/time-series.md"
 
 [[extra.features]]
@@ -86,6 +86,10 @@ a = "Pass hourly settings to check_service. The violated count includes each hou
 [[extra.faq]]
 q = "How is the minimum supply temperature calculated?"
 a = "lowest_supply searches between two temperatures with a default tolerance of 0.01 K. It assumes that increasing supply preserves service."
+
+[[extra.faq]]
+q = "Can I inspect a single hour without running the solver again?"
+a = "Yes. In Python, year.summary_at(k) reads one stored batch summary. For a supply search, curve.point(k) gives the answer and curve.service(k) gives the margins."
 
 [[extra.faq]]
 q = "Which gases does pipegrid support?"

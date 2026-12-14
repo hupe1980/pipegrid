@@ -1,10 +1,25 @@
 # Changelog
 
-## Unreleased
+## 0.7.0 (2026-12-14)
+
+### Breaking changes
+
+- Python `year.solution(k)` and `curve.solution(k)` count negative indices from
+  the end and raise `IndexError` for out-of-range indices.
+
+### Added
+
+- Read a single stored batch summary with `year.summary_at(k)`, a supply answer
+  with `curve.point(k)` or its margins with `curve.service(k)`. Both result types
+  expose `error(k)` for a single failure. These reads skip replay.
 
 - Check a solved liquid network with Python `solution.service()`. Inspect one
   report row with `study.scenario(k)` without replay. Rust `ServiceReport::from_hours`
   summarizes existing service results in order.
+
+### Performance and fixes
+
+- Python counts batch failures without exporting the success mask.
 - Python reads coverage and worst indices without exporting margin columns.
   The validity mask stays read-only even if a caller tries to enable writes.
 

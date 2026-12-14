@@ -156,15 +156,14 @@ columns = {"consumers": ["dp_bar"]}
 print(net.batch_output_bytes(profiles, columns=columns))
 year = net.solve_batch(profiles, columns=columns, max_output_bytes=128 * 1024**2)
 if not year.failed:
-    print(year.consumers.scenario(-1)["dp_bar"])  # last hour only
+    print(year.summary_at(-1)["heat_loss_kw"][0])  # final hour only
     print(year.summary["heat_loss_kw"].sum() / 1e3)  # MWh lost in the year
 
 # Search assumes increasing supply preserves service.
 curve = net.lowest_supply(profiles, floor_c=55, ceiling_c=95)
 if not curve.failed:
-    print(curve.supply_c.max())  # peak required supply in °C
-    margins = curve.service()  # at the chosen temperatures, without another solve
-    print(margins.pressure.worst)  # hour with least pressure to spare, or None
+    print(curve.point(-1)["supply_c"][0])  # final answer without replay
+    print(curve.service().pressure.worst)  # hour with least pressure to spare, or None
 ```
 
 Use a vector for shared demand or a matrix for individual consumers. Pass

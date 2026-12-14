@@ -88,7 +88,9 @@ the floor. The consumer index identifies the station responsible.
 
 For the margins **at** the answer, use `curve.service()` in either language.
 It builds a [service report](@/docs/service.md) from the accepted trials
-without solving again. Rust also exposes `point.service` for one hour.
+without solving again. For one hour in Python, `curve.point(k)` returns a
+one-row table and `curve.service(k)` returns its service report.
+Read `curve.error(k)` for a failed search. Rust exposes `point.service` on success.
 The smallest margin at the chosen setting can belong to a different station.
 A failed search keeps its error and has no margins.
 

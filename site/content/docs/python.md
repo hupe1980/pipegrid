@@ -1,6 +1,6 @@
 +++
 title = "Python and NumPy"
-description = "Build or load a network in Python. Read results as NumPy arrays or data frames in pandas or Polars."
+description = "Simulate district heating or gas networks in Python. Inspect a single hour or export results to NumPy, pandas or Polars."
 weight = 60
 +++
 
@@ -113,9 +113,18 @@ with `boundary_heat_kw` and `heat_residual_kw`. Both are `None` for gas and
 
 ## How do I read one hour?
 
-Use `year.consumers.scenario(-1)` for the last hour of a retained table.
-Use `year.consumers["dp_bar"]` for pressure differences over the full series.
-For a table you left out of the solve, `year.solution(k)` replays the case.
+Use `k = -1` for the last scenario. Each stored result below is available without replay.
+
+| What you need | Python |
+|---|---|
+| Summary and iteration counts | `year.summary_at(k)` |
+| Retained consumer results | `year.consumers.scenario(k)` |
+| Minimum supply and limiting consumer | `curve.point(k)` |
+| Service at the chosen supply | `curve.service(k)` |
+| Stored failure or `None` | `year.error(k)` or `curve.error(k)` |
+
+For all element tables, `year.solution(k)` or `curve.solution(k)` replays the solve.
+An out-of-range index raises `IndexError`.
 
 ## Errors
 

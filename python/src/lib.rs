@@ -251,6 +251,15 @@ fn output(mut batch: Batch, keep: Option<Vec<String>>, columns: Option<Selection
 /// A column as it crosses: (name, dtype, payload).
 type RawColumn<'py> = (&'static str, &'static str, Bound<'py, PyAny>);
 
+/// Validate before allocating any result columns or slicing a scenario list.
+fn scenario_range(len: usize, k: Option<usize>) -> PyResult<std::ops::Range<usize>> {
+    match k {
+        None => Ok(0..len),
+        Some(i) if i < len => Ok(i..i + 1),
+        Some(_) => Err(PyIndexError::new_err("scenario out of range")),
+    }
+}
+
 /// The summary columns of `summaries`; NaN and -1 where a scenario has none.
 fn summary_columns<'py>(py: Python<'py>, summaries: &[Option<&Summary>]) -> Vec<RawColumn<'py>> {
     let f = |g: &dyn Fn(&Summary) -> Option<f64>| {
@@ -595,9 +604,23 @@ mod _native {
             self.0.len()
         }
 
+        fn failed(&self) -> usize {
+            self.0.failed()
+        }
+
         /// One byte per scenario: 1 solved, 0 failed.
-        fn ok<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-            PyBytes::new(py, &(0..self.0.len()).map(|k| u8::from(self.0.ok(k))).collect::<Vec<u8>>())
+        fn ok<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+            PyBytes::new_with(py, self.0.len(), |buf| {
+                for (i, byte) in buf.iter_mut().enumerate() {
+                    *byte = u8::from(self.0.ok(i));
+                }
+                Ok(())
+            })
+        }
+
+        fn error(&self, py: Python<'_>, k: usize) -> PyResult<Option<PyErr>> {
+            scenario_range(self.0.len(), Some(k))?;
+            Ok(self.0.error(k).map(|e| to_py(py, e)))
         }
 
         /// The failed scenarios with their exceptions.
@@ -605,15 +628,15 @@ mod _native {
             (0..self.0.len()).filter_map(|k| self.0.error(k).map(|e| (k, to_py(py, e)))).collect()
         }
 
-        /// The summary of every scenario as (column, dtype, bytes); NaN and -1 where a scenario
-        /// failed or a value does not exist.
-        fn summary<'py>(&self, py: Python<'py>) -> Vec<RawColumn<'py>> {
-            let n = self.0.len();
-            let s: Vec<Option<&Summary>> = (0..n).map(|k| self.0.summary(k)).collect();
+        /// All summaries or a single stored row, with the same missing-value markers.
+        #[pyo3(signature = (k=None))]
+        fn summary<'py>(&self, py: Python<'py>, k: Option<usize>) -> PyResult<Vec<RawColumn<'py>>> {
+            let rows = scenario_range(self.0.len(), k)?;
+            let s: Vec<_> = rows.clone().map(|k| self.0.summary(k)).collect();
             let iterations = |g: &dyn Fn(&pipegrid::Scenario) -> u32| {
                 i64_bytes(
                     py,
-                    (0..n).map(|k| match self.0.scenario(k) {
+                    rows.clone().map(|k| match self.0.scenario(k) {
                         Some(Ok(sc)) => i64::from(g(sc)),
                         _ => 0,
                     }),
@@ -623,7 +646,7 @@ mod _native {
             let mut columns = summary_columns(py, &s);
             columns.push(("hydraulic_iterations", "i8", iterations(&|sc| sc.hydraulic_iterations)));
             columns.push(("coupling_iterations", "i8", iterations(&|sc| sc.coupling_iterations)));
-            columns
+            Ok(columns)
         }
 
         /// The names of the kept tables.
@@ -757,8 +780,14 @@ mod _native {
             self.0.len()
         }
 
-        fn service(&self) -> ServiceReport {
-            ServiceReport(self.0.service())
+        #[pyo3(signature = (k=None))]
+        fn service(&self, k: Option<usize>) -> PyResult<ServiceReport> {
+            let Some(k) = k else {
+                return Ok(ServiceReport(self.0.service()));
+            };
+            let point = self.0.point(k).ok_or_else(|| PyIndexError::new_err("scenario out of range"))?;
+            let hour = point.as_ref().map(|p| p.service).map_err(Clone::clone);
+            Ok(ServiceReport(pipegrid::ServiceReport::from_hours(vec![hour])))
         }
 
         fn failed(&self) -> usize {
@@ -774,11 +803,13 @@ mod _native {
             })
         }
 
-        /// Every scenario's answer as (column, dtype, payload): `supply_c`, `set_by` (text),
+        /// All answers or one stored point as (column, dtype, payload): `supply_c`, `set_by` (text),
         /// `consumer`, `solves` and the summary at the answer; NaN, -1 and `None` where a
         /// scenario has no answer.
-        fn table<'py>(&self, py: Python<'py>) -> PyResult<Vec<RawColumn<'py>>> {
-            let points: Vec<_> = self.0.points().iter().map(|p| p.as_ref().ok()).collect();
+        #[pyo3(signature = (k=None))]
+        fn table<'py>(&self, py: Python<'py>, k: Option<usize>) -> PyResult<Vec<RawColumn<'py>>> {
+            let rows = scenario_range(self.0.len(), k)?;
+            let points: Vec<_> = rows.map(|i| self.0.point(i).and_then(|p| p.as_ref().ok())).collect();
             let set_by = points.iter().map(|p| {
                 p.map(|p| match p.set_by {
                     SetBy::Floor => "floor",
@@ -813,6 +844,11 @@ mod _native {
             let summaries: Vec<Option<&Summary>> = points.iter().map(|p| p.map(|p| &p.summary)).collect();
             columns.extend(summary_columns(py, &summaries));
             Ok(columns)
+        }
+
+        fn error(&self, py: Python<'_>, k: usize) -> PyResult<Option<PyErr>> {
+            scenario_range(self.0.len(), Some(k))?;
+            Ok(self.0.error(k).map(|e| to_py(py, e)))
         }
 
         /// The scenarios without an answer, with their exceptions.

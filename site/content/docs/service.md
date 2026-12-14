@@ -68,7 +68,7 @@ and `["violated"]` count **consumers per hour**, with −1 on failure. The
 
 ## Check a year from CSV
 
-Install `pipegrid` with pip and [download check_schedule.py](https://raw.githubusercontent.com/hupe1980/pipegrid/v0.6.0/python/examples/check_schedule.py).
+Install `pipegrid` with pip and [download check_schedule.py](https://raw.githubusercontent.com/hupe1980/pipegrid/v0.7.0/python/examples/check_schedule.py).
 
 ```sh
 python check_schedule.py network.json --list-plants

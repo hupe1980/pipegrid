@@ -362,12 +362,21 @@ class BatchSolution:
     @property
     def failed(self) -> int:
         """Number of failed scenarios."""
-        return int(len(self) - np.count_nonzero(self.ok))
+        return self._native.failed()
+
+    def error(self, k: int) -> Error | None:
+        """Return the stored error at index k, or None on success."""
+        return self._native.error(_scenario_index(k, len(self)))
 
     @property
     def errors(self) -> dict[int, Error]:
         """The error of every failed scenario, by scenario."""
         return dict(self._native.errors())
+
+    def summary_at(self, k: int) -> Table:
+        """Copy the stored summary and iteration counts for one scenario without replay."""
+        columns = self._native.summary(_scenario_index(k, len(self)))
+        return Table({c: _column(d, data) for c, d, data in columns})
 
     @property
     def summary(self) -> Table:
@@ -443,7 +452,7 @@ class BatchSolution:
 
     def solution(self, k: int) -> Solution:
         """Replay one independent case or up to 64 time steps to return all tables at ``k``."""
-        return Solution(self._native.solution(k))
+        return Solution(self._native.solution(_scenario_index(k, len(self))))
 
     def __repr__(self) -> str:
         kept = ", ".join(self._kept) or "no tables"
@@ -582,9 +591,19 @@ class SupplyCurve:
         """Number of scenarios without an answer."""
         return self._native.failed()
 
-    def service(self) -> ServiceReport:
-        """Return the margins at the chosen temperatures without replaying the searches."""
-        return ServiceReport(self._native.service())
+    def point(self, k: int) -> Table:
+        """Copy one stored supply answer and its summary without replay."""
+        columns = self._native.table(_scenario_index(k, len(self)))
+        return Table({c: _column(d, data) for c, d, data in columns})
+
+    def service(self, k: int | None = None) -> ServiceReport:
+        """Read margins for all answers or one scenario at row zero, without replay."""
+        index = None if k is None else _scenario_index(k, len(self))
+        return ServiceReport(self._native.service(index))
+
+    def error(self, k: int) -> Error | None:
+        """Return the stored error at index k, or None on success."""
+        return self._native.error(_scenario_index(k, len(self)))
 
     @property
     def errors(self) -> dict[int, Error]:
@@ -593,7 +612,7 @@ class SupplyCurve:
 
     def solution(self, k: int) -> Solution:
         """Replay one independent search or up to 64 time steps for the served trial at ``k``."""
-        return Solution(self._native.solution(k))
+        return Solution(self._native.solution(_scenario_index(k, len(self))))
 
     def to_pandas(self) -> pandas.DataFrame:
         """:attr:`table` as a pandas DataFrame (needs pandas)."""
