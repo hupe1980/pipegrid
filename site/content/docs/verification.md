@@ -21,7 +21,12 @@ to 10⁻⁶, and the gas column at rest.
 
 ## Independent heat network comparison
 
-After `just python`, run `just destest` with network access. The script downloads
+After `just python`, run `just destest-offline` to check all 50 supply and return
+junctions against a direct calculation. The check applies [exponential cooling](https://www.mdpi.com/1996-1073/12/7/1215)
+along each branch and mixes returns by the number of homes served.
+The 0.000001 K tolerance measures numerical agreement for identical inputs.
+
+For an external comparison, `just destest` downloads and verifies the SHA-256 hashes of
 six [pinned submissions](https://github.com/ibpsa/project1-destest/tree/ac1488189439b341df09dbfa13b47d1ef73e6650/Networks/CE_1/Results)
 and prints pipegrid’s values followed by signed differences in CSV. Network_0 is
 the [steady-state exercise](https://publications.ibpsa.org/conference/paper/?id=bs2023_1592).

@@ -61,6 +61,10 @@ python:
 deny:
     cargo deny --all-features check
 
+# Check Network_0 against direct heat transport and mixing (run just python first).
+destest-offline:
+    "${PIPEGRID_VENV:-target/python}/bin/python" oracle/destest.py --offline
+
 # Compare Network_0 with the published submissions (run just python first).
 destest:
     "${PIPEGRID_VENV:-target/python}/bin/python" oracle/destest.py

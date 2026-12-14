@@ -17,3 +17,5 @@ VIRTUAL_ENV="$venv" "$venv/bin/maturin" develop -q --uv --locked
 "$venv/bin/mypy" pipegrid tests
 "$venv/bin/python" -m mypy.stubtest pipegrid._native
 "$venv/bin/pytest" -q --doctest-modules pipegrid tests
+cd ..
+"$venv/bin/python" -m unittest oracle.test_destest

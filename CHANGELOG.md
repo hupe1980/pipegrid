@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Check all 50 DESTEST Network_0 temperatures with `just destest-offline`.
+  The online comparison verifies all six submissions before writing CSV.
+
 ## 0.5.0 (2026-12-14)
 
 ### Breaking changes

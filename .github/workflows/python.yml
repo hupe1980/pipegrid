@@ -5,9 +5,9 @@ name: Python
 on:
   push:
     branches: [main]
-    paths: ["python/**", "src/**", "Cargo.toml", "Cargo.lock", "tools/python-*", ".github/workflows/python.yml"]
+    paths: ["python/**", "src/**", "Cargo.toml", "Cargo.lock", "tools/python-*", "oracle/*destest.py", "justfile", ".github/workflows/python.yml"]
   pull_request:
-    paths: ["python/**", "src/**", "Cargo.toml", "Cargo.lock", "tools/python-*", ".github/workflows/python.yml"]
+    paths: ["python/**", "src/**", "Cargo.toml", "Cargo.lock", "tools/python-*", "oracle/*destest.py", "justfile", ".github/workflows/python.yml"]
   workflow_dispatch:
   workflow_call:
 

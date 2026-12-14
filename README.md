@@ -14,8 +14,8 @@
 ## Status
 
 Pre-1.0. Each scenario is a steady state. The model omits heat storage and
-transport delays. See [verification](https://hupe1980.github.io/pipegrid/docs/verification/)
-for analytic tests and reference comparisons.
+transport delays. [Verification](https://hupe1980.github.io/pipegrid/docs/verification/)
+covers all 50 junction temperatures in the steady DESTEST case.
 
 ## Rust
 
