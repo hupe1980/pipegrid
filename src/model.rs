@@ -386,7 +386,8 @@ pub enum PlantControl {
 
 /// A heat plant with its circulation pump: takes water back at its inlet (return line),
 /// heats it to the supply temperature and delivers it at its outlet (supply line) at the
-/// supply pressure.
+/// supply pressure. Supply and return flows must match within 1e-9 times the larger
+/// magnitude, with a tolerance floor of 1e-9 kg/s. Use a [`Feed`] for one-way supply.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Plant {
     /// Junction on the return line.

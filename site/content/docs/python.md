@@ -68,6 +68,7 @@ solution.junctions["p_bar"]  # read-only NumPy array, one row per junction
 solution.pipes.to_pandas()  # or .to_polars()
 solution.consumers["dp_bar"].min()  # the worst differential pressure
 solution.summary["heat_loss_kw"]
+solution.summary["heat_residual_kw"]  # heat surplus after demand and losses
 solution.report["hydraulic_iterations"]
 ```
 
@@ -92,6 +93,10 @@ retained numeric bytes and pass the same selection to `solve_batch`.
 `net.solve_batch` solves many scenarios at once ([time series](@/docs/time-series.md)) and
 `net.lowest_supply` finds the lowest supply temperature of each
 ([supply temperature](@/docs/supply-temperature.md)).
+
+For liquids, [check the heat balance](@/docs/methods.md#how-do-i-check-the-heat-balance)
+with `boundary_heat_kw` and `heat_residual_kw`. Both are `None` for gas and
+`NaN` in gas or failed batch rows.
 
 ## How do I read one hour?
 

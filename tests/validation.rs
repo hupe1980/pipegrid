@@ -125,6 +125,7 @@ fn json_round_trip_solves_the_same() {
     net.add(Pipe::new(r1, r, m(400.0), mm(100.0)).heat_loss(w_per_mk(0.25)).ambient(celsius(8.0)));
     net.add(Consumer::with_temperature_drop(s1, r1, kw(250.0), k(30.0)).named("block A"));
     net.add(Source::new(s1, kg_per_s(0.1)).with_temperature(celsius(60.0)));
+    net.add(Sink::new(r1, kg_per_s(0.1)));
     let text = net.to_json();
     let back = Network::from_json(&text).unwrap();
     assert_eq!(back.to_json(), text);

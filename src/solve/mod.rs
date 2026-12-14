@@ -968,6 +968,24 @@ pub(crate) fn solve(
             continue;
         }
         let m = at(&injection, pl.outlet.0);
+        // A circulation plant has no storage or make-up connection (Yan 2022,
+        // Introduction to Engineering Thermodynamics, §5.2.2).
+        let returned = match pl.control {
+            PlantControl::Lift(_) => -at(&injection, pl.inlet.0),
+            PlantControl::MassFlow(rate) => rate.0,
+        };
+        let tolerance = 1e-9 * m.abs().max(returned.abs()).max(1.0);
+        if !returned.is_finite()
+            || !m.is_finite()
+            || (m - returned).abs() > tolerance
+            || m.min(returned) < -tolerance
+        {
+            return Err(Error::Infeasible {
+                element: ElementRef::new(Kind::Plant, i, pl.name.as_deref()),
+                message: format!("plant returns {returned} kg/s and supplies {m} kg/s, expected equal forward flows"),
+                fix: "check return connections, plant controls and external flows, or use a feed for one-way supply".into(),
+            });
+        }
         let (t_in, t_out) = (at(&t, pl.inlet.0), pl.supply_temperature.0);
         let rho = fluid.density(Kelvin(t_in));
         let (p_in, p_out) = (at(&p, pl.inlet.0), at(&p, pl.outlet.0));
@@ -987,12 +1005,39 @@ pub(crate) fn solve(
             });
         }
     }
+    // Steady boundary enthalpy flux Σ ṁ h (Yan 2022, Introduction to Engineering
+    // Thermodynamics, §§5.2.2–3). Withdrawals carry the mixed junction temperature.
+    // Opposing fluxes can dwarf their net. Neumaier (1974), Algorithm IV.
+    let mut boundary = 0.0_f64;
+    let mut correction = 0.0;
+    let mut exchange = |j: usize, m: f64, inlet: Option<Kelvin>| {
+        if m != 0.0 && supplied.get(j).copied().unwrap_or(false) {
+            let local = Kelvin(at(&t, j));
+            let temp = if m > 0.0 { inlet.unwrap_or(local) } else { local };
+            let flux = m * fluid.enthalpy(temp);
+            let sum = boundary + flux;
+            correction +=
+                if boundary.abs() >= flux.abs() { (boundary - sum) + flux } else { (flux - sum) + boundary };
+            boundary = sum;
+        }
+    };
+    if gas.is_none() {
+        for src in net.sources.iter().filter(|s| s.in_service) {
+            exchange(src.junction.0, src.mass_flow.0, src.temperature);
+        }
+        for sink in net.sinks.iter().filter(|s| s.in_service) {
+            exchange(sink.junction.0, -sink.mass_flow.0, None);
+        }
+    }
     let feeds = net
         .feeds
         .iter()
         .map(|f| {
             (f.in_service && supplied.get(f.junction.0).copied().unwrap_or(false)).then(|| {
                 let m = at(&injection, f.junction.0);
+                if gas.is_none() {
+                    exchange(f.junction.0, m, f.temperature);
+                }
                 FeedResult {
                     mass_flow: KilogramsPerSecond(m),
                     normal_volume_flow: gas.map(|_| CubicMetresPerSecond(m / rho_n)),
@@ -1000,6 +1045,7 @@ pub(crate) fn solve(
             })
         })
         .collect();
+    summary.boundary_heat = gas.is_none().then_some(Watts(boundary + correction));
     let mut consumers = vec![None; net.consumers.len()];
     for (i, c) in net.consumers.iter().enumerate() {
         let both = supplied.get(c.inlet.0).copied().unwrap_or(false)
@@ -1050,6 +1096,9 @@ pub(crate) fn solve(
         }
     }
 
+    if summary.heat_residual().is_some_and(|r| !r.0.is_finite()) {
+        return Err(singular("the heat balance is not finite", "check mass flows and fluid properties"));
+    }
     let end = Start { branches, q, t, pa, systems: Some(systems) };
     Ok((
         Solution {

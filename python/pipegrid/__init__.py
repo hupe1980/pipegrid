@@ -142,6 +142,8 @@ class Summary(TypedDict):
     plant_heat_kw: float
     consumer_heat_kw: float
     heat_loss_kw: float
+    boundary_heat_kw: float | None
+    heat_residual_kw: float | None
     pump_power_kw: float
     worst_consumer: int | None
     worst_consumer_dp_bar: float | None

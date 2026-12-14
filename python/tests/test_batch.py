@@ -65,7 +65,14 @@ def test_ids_and_nan_keep_the_network(ring: pipegrid.Network) -> None:
 
 
 def test_flags_switch_elements(ring: pipegrid.Network) -> None:
-    b = ring.solve_batch({"sinks": {"in_service": [True, False]}, "valves": {"open": [1, 1]}})
+    b = ring.solve_batch(
+        {
+            "sinks": {"in_service": [True, False]},
+            "sources": {"in_service": [True, False]},
+            "valves": {"open": [1, 1]},
+        }
+    )
+    assert b.failed == 0
     assert b.sinks["mdot_kg_per_s"][0, 0] == pytest.approx(0.1)
     assert math.isnan(b.sinks["mdot_kg_per_s"][1, 0]) or b.sinks["mdot_kg_per_s"][1, 0] == 0
 

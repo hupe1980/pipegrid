@@ -77,7 +77,7 @@ link = "@/docs/python.md"
 
 [[extra.faq]]
 q = "What does pipegrid calculate?"
-a = "It solves steady-state flow in radial and meshed pipe networks. Heat results include supply and return temperatures, pipe losses and differential pressure at consumers."
+a = "It solves steady-state flow in radial and meshed pipe networks. Heat results include supply and return temperatures, pipe losses, heat balance and differential pressure at consumers."
 
 [[extra.faq]]
 q = "How do I check an existing plant schedule?"

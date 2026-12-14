@@ -263,6 +263,8 @@ fn summary_columns<'py>(py: Python<'py>, summaries: &[Option<&Summary>]) -> Vec<
         ("plant_heat_kw", "f8", f(&|s| Some(s.plant_heat.kw()))),
         ("consumer_heat_kw", "f8", f(&|s| Some(s.consumer_heat.kw()))),
         ("heat_loss_kw", "f8", f(&|s| Some(s.heat_loss.kw()))),
+        ("boundary_heat_kw", "f8", f(&|s| s.boundary_heat.map(pipegrid::units::Watts::kw))),
+        ("heat_residual_kw", "f8", f(&|s| s.heat_residual().map(pipegrid::units::Watts::kw))),
         ("pump_power_kw", "f8", f(&|s| Some(s.pump_power.kw()))),
         ("worst_consumer", "i8", i(&|s| s.worst_consumer.map(|(c, _)| c.index()))),
         ("worst_consumer_dp_bar", "f8", f(&|s| s.worst_consumer.map(|(_, p)| p.bar()))),
@@ -545,6 +547,8 @@ mod _native {
             d.set_item("plant_heat_kw", s.plant_heat.kw())?;
             d.set_item("consumer_heat_kw", s.consumer_heat.kw())?;
             d.set_item("heat_loss_kw", s.heat_loss.kw())?;
+            d.set_item("boundary_heat_kw", s.boundary_heat.map(pipegrid::units::Watts::kw))?;
+            d.set_item("heat_residual_kw", s.heat_residual().map(pipegrid::units::Watts::kw))?;
             d.set_item("pump_power_kw", s.pump_power.kw())?;
             d.set_item("worst_consumer", s.worst_consumer.map(|(id, _)| id.index()))?;
             d.set_item("worst_consumer_dp_bar", s.worst_consumer.map(|(_, p)| p.bar()))?;

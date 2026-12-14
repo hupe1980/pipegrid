@@ -41,6 +41,7 @@ solution = net.solve()
 solution.pipes["dp_bar"]  # one pressure drop per pipe
 solution.consumers["dp_bar"].min()  # NumPy arrays, units in the column names
 solution.summary["heat_loss_kw"]
+solution.summary["heat_residual_kw"]  # heat surplus after demand and losses
 ```
 
 ```python

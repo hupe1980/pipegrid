@@ -88,7 +88,7 @@ what is read from a pandapipes file.
 |---|---|
 | `sol.junction(id)`, `sol.pipe(id)`, `sol.consumer(id)`, … | a typed result, or `None` for an element out of service or without supply |
 | `sol.table(Kind::Pipe)`, `sol.tables()` | one row per element, units in the column names, `NaN` where a value does not exist; `to_csv()` |
-| `sol.summary()` | plant heat, consumer heat, heat loss, pump power, the worst consumer, the fastest pipe, the lowest pressure |
+| `sol.summary()` | plant and boundary heat, demand, losses, heat residual, pump power, the worst consumer, the fastest pipe, the lowest pressure |
 | `sol.report()` | method, tolerances, iteration counts, the residual of every iteration |
 
 ## Errors

@@ -108,12 +108,16 @@ fn agrees_with_pandapipes_and_references() {
                 fail(format!("mass imbalance at junction {j}: {residual} kg/s, scale {scale}"));
             }
         }
-        // Only a closed circuit has no external enthalpy flux.
-        if c.net.feeds.is_empty() && c.net.sources.is_empty() && c.net.sinks.is_empty() {
+        if !c.net.fluid.is_gas() {
             let sum = sol.summary();
-            let residual = sum.plant_heat.0 - sum.consumer_heat.0 - sum.heat_loss.0;
-            if residual.abs() > 1e-8 * sum.plant_heat.0.abs().max(1.0) {
-                fail(format!("heat imbalance {residual} W for {} W", sum.plant_heat.0));
+            let residual = sum.heat_residual().unwrap().0;
+            let input = sum.plant_heat.0.abs() + sum.boundary_heat.unwrap().0.abs();
+            // Gross boundary flows can cancel to nearly zero in an unheated network.
+            let closed = c.net.feeds.is_empty() && c.net.sources.is_empty() && c.net.sinks.is_empty();
+            let floor = if closed { 1e-8 } else { 1e-6 };
+            let tolerance = (1e-8 * input).max(floor);
+            if !residual.is_finite() || residual.abs() > tolerance {
+                fail(format!("heat imbalance {residual} W exceeds {tolerance} W"));
             }
         }
         let nj = c.net.junctions.len();

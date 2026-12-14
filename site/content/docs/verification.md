@@ -6,7 +6,9 @@ weight = 40
 
 Run `just ci` for correctness, `just speed` for release timings and `just speed-pandapipes`
 for external comparison. The stored oracle cases also check mass balance at each junction
-and energy balance for closed circuits without feeds, sinks or sources.
+and [heat balance](@/docs/methods.md#how-do-i-check-the-heat-balance) for liquid networks.
+The residual allowance is 10⁻⁸ times the sum of absolute plant and net boundary
+heat rates, with a floor of 1 µW for open networks and 0.01 µW for closed circuits.
 
 ## Analytic cases
 

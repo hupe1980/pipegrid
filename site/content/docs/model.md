@@ -21,6 +21,10 @@ Every element can be named and taken out of service.
 | Source | junction | mass flow fed in; optionally its temperature | enters at its junction's temperature |
 | Consumer | inlet (supply) → outlet (return) | heat demand, and a temperature drop, a return temperature or a mass flow | no required supply temperature or differential pressure ([supply temperature](@/docs/supply-temperature.md)) |
 
+A plant circulates water. Its supply and return rates must agree within
+10⁻⁹ times the larger magnitude, with a floor of 10⁻⁹ kg/s. Reverse circulation
+or a mismatch raises an infeasibility error. For a one-way supply, use a feed.
+
 An elevated junction is `net.add(Junction::at(m(112.0)))`; `net.ambient = celsius(8.0)` sets
 the temperature of the surroundings for pipes without their own, and the temperature a gas
 flows at.

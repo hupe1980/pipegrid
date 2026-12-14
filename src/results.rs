@@ -117,6 +117,9 @@ pub struct Summary {
     pub consumer_heat: Watts,
     /// Heat lost by all pipes.
     pub heat_loss: Watts,
+    /// Net enthalpy rate entering with feeds and sources, less withdrawals (liquid only).
+    /// Specific enthalpy is relative to 0 °C. See [`Self::heat_residual`].
+    pub boundary_heat: Option<Watts>,
     /// Hydraulic power of all pumps and plant circulation pumps.
     pub pump_power: Watts,
     /// The consumer with the smallest differential pressure (the worst point).
@@ -125,6 +128,19 @@ pub struct Summary {
     pub max_velocity: Option<(PipeId, MetresPerSecond)>,
     /// The supplied junction with the lowest pressure.
     pub min_pressure: Option<(JunctionId, Pascals)>,
+}
+
+impl Summary {
+    /// Heat surplus in a steady liquid network, or `None` for isothermal gas.
+    ///
+    /// Plant heat plus net boundary enthalpy minus consumer demand and pipe losses.
+    /// This thermal model excludes pump work and kinetic and potential energy changes
+    /// (Yan 2022, *Introduction to Engineering Thermodynamics*, §§5.2.2–3).
+    #[must_use]
+    pub fn heat_residual(&self) -> Option<Watts> {
+        self.boundary_heat
+            .map(|net| Watts(self.plant_heat.0 + net.0 - self.consumer_heat.0 - self.heat_loss.0))
+    }
 }
 
 /// How a solution was computed.

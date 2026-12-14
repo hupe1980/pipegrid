@@ -55,6 +55,9 @@ fn main() -> Result<(), Error> {
     }
     let sol = net.solve()?;
     println!("plant {:.1} kW", sol.summary().plant_heat.kw());
+    if let Some(residual) = sol.summary().heat_residual() {
+        println!("heat balance residual {:.3} W", residual.0);
+    }
     println!("{}", sol.table(pipegrid::Kind::Pipe).to_csv());
     Ok(())
 }

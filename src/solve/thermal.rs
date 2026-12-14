@@ -8,8 +8,8 @@
 //! as above, a valve or pump unchanged, a consumer by its control. A junction mixes what flows
 //! into it at constant enthalpy, `M·h(T_j) = Σ ṁ_b·h(T_b)`, with `h(T)` linearised around the
 //! previous temperatures, `h(T) ≈ h(T₀) + c_p(T₀)·(T − T₀)`: the equations stay linear, and at
-//! the fixed point of the coupling iteration the mixing conserves enthalpy exactly, so plant
-//! heat equals consumer heat plus pipe losses. A supplied junction nothing flows into holds
+//! the fixed point of the coupling iteration the mixing conserves enthalpy. In a closed
+//! circuit plant heat equals consumer heat plus pipe losses. A supplied junction nothing flows into holds
 //! stagnant water, which in steady state has reached its surroundings: it takes the given
 //! stagnation temperature (the mean ambient temperature of its pipes). With the
 //! flows fixed these are linear equations in the junction temperatures, solved at once by

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Breaking** — A plant with unequal supply and return rates or reverse
+  circulation raises an infeasibility error. Use a feed for one-way supply.
+- Liquid summaries expose net boundary heat and a signed heat residual in
+  Rust and Python. Rust `Summary` literals need the new `boundary_heat` field.
+
 - Python batch tables copy each requested column once. `scenario(k)` copies only
   that scenario, even when the table spans a full year.
 

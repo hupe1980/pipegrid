@@ -71,6 +71,21 @@ prefers the diagonal (Duff, Erisman & Reid 2017, §5.2.3), the combination KLU u
 Palamadai Natarajan 2010). The ordering is computed once per solve, and once per batch while
 the network's structure stays the same.
 
+## How do I check the heat balance?
+
+For a liquid, `summary.heat_residual()` in Rust or `summary["heat_residual_kw"]`
+in Python reports the heat surplus. A positive value means more heat entered
+than was accounted for by demand and losses.
+
+`residual = plant heat + net boundary heat − consumer heat − pipe losses`
+
+Net boundary heat (`boundary_heat` in Rust, `boundary_heat_kw` in Python)
+counts the enthalpy carried in by feeds and sources and subtracts withdrawals.
+A feed taking water out uses the local mixed temperature. A closed circuit has
+zero boundary heat. The balance excludes pump work and storage. Use it as a
+numerical check, independent of the pressure and temperature stopping criteria.
+See [Yan 2022, §5.2](https://pressbooks.bccampus.ca/thermo1/chapter/5-2-steady-flow-and-transient-flow/).
+
 ## Temperatures
 
 For fixed flows, temperatures follow from one sparse linear system:
@@ -79,8 +94,7 @@ For fixed flows, temperatures follow from one sparse linear system:
   `T_out = T_a + (T_in − T_a)·exp(−U′L / (ṁ c_p))`, exact for constant properties along the
   pipe (Frederiksen & Werner 2013, ch. 5).
 - **At a junction** the inflows mix at constant enthalpy. Enthalpy is linearised around the
-  previous temperatures; at the coupling's fixed point the mixing conserves energy exactly,
-  so plant heat equals consumer heat plus pipe losses.
+  previous temperatures. At the coupling's fixed point the mixing conserves enthalpy.
 - **Consumers** draw their heat demand: with a temperature drop or return temperature the
   mass flow follows from the enthalpy difference; with a mass flow the return temperature does.
   At low load a consumer returning at a fixed temperature draws more the colder its supply,

@@ -115,3 +115,15 @@ fn independent_gas_replay() {
     let (a, b) = p.split_at(p.len() / 2);
     assert!(a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()));
 }
+
+/// Enthalpy fluxes almost cancel across the Schutterwald water network.
+#[test]
+fn open_boundary_heat() {
+    let net = pandapipes(include_str!("data/oracle/schutterwald_water.json"));
+    let sol = net.solve().unwrap();
+    let summary = sol.summary();
+    let flux = summary.boundary_heat.unwrap().0;
+    let residual = summary.heat_residual().unwrap().0;
+    assert!(residual.abs() < 1e-6);
+    check("open boundary heat", &[flux, residual], 0x8d9a_ebb6_f4fb_c401);
+}
