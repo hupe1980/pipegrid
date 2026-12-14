@@ -1,9 +1,9 @@
 //! Batches: one network solved for many scenarios, such as the hours of a year or variants
 //! with elements switched off.
 //!
-//! A [`Batch`] holds profiles: one field of pipegrid JSON (`heat_kw`, `supply_c`,
-//! `in_service`, …) for a list of elements, a shared or per-element value per scenario, `NaN` keeping
-//! the network's value. Every scenario is the network with its values applied, validated and
+//! A [`Batch`] sets a network field or a relative heat demand per scenario.
+//! Profiles can share values across elements. `NaN` keeps the base value.
+//! Each scenario applies its values to a fresh copy of the network and is validated and
 //! solved like [`Network::solve_with`]. By default, scenarios run in fixed blocks of [`BLOCK`]: the first
 //! of a block starts cold, the others from the flows and temperatures of the scenario before
 //! them when the same branches are active, as extended-period simulation starts each period
@@ -34,7 +34,7 @@ pub const BLOCK: usize = 64;
 pub struct Profile {
     /// The element kind ([`Kind::Network`] for the network's `ambient_c`, id 0).
     pub kind: Kind,
-    /// The field, named as in pipegrid JSON (`heat_kw`, `supply_c`, `in_service`, …).
+    /// A pipegrid JSON field or the consumer profile field `heat_factor`.
     pub field: String,
     /// The elements.
     pub ids: Vec<usize>,
@@ -85,6 +85,11 @@ impl Batch {
     /// Set `field` of the elements `ids` per scenario; `values` is scenario-major
     /// (`scenarios · ids.len()` values). Each element can appear only once per field
     /// across all profiles. Alternate controls must use disjoint non-NaN scenarios.
+    ///
+    /// For consumers, `heat_factor` multiplies each base heat demand by a finite,
+    /// nonnegative factor (demand patterns in Rossman et al., 2020, EPANET 2.2
+    /// User Manual, §C.2.12). Set either `heat_kw` or `heat_factor` per consumer
+    /// and scenario. A factor changes heat demand only, never the flow control.
     #[must_use]
     pub fn set(mut self, kind: Kind, field: &str, ids: &[usize], values: Vec<f64>) -> Batch {
         self.profiles.push(Profile {
@@ -248,6 +253,16 @@ impl Batch {
                         "give one value per scenario and element, scenario by scenario".into()
                     },
                 ));
+            } else if field == Some(Field::ConsumerHeatFactor) {
+                if let Some(i) = p.values.iter().position(|v| v.is_infinite() || *v < 0.) {
+                    problems.push(whole(
+                        format!(
+                            "profile {n} (heat_factor) has an invalid multiplier in scenario {}",
+                            i / width
+                        ),
+                        "give a finite nonnegative factor or NaN to skip".into(),
+                    ));
+                }
             } else if !p.ids.is_empty() && field.is_some_and(Field::is_flag) {
                 #[allow(clippy::float_cmp)] // exactly 0 or 1
                 let bad = p.values.iter().position(|v| !(v.is_nan() || *v == 0.0 || *v == 1.0));
@@ -314,10 +329,10 @@ impl Batch {
                             element: ElementRef::new(p.kind, id, None),
                             field: "profile",
                             rule: format!(
-                                "profile {prev} ({}) and profile {n} ({}) both set the control in scenario {k}",
+                                "profile {prev} ({}) and profile {n} ({}) conflict in scenario {k}",
                                 q.field, p.field
                             ),
-                            fix: "set one control per scenario and use NaN for the others".into(),
+                            fix: "set one of these fields per scenario and use NaN for the others".into(),
                         });
                     }
                 }
@@ -362,6 +377,7 @@ pub(crate) enum Field {
     Ambient,
     InService,
     ConsumerHeat,
+    ConsumerHeatFactor,
     ConsumerDrop,
     ConsumerReturn,
     ConsumerMass,
@@ -387,6 +403,7 @@ impl Field {
 
     const fn controls(self) -> &'static [Field] {
         match self {
+            Self::ConsumerHeat | Self::ConsumerHeatFactor => &[Self::ConsumerHeat, Self::ConsumerHeatFactor],
             Self::ConsumerDrop | Self::ConsumerReturn | Self::ConsumerMass => {
                 &[Self::ConsumerDrop, Self::ConsumerReturn, Self::ConsumerMass]
             }
@@ -400,6 +417,7 @@ impl Field {
             Kind::Network => &[("ambient_c", Field::Ambient)],
             Kind::Consumer => &[
                 ("heat_kw", Field::ConsumerHeat),
+                ("heat_factor", Field::ConsumerHeatFactor),
                 ("dt_k", Field::ConsumerDrop),
                 ("return_c", Field::ConsumerReturn),
                 ("mdot_kg_per_s", Field::ConsumerMass),
@@ -453,13 +471,14 @@ impl Field {
         matches!(self, Field::InService | Field::ValveOpen)
     }
 
-    /// Set the field of element `id` of `kind` to `v`, in the unit of its pipegrid JSON name.
+    /// Apply a profile value in the units described by [`Batch::set`].
     fn set(self, kind: Kind, net: &mut Network, id: usize, v: f64) {
         let c = |v: f64| Kelvin(v + ZERO_CELSIUS);
         match self {
             Field::Ambient => net.ambient = c(v),
             Field::InService => set_in_service(net, kind, id, v > 0.5),
             Field::ConsumerHeat
+            | Field::ConsumerHeatFactor
             | Field::ConsumerDrop
             | Field::ConsumerReturn
             | Field::ConsumerMass
@@ -468,6 +487,12 @@ impl Field {
                 if let Some(x) = net.consumers.get_mut(id) {
                     match self {
                         Field::ConsumerHeat => x.demand = Watts(v * 1e3),
+                        Field::ConsumerHeatFactor => {
+                            // Preserve invalid base loads for validation even when the factor is zero.
+                            if x.demand.0 >= 0. {
+                                x.demand.0 *= v;
+                            }
+                        }
                         Field::ConsumerDrop => x.control = ConsumerControl::TemperatureDrop(KelvinDelta(v)),
                         Field::ConsumerReturn => x.control = ConsumerControl::ReturnTemperature(c(v)),
                         Field::ConsumerMinSupply => x.min_supply = Some(c(v)),

@@ -20,20 +20,20 @@ fn main() -> Result<(), Error> {
     let s: [_; 3] = net.junctions(); // supply line
     let r: [_; 3] = net.junctions(); // return line
     net.add(Plant::with_lift(r[0], s[0], bar(6.0), bar(3.0), celsius(80.0)));
-    for i in 0..2 {
+    for (i, base) in [200.0, 150.0].into_iter().enumerate() {
         let pipe = |a, b| Pipe::new(a, b, m(250.0), mm(100.0)).heat_loss(w_per_mk(0.25));
         net.add(pipe(s[i], s[i + 1]));
         net.add(pipe(r[i + 1], r[i]));
-        net.add(Consumer::with_return_temperature(s[i + 1], r[i + 1], kw(200.0), celsius(45.0)));
+        net.add(Consumer::with_return_temperature(s[i + 1], r[i + 1], kw(base), celsius(45.0)));
     }
 
     // A year of hours: demand follows the season, the supply temperature the demand.
     let hours = 8760;
     let load = |h: usize| 0.55 + 0.45 * (2.0 * std::f64::consts::PI * h as f64 / 8760.0).cos();
-    let demand: Vec<f64> = (0..hours).flat_map(|h| [200.0 * load(h), 150.0 * load(h)]).collect();
+    let factors: Vec<f64> = (0..hours).map(load).collect();
     let supply: Vec<f64> = (0..hours).map(|h| 70.0 + 15.0 * load(h)).collect();
     let batch = Batch::new(hours)
-        .set(Kind::Consumer, "heat_kw", &[0, 1], demand) // hour by hour, consumer by consumer
+        .broadcast(Kind::Consumer, "heat_factor", &[0, 1], factors)
         .set(Kind::Plant, "supply_c", &[0], supply);
     let batch = batch.columns(&[(Kind::Consumer, "dp_bar")]);
     let bytes = net.batch_output_bytes(&batch)?;
@@ -51,16 +51,22 @@ fn main() -> Result<(), Error> {
 }
 ```
 
-A profile sets one field of pipegrid JSON for a list of elements. `Batch::set` takes
-a row per scenario with one value per element. For a common schedule, use
-`Batch::new(2).broadcast(Kind::Consumer, "heat_kw", &[0, 1], vec![100.0, 120.0])`.
-Each selected consumer draws 100 kW in the first scenario and 120 kW in the second.
-Only two values are stored. `NaN` keeps each element’s own base value.
+## How do I vary demand without a matrix?
+
+Use `heat_factor` with `Batch::broadcast` in Rust or a vector in Python.
+One value per hour scales each selected consumer’s original demand. A factor
+of 0.5 turns 200 and 150 kW into 100 and 75 kW. Zero removes heat demand
+and leaves any prescribed mass flow unchanged.
+
+Factors must be finite and nonnegative. Use `heat_kw` for absolute loads.
+Set only one of the two per consumer per hour. In code, `NaN` skips a field.
+For individual values, `Batch::set` takes one row per scenario in element order.
+`heat_factor` is a profile field only.
 
 | Kind | Fields |
 |---|---|
 | `Network` | `ambient_c` |
-| `Consumer` | `heat_kw`, `dt_k`, `return_c`, `mdot_kg_per_s`, `min_supply_c`, `min_dp_bar`, `in_service` |
+| `Consumer` | `heat_kw`, `heat_factor`, `dt_k`, `return_c`, `mdot_kg_per_s`, `min_supply_c`, `min_dp_bar`, `in_service` |
 | `Plant` | `supply_pressure_bar`, `supply_c`, `lift_bar`, `mdot_kg_per_s`, `in_service` |
 | `Feed` | `pressure_bar`, `temperature_c`, `in_service` |
 | `Sink` | `mdot_kg_per_s`, `in_service` |
@@ -121,7 +127,7 @@ hours = np.arange(8760)
 load = 0.55 + 0.45 * np.cos(2 * np.pi * hours / 8760)
 year = net.solve_batch(
     {
-        "consumers": {"heat_kw": np.outer(load, [200, 150])},  # (hours, consumers)
+        "consumers": {"heat_factor": load},  # one factor per hour
         "plants": {"supply_c": 70 + 15 * load},  # (hours,): the same for every plant
     },
     keep=("consumers", "plants"),

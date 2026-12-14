@@ -1,4 +1,4 @@
-"""Check one UTC calendar year of supply temperature and pressure lift at a pressure-lift plant."""
+"""Check a UTC year of plant settings and optional network-wide heat demand factors."""
 
 import argparse
 import csv
@@ -10,18 +10,29 @@ from datetime import UTC, datetime, timedelta
 import pipegrid
 
 
-def read_schedule(path: str) -> tuple[list[str], list[float], list[float]]:
+def read_schedule(path: str) -> tuple[list[str], list[float], list[float], list[float] | None]:
     hours: list[str] = []
     supply, lift = [], []
     expected = 0
     with open(path, encoding="utf-8-sig", newline="") as file:
         reader = csv.reader(file, strict=True)
-        if next(reader, None) != ["hour_utc", "supply_c", "lift_bar"]:
-            raise ValueError("expected hour_utc,supply_c,lift_bar")
+        header = next(reader, [])
+        required = ["hour_utc", "supply_c", "lift_bar"]
+        if header not in (required, [*required, "heat_factor"]):
+            raise ValueError("expected hour_utc,supply_c,lift_bar with optional final heat_factor")
+        factors: list[float] | None = [] if header != required else None
         for i, row in enumerate(reader):
-            if len(row) != 3:
-                raise ValueError(f"row {i + 2}: expected three columns")
-            hour, temp, pressure = row
+            if len(row) != len(header):
+                raise ValueError(f"row {i + 2}: expected {len(header)} columns")
+            hour, temp, pressure = row[:3]
+            if factors is not None:
+                try:
+                    factor = float(row[3])
+                except ValueError as exc:
+                    raise ValueError(f"row {i + 2}: expected numeric heat_factor") from exc
+                if not math.isfinite(factor) or factor < 0:
+                    raise ValueError(f"row {i + 2}: heat_factor must be finite and nonnegative")
+                factors.append(factor)
             if i == 0:
                 if not hour[:4].isdecimal() or int(hour[:4]) == 0:
                     raise ValueError("row 2: expected a UTC calendar year")
@@ -45,7 +56,7 @@ def read_schedule(path: str) -> tuple[list[str], list[float], list[float]]:
     if not hours or len(hours) != expected:
         raise ValueError("expected one complete year of hourly settings")
 
-    return hours, supply, lift
+    return hours, supply, lift, factors
 
 
 def main() -> int:
@@ -74,10 +85,11 @@ def main() -> int:
         plant = net.element("plants", args.plant)
         if not plant.get("in_service", True) or "lift_bar" not in plant:
             raise ValueError(f"plant {args.plant} must be an active pressure-lift plant")
-        hours, supply, lift = read_schedule(args.schedule)
-        study = net.check_service(
-            {"plants": {"id": [args.plant], "supply_c": supply, "lift_bar": lift}}
-        )
+        hours, supply, lift, factors = read_schedule(args.schedule)
+        profiles = {"plants": {"id": [args.plant], "supply_c": supply, "lift_bar": lift}}
+        if factors is not None:
+            profiles["consumers"] = {"heat_factor": factors}
+        study = net.check_service(profiles)
     except (ValueError, OSError, csv.Error) as exc:
         parser.error(str(exc))
     if args.summary:

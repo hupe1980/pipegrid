@@ -68,17 +68,22 @@ and `["violated"]` count **consumers per hour**, with −1 on failure. The
 
 ## Check a year from CSV
 
-Install `pipegrid` with pip and [download check_schedule.py](https://raw.githubusercontent.com/hupe1980/pipegrid/v0.7.0/python/examples/check_schedule.py).
+Run [check_schedule.py](https://github.com/hupe1980/pipegrid/blob/main/python/examples/check_schedule.py)
+with the Python package from the same checkout.
 
 ```sh
-python check_schedule.py network.json --list-plants
-python check_schedule.py network.json schedule.csv --plant 0
+just python
+target/python/bin/python python/examples/check_schedule.py network.json --list-plants
+target/python/bin/python python/examples/check_schedule.py network.json schedule.csv --plant 0
 ```
 
-The first command prints one JSON object per plant without running a study.
-Choose an ID with `in_service` set to true and a `lift_bar` setting. The second
-command changes only that plant’s supply temperature and lift. The default ID
-is 0. Demand and consumer targets come from the network.
+The `--list-plants` command prints one JSON object per plant without running a study.
+Choose an ID with `in_service` set to true and a `lift_bar` setting. `--plant` selects which
+plant receives the supply temperature and lift (default 0).
+
+The optional final column `heat_factor` scales base demand for **all** consumers,
+including those served by other plants. Supply a finite nonnegative value every
+hour or omit the column to keep base loads. Consumer targets come from the network.
 
 Add `--summary` for one JSON object with the same exit code. For example,
 a year with two distinct shortfall hours and one failed solve gives
@@ -91,9 +96,9 @@ Start on January 1 at midnight UTC. Provide one row per hour through December 31
 at 23:00 UTC, including February 29 in leap years. The first rows look like this.
 
 ```csv
-hour_utc,supply_c,lift_bar
-2025-01-01T00:00Z,62,2
-2025-01-01T01:00Z,70,2
+hour_utc,supply_c,lift_bar,heat_factor
+2025-01-01T00:00Z,62,2,1
+2025-01-01T01:00Z,70,2,0.5
 ```
 
 With a 65 °C target at a consumer directly connected to the plant, the first

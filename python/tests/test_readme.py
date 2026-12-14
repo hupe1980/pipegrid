@@ -69,7 +69,7 @@ def test_the_time_series_guide_runs() -> None:
     for i in range(2):
         net.pipe(s[i], s[i + 1], length_m=250, inner_diameter_mm=100, heat_loss_w_per_mk=0.25)
         net.pipe(r[i + 1], r[i], length_m=250, inner_diameter_mm=100, heat_loss_w_per_mk=0.25)
-        net.consumer(s[i + 1], r[i + 1], heat_kw=200, return_c=45)
+        net.consumer(s[i + 1], r[i + 1], heat_kw=(200, 150)[i], return_c=45)
     namespace: dict[str, object] = {"net": net}
     for block in _blocks(guide):
         exec(compile(block, str(guide), "exec"), namespace)

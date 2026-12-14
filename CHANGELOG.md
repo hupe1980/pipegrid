@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Scale consumer demand with `heat_factor` in Rust and Python batch profiles
+  or the optional final column of the annual schedule CSV.
+
 ## 0.7.0 (2026-12-14)
 
 ### Breaking changes

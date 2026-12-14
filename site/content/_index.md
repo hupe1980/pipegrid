@@ -57,7 +57,7 @@ link = "@/docs/supply-temperature.md"
 
 [[extra.features]]
 title = "Run a year of scenarios"
-text = "Estimate memory, run hourly profiles or independent design cases and inspect one result at a time."
+text = "Scale consumer loads with one hourly profile, estimate memory and inspect individual scenarios."
 link = "@/docs/time-series.md"
 
 [[extra.features]]

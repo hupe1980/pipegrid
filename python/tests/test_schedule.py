@@ -29,6 +29,7 @@ def run(
     plant: int = 0,
     targets: bool = True,
     summary: bool = False,
+    factors: bool = False,
 ) -> int:
     net = pipegrid.Network()
     s, r = net.junctions(2)
@@ -41,9 +42,8 @@ def run(
     net.plant(y, x, supply_pressure_bar=6, lift_bar=2, supply_c=70, in_service=plant != 2)
     net.consumer(x, y, heat_kw=100, dt_k=20, min_supply_c=65 if targets else None)
     net.save(tmp_path / "heat.json")
-    (tmp_path / "year.csv").write_text(
-        "hour_utc,supply_c,lift_bar\n" + "".join(rows), encoding="utf-8"
-    )
+    header = "hour_utc,supply_c,lift_bar" + (",heat_factor" if factors else "")
+    (tmp_path / "year.csv").write_text(header + "\n" + "".join(rows), encoding="utf-8")
     monkeypatch.chdir(tmp_path)
     args = [str(SCRIPT), "heat.json", "year.csv"]
     if summary:
@@ -161,3 +161,21 @@ def test_summary(
     }
     assert run(tmp_path, rows[:-1], monkeypatch, summary=True) == 2
     assert not capsys.readouterr().out
+
+
+@pytest.mark.parametrize("year", [2024, 2025])
+def test_demand_schedule(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], year: int
+) -> None:
+    rows = [row.rstrip() + ",0.5\n" for row in schedule(year)]
+    rows[0] = rows[0].replace(",70,2,0.5", ",60,2,0")
+    rows[-1] = rows[-1].replace(",70,", ",60,")
+    assert run(tmp_path, rows, monkeypatch, summary=True, factors=True) == 1
+    report = json.loads(capsys.readouterr().out)
+    assert report["met"] == len(rows) - 2
+    assert report["unconstrained"] == report["violated"] == 1
+    for bad in ("-1", "nan", "inf", "", "abc"):
+        bad_row = f"{year}-01-01T00:00Z,70,2,{bad}\n"
+        assert run(tmp_path, [bad_row], monkeypatch, factors=True) == 2
+        output = capsys.readouterr()
+        assert "row 2" in output.err and "heat_factor" in output.err and not output.out

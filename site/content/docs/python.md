@@ -92,7 +92,8 @@ pressure of an unsupplied junction. `solution.tables()` gives all of them by nam
 Use [`net.check_service()`](@/docs/service.md) to check a fixed schedule. Inspect
 `status`, then `errors`, before interpreting the worst temperature or pressure margin.
 Pass a one-dimensional array to share a profile across selected elements without
-allocating repeated columns. For individual inputs use a scenario-by-element
+allocating repeated columns. For example, `{"consumers": {"heat_factor": [1, 0.5]}}`
+runs at full then half demand. For individual inputs use a scenario-by-element
 matrix. Supply `id` as a vector of unique non-negative integers. The scenario limit is
 checked before packing the values for Rust.
 

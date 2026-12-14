@@ -994,6 +994,8 @@ class Network:
         scenario: an array of shape ``(scenarios, elements)``, or ``(scenarios,)`` for the
         same value at every element, stored once per step. ``"id"`` selects elements
         with a vector of unique non-negative integers (default: all, in order).
+        Consumer ``heat_factor`` scales base demand by a finite nonnegative value.
+        Use either ``heat_kw`` or ``heat_factor`` per consumer per scenario.
         Set at most one control per element per scenario. ``NaN`` skips a field.
         ``in_service`` and ``open`` take 0 and 1.
         ``scenarios`` is needed only without profiles. ``keep`` names the tables to return

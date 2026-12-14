@@ -51,8 +51,8 @@ solution.summary["heat_residual_kw"]  # heat surplus after demand and losses
 import numpy as np
 
 hours = np.arange(8760)
-demand = 150 + 100 * np.cos(2 * np.pi * hours / 8760)  # kW at consumer 0
-profiles = {"consumers": {"id": [0], "heat_kw": demand, "min_supply_c": np.full(8760, 60.0)}}
+factor = 0.65 + 0.35 * np.cos(2 * np.pi * hours / 8760)
+profiles = {"consumers": {"heat_factor": factor, "min_supply_c": np.full(8760, 60.0)}}
 study = net.check_service(profiles)  # keep the plant settings fixed
 print(study.status, study.failed)
 print(study.violated)  # hours below either target, counted once
@@ -75,7 +75,7 @@ if not curve.failed:
     print(curve.service().pressure.worst)  # hour with least pressure to spare, or None
 ```
 
-Use a vector for shared demand or a matrix for individual consumers. Pass
+`heat_factor` scales each consumer’s base demand. Use `heat_kw` for absolute loads. Pass
 `id` as a vector of unique non-negative integers. For design alternatives, use
 `net.solve_batch(profiles, independent=True)`. Each case then starts and
 replays on its own. Time series reuse previous results by default.
