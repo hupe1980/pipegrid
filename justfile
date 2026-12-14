@@ -42,6 +42,7 @@ wasm:
 
 # The solve of the 2,559-junction Schutterwald network, timed (release build).
 speed:
+    cargo test --locked --release --test oracle variable_service_year -- --nocapture
     cargo test --locked --release --test oracle schutterwald_ -- --nocapture --test-threads=1
 
 # Rewrite the pandapipes fixtures in tests/data/oracle (needs uv; runs outside the crate).
@@ -59,6 +60,10 @@ python:
 # Licences, advisories, sources (deny.toml).
 deny:
     cargo deny --all-features check
+
+# Compare Network_0 with the published submissions (run just python first).
+destest:
+    "${PIPEGRID_VENV:-target/python}/bin/python" oracle/destest.py
 
 # The documentation site (site/).
 site:

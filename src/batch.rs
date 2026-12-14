@@ -2,7 +2,7 @@
 //! with elements switched off.
 //!
 //! A [`Batch`] holds profiles: one field of pipegrid JSON (`heat_kw`, `supply_c`,
-//! `in_service`, …) for a list of elements, one value per scenario and element, `NaN` keeping
+//! `in_service`, …) for a list of elements, a shared or per-element value per scenario, `NaN` keeping
 //! the network's value. Every scenario is the network with its values applied, validated and
 //! solved like [`Network::solve_with`]. Scenarios run in fixed blocks of [`BLOCK`]: the first
 //! of a block starts cold, the others from the flows and temperatures of the scenario before
@@ -28,7 +28,7 @@ use crate::units::{Kelvin, KelvinDelta, KilogramsPerSecond, PA_PER_BAR, Pascals,
 /// Scenarios per block: a chain of warm starts.
 pub const BLOCK: usize = 64;
 
-/// One field of one element kind for a list of elements, a value per scenario and element.
+/// One field of one element kind for a list of elements, shared or per element.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Profile {
     /// The element kind ([`Kind::Network`] for the network's `ambient_c`, id 0).
@@ -37,7 +37,9 @@ pub struct Profile {
     pub field: String,
     /// The elements.
     pub ids: Vec<usize>,
-    /// Scenario-major: `values[k · ids.len() + i]` is element `ids[i]` in scenario `k`.
+    /// If true, every selected element uses `values[k]` in scenario `k`.
+    pub broadcast: bool,
+    /// Otherwise scenario-major: `values[k · ids.len() + i]` is element `ids[i]` in scenario `k`.
     /// `NaN` keeps the network's value; flags are 0 or 1.
     pub values: Vec<f64>,
 }
@@ -54,7 +56,9 @@ pub struct Profile {
 pub struct Batch {
     scenarios: usize,
     profiles: Vec<Profile>,
-    keep: Vec<Kind>,
+    keep: Option<Vec<Kind>>,
+    columns: Option<Vec<(Kind, String)>>,
+    max_output_bytes: Option<u64>,
     pub(crate) threads: Option<usize>,
     limits: Limits,
 }
@@ -67,7 +71,9 @@ impl Batch {
         Batch {
             scenarios,
             profiles: Vec::new(),
-            keep: TABLE_KINDS.into_iter().filter(|k| !matches!(k, Kind::Junction | Kind::Pipe)).collect(),
+            keep: None,
+            columns: None,
+            max_output_bytes: None,
             threads: None,
             limits: Limits::default(),
         }
@@ -77,15 +83,55 @@ impl Batch {
     /// (`scenarios · ids.len()` values).
     #[must_use]
     pub fn set(mut self, kind: Kind, field: &str, ids: &[usize], values: Vec<f64>) -> Batch {
-        self.profiles.push(Profile { kind, field: field.to_owned(), ids: ids.to_vec(), values });
+        self.profiles.push(Profile {
+            kind,
+            field: field.to_owned(),
+            ids: ids.to_vec(),
+            broadcast: false,
+            values,
+        });
+        self
+    }
+
+    /// Apply one value per scenario to all selected elements without expanding a matrix.
+    /// A `NaN` leaves every selected element unchanged.
+    #[must_use]
+    pub fn broadcast(mut self, kind: Kind, field: &str, ids: &[usize], values: Vec<f64>) -> Batch {
+        self.profiles.push(Profile {
+            kind,
+            field: field.to_owned(),
+            ids: ids.to_vec(),
+            broadcast: true,
+            values,
+        });
         self
     }
 
     /// The kinds whose result tables are kept for every scenario.
     #[must_use]
     pub fn keep(mut self, kinds: &[Kind]) -> Batch {
-        self.keep = TABLE_KINDS.into_iter().filter(|k| kinds.contains(k)).collect();
+        self.keep = Some(kinds.to_vec());
         self
+    }
+
+    /// Keep only these numeric columns, in table order. An empty selection keeps
+    /// just the outcomes. Cannot be combined with [`Self::keep`].
+    #[must_use]
+    pub fn columns(mut self, columns: &[(Kind, &str)]) -> Batch {
+        self.columns = Some(columns.iter().map(|&(k, n)| (k, n.to_owned())).collect());
+        self
+    }
+
+    /// Inclusive limit on retained numeric column bytes. Excludes inputs, outcomes,
+    /// solver scratch space and any copies made by bindings.
+    #[must_use]
+    pub fn max_output_bytes(mut self, bytes: u64) -> Batch {
+        self.max_output_bytes = Some(bytes);
+        self
+    }
+
+    pub(crate) fn selects_tables(&self) -> bool {
+        self.keep.is_some() || self.columns.is_some()
     }
 
     /// The number of threads (0: every available core). Results do not depend on it.
@@ -170,23 +216,27 @@ impl Batch {
                     });
                 }
             }
-            let expected = self.scenarios.saturating_mul(p.ids.len());
+            let width = if p.broadcast { 1 } else { p.ids.len() };
+            let expected = self.scenarios.saturating_mul(width);
             if p.values.len() != expected {
                 problems.push(whole(
                     format!(
-                        "profile {n} ({}) has {} values, not scenarios × elements = {} × {} = {expected}",
+                        "profile {n} ({}) has {} values, not scenarios × row width = {} × {} = {expected}",
                         crate::error::escape(&p.field),
                         p.values.len(),
                         self.scenarios,
-                        p.ids.len()
+                        width
                     ),
-                    "give one value per scenario and element, scenario by scenario".into(),
+                    if p.broadcast {
+                        "give one value per scenario".into()
+                    } else {
+                        "give one value per scenario and element, scenario by scenario".into()
+                    },
                 ));
-            } else if field.is_some_and(Field::is_flag) {
+            } else if !p.ids.is_empty() && field.is_some_and(Field::is_flag) {
                 #[allow(clippy::float_cmp)] // exactly 0 or 1
                 let bad = p.values.iter().position(|v| !(v.is_nan() || *v == 0.0 || *v == 1.0));
                 if let Some(i) = bad {
-                    let width = p.ids.len().max(1);
                     problems.push(Problem {
                         element: at(p.ids.get(i % width).copied().unwrap_or(0)),
                         field: "profile",
@@ -208,6 +258,14 @@ impl Batch {
     pub(crate) fn apply(&self, net: &Network, fields: &[Field], k: usize) -> Network {
         let mut out = net.clone();
         for (p, &field) in self.profiles.iter().zip(fields) {
+            if p.broadcast {
+                if let Some(&v) = p.values.get(k).filter(|v| !v.is_nan()) {
+                    for &id in &p.ids {
+                        field.set(p.kind, &mut out, id, v);
+                    }
+                }
+                continue;
+            }
             let n = p.ids.len();
             let row = p.values.get(k * n..(k + 1) * n).unwrap_or(&[]);
             for (&id, &v) in p.ids.iter().zip(row) {
@@ -514,13 +572,21 @@ impl BatchSolution {
         &self.tables
     }
 
-    /// Scenario `k` solved again on its own, with every table. Its values equal the batch's
-    /// within the tolerances (the batch may have started from the scenario before).
+    /// Replay through scenario `k` with every table, starting at its block boundary
+    /// or after the last failure. This preserves the original warm starts.
     ///
     /// # Errors
     /// The scenario's own error; [`Error::Unsupported`] for `k` out of range.
     pub fn solution(&self, k: usize) -> Result<crate::Solution, Error> {
-        self.batch.network(&self.network, k)?.solve_with(&self.options)
+        let first = replay_start(&self.outcomes, k)?;
+        let fields = self.batch.check(&self.network)?;
+        let mut start = None;
+        for i in first..k {
+            let net = self.batch.apply(&self.network, &fields, i);
+            solve_step(&net, &self.options, &mut start)?;
+        }
+        let net = self.batch.apply(&self.network, &fields, k);
+        solve_step(&net, &self.options, &mut start)
     }
 
     /// The batch that was solved.
@@ -530,15 +596,122 @@ impl BatchSolution {
     }
 }
 
-/// What a block of scenarios hands back: outcomes and, per kept table and column, the
-/// block's values.
-struct Block {
-    first: usize,
-    outcomes: Vec<Result<Scenario, Error>>,
-    columns: Vec<Vec<Vec<f64>>>,
+/// Only successful predecessors in this block can affect the requested solve.
+pub(crate) fn replay_start<T>(results: &[Result<T, Error>], k: usize) -> Result<usize, Error> {
+    results
+        .get(k)
+        .ok_or_else(|| Error::Unsupported { what: format!("scenario {k} of {}", results.len()) })?
+        .as_ref()
+        .map_err(Clone::clone)?;
+    let mut first = k;
+    while first % BLOCK != 0 && results.get(first - 1).is_some_and(Result::is_ok) {
+        first -= 1;
+    }
+    Ok(first)
+}
+
+fn solve_step(net: &Network, options: &Options, start: &mut Option<Start>) -> Result<crate::Solution, Error> {
+    let warm = start.take();
+    crate::validate::validate(net)?;
+    let retry = warm.is_some();
+    let (solution, next) = match solve(net, options, warm) {
+        Err(_) if retry => solve(net, options, None),
+        r => r,
+    }?;
+    *start = Some(next);
+    Ok(solution)
+}
+
+fn too_large() -> Error {
+    Error::Unsupported {
+        what: "batch output too large to represent or reserve, reduce scenarios or columns".into(),
+    }
 }
 
 impl Network {
+    /// Retained numeric column bytes for this batch, ignoring its output budget.
+    ///
+    /// # Errors
+    /// Invalid profiles or selections, scenario limit or unrepresentable size.
+    pub fn batch_output_bytes(&self, batch: &Batch) -> Result<u64, Error> {
+        batch.check(self)?;
+        self.layout(batch).map(|(_, bytes)| bytes)
+    }
+
+    fn layout(&self, batch: &Batch) -> Result<(Vec<BatchTable>, u64), Error> {
+        // Get the single-solve schema without cloning any network rows.
+        let empty = crate::Solution::unsolved(&Network::with_fluid(self.fluid.clone()));
+        let mut problems = Vec::new();
+        let mut problem = |rule: String| {
+            problems.push(Problem {
+                element: ElementRef::network(),
+                field: "columns",
+                rule,
+                fix: "select each numeric column once, without keep".into(),
+            });
+        };
+        let mut selected = std::collections::BTreeSet::new();
+        if let Some(fields) = &batch.columns {
+            if batch.keep.is_some() {
+                problem("columns and keep are mutually exclusive".into());
+            }
+            for (kind, name) in fields {
+                if !selected.insert((*kind, name.as_str())) {
+                    problem(format!("duplicate {} column {name:?}", kind.as_str()));
+                }
+            }
+        }
+        let mut tables = Vec::new();
+        for kind in TABLE_KINDS {
+            if batch.columns.is_none()
+                && !batch
+                    .keep
+                    .as_ref()
+                    .map_or(!matches!(kind, Kind::Junction | Kind::Pipe), |k| k.contains(&kind))
+            {
+                continue;
+            }
+            let t = empty.table(kind);
+            let columns: Vec<_> = t
+                .columns
+                .into_iter()
+                .filter(|c| {
+                    matches!(c.values, Values::F64(_))
+                        && (batch.columns.is_none() || selected.remove(&(kind, c.name)))
+                })
+                .map(|c| BatchColumn { name: c.name, values: Vec::new() })
+                .collect();
+            if !columns.is_empty() || batch.columns.is_none() {
+                tables.push(BatchTable {
+                    name: t.name,
+                    kind,
+                    scenarios: batch.len(),
+                    rows: self.count(kind),
+                    columns,
+                });
+            }
+        }
+        for (kind, name) in selected {
+            problem(format!("no numeric {} column {name:?}", kind.as_str()));
+        }
+        if !problems.is_empty() {
+            return Err(Error::Invalid(problems));
+        }
+        let mut bytes = 0u64;
+        for t in &tables {
+            let size = t
+                .rows
+                .checked_mul(batch.len())
+                .and_then(|v| v.checked_mul(size_of::<f64>()))
+                .filter(|&v| isize::try_from(v).is_ok())
+                .ok_or_else(too_large)?;
+            bytes = bytes
+                .checked_add((size as u64).checked_mul(t.columns.len() as u64).ok_or_else(too_large)?)
+                .ok_or_else(too_large)?;
+        }
+        Ok((tables, bytes))
+    }
+
     /// Solve every scenario of `batch`. A scenario that fails does not fail the batch: it
     /// keeps its error, and its rows in the kept tables are `NaN`.
     ///
@@ -560,98 +733,78 @@ impl Network {
     ///
     /// # Errors
     /// [`Error::Invalid`] with every problem of the profiles, [`Error::Limit`] above the
-    /// scenario limit; nothing is solved then.
+    /// scenario or output limit, or [`Error::Unsupported`] for an unrepresentable
+    /// size. Nothing is solved in these cases.
     pub fn solve_batch(&self, batch: &Batch, options: &Options) -> Result<BatchSolution, Error> {
         let fields = batch.check(self)?;
-        let n = batch.scenarios;
-        let layout = crate::results::Solution::unsolved(self);
-        let mut tables: Vec<BatchTable> = batch
-            .keep
-            .iter()
-            .map(|&kind| {
-                let t = layout.table(kind);
-                let rows = t.rows();
-                let columns = t
-                    .columns
-                    .iter()
-                    .filter(|c| matches!(c.values, Values::F64(_)))
-                    .map(|c| BatchColumn { name: c.name, values: vec![f64::NAN; n.saturating_mul(rows)] })
-                    .collect();
-                BatchTable { name: t.name, kind, scenarios: n, rows, columns }
-            })
-            .collect();
-        let mut outcomes = Vec::with_capacity(n);
-        for block in
-            run_blocks(n, batch.threads, |first, end| self.block(batch, &fields, options, first, end))
-        {
-            for (table, columns) in tables.iter_mut().zip(block.columns) {
-                let offset = block.first * table.rows;
-                for (column, values) in table.columns.iter_mut().zip(columns) {
-                    if let Some(dst) = column.values.get_mut(offset..offset + values.len()) {
-                        dst.copy_from_slice(&values);
-                    }
+        let (mut tables, bytes) = self.layout(batch)?;
+        if let Some(limit) = batch.max_output_bytes.filter(|&b| bytes > b) {
+            return Err(Error::Limit { what: "output bytes", limit, actual: bytes });
+        }
+        for t in &mut tables {
+            for c in &mut t.columns {
+                let len = t.rows * batch.len();
+                c.values.try_reserve_exact(len).map_err(|_| too_large())?;
+                c.values.resize(len, f64::NAN);
+            }
+        }
+        // Each worker materialises one scenario table at a time. Lock only for
+        // the copy into its final rows. Failed rows already contain NaNs.
+        let output: Vec<_> = tables.into_iter().map(|t| (t.kind, t.rows, Mutex::new(t))).collect();
+        let outcomes = self.map_batch(batch, &fields, options, |k, solution| {
+            for (kind, rows, slot) in &output {
+                if *rows == 0 {
+                    continue;
+                }
+                let table = solution.table(*kind);
+                let mut dst = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                let rows = dst.rows;
+                for column in &mut dst.columns {
+                    let Some(Values::F64(values)) =
+                        table.columns.iter().find(|c| c.name == column.name).map(|c| &c.values)
+                    else {
+                        return Err(Error::Unsupported { what: "inconsistent result schema".into() });
+                    };
+                    let target = column.values.get_mut(k * rows..(k + 1) * rows).ok_or_else(too_large)?;
+                    target.copy_from_slice(values);
                 }
             }
-            outcomes.extend(block.outcomes);
-        }
+            let report = solution.report();
+            Ok(Scenario {
+                summary: *solution.summary(),
+                hydraulic_iterations: report.hydraulic_iterations,
+                coupling_iterations: report.coupling_iterations,
+            })
+        })?;
+        let tables = output
+            .into_iter()
+            .map(|(_, _, slot)| slot.into_inner().unwrap_or_else(PoisonError::into_inner))
+            .collect();
         Ok(BatchSolution { network: self.clone(), batch: batch.clone(), options: *options, outcomes, tables })
     }
 
-    /// Scenarios `first..end`, warm-started one from the other.
-    fn block(&self, batch: &Batch, fields: &[Field], options: &Options, first: usize, end: usize) -> Block {
-        let mut out = Block {
-            first,
-            outcomes: Vec::with_capacity(end - first),
-            columns: batch.keep.iter().map(|_| Vec::new()).collect(),
-        };
-        let mut start: Option<Start> = None;
-        for k in first..end {
-            let net = batch.apply(self, fields, k);
-            let result = crate::validate::validate(&net).and_then(|()| {
-                let had_start = start.is_some();
-                match solve(&net, options, start.take()) {
-                    Err(_) if had_start => solve(&net, options, None),
-                    result => result,
-                }
-            });
-            match result {
-                Ok((solution, end_state)) => {
-                    start = Some(end_state);
-                    append(&mut out.columns, &batch.keep, &solution);
-                    let report = solution.report();
-                    out.outcomes.push(Ok(Scenario {
-                        summary: *solution.summary(),
-                        hydraulic_iterations: report.hydraulic_iterations,
-                        coupling_iterations: report.coupling_iterations,
-                    }));
-                }
-                Err(e) => {
-                    // The next scenario starts cold (a failed validation took nothing).
-                    start = None;
-                    let layout = crate::results::Solution::unsolved(&net);
-                    append(&mut out.columns, &batch.keep, &layout);
-                    out.outcomes.push(Err(e));
-                }
-            }
+    pub(crate) fn map_batch<T: Send>(
+        &self,
+        batch: &Batch,
+        fields: &[Field],
+        options: &Options,
+        read: impl Fn(usize, &crate::Solution) -> Result<T, Error> + Sync,
+    ) -> Result<Vec<Result<T, Error>>, Error> {
+        let mut outcomes = Vec::new();
+        outcomes.try_reserve_exact(batch.len()).map_err(|_| too_large())?;
+        for block in run_blocks(batch.len(), batch.threads, |first, end| {
+            let mut start: Option<Start> = None;
+            (first..end)
+                .map(|k| {
+                    let net = batch.apply(self, fields, k);
+                    let solution = solve_step(&net, options, &mut start)?;
+                    read(k, &solution)
+                })
+                .collect::<Vec<_>>()
+        }) {
+            outcomes.extend(block);
         }
-        out
-    }
-}
-
-/// Append the numeric columns of `solution`'s tables of `kinds` to `columns`.
-fn append(columns: &mut [Vec<Vec<f64>>], kinds: &[Kind], solution: &crate::Solution) {
-    for (kind, columns) in kinds.iter().zip(columns) {
-        let f64s = solution.table(*kind).columns.into_iter().filter_map(|c| match c.values {
-            Values::F64(v) => Some(v),
-            _ => None,
-        });
-        if columns.is_empty() {
-            columns.extend(f64s);
-        } else {
-            for (column, values) in columns.iter_mut().zip(f64s) {
-                column.extend(values);
-            }
-        }
+        Ok(outcomes)
     }
 }
 
@@ -693,4 +846,38 @@ pub(crate) fn run_blocks<T: Send>(
     }
     // Every block ran: the calling thread works until none is left.
     results.into_inner().unwrap_or_else(PoisonError::into_inner).into_iter().flatten().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prelude::*;
+
+    #[test]
+    fn slow_first_block_keeps_only_worker_local_readings() -> Result<(), Error> {
+        let mut net = Network::new();
+        let [a, b] = net.junctions();
+        net.add(Feed::new(a, bar(3.), celsius(70.)));
+        net.add(Pipe::new(a, b, m(200.), mm(80.)));
+        net.add(Sink::new(b, kg_per_s(2.)));
+        for threads in [1, 3, 8] {
+            let active = AtomicUsize::new(0);
+            let peak = AtomicUsize::new(0);
+            let batch = Batch::new(BLOCK * 10).threads(threads);
+            let readings = net.map_batch(&batch, &[], &Options::default(), |k, s| {
+                let table = s.table(Kind::Junction);
+                peak.fetch_max(active.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
+                if k == 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                assert_eq!(table.rows(), 2);
+                drop(table);
+                active.fetch_sub(1, Ordering::Relaxed);
+                Ok(k)
+            })?;
+            assert!(peak.load(Ordering::Relaxed) <= threads);
+            assert!(readings.into_iter().eq((0..batch.len()).map(Ok)));
+        }
+        Ok(())
+    }
 }

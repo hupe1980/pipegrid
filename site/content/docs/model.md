@@ -1,6 +1,6 @@
 +++
-title = "The model"
-description = "Elements, units, pipegrid JSON and the result tables."
+title = "Network model and units"
+description = "Look up junctions, pipes, plants, consumer controls, JSON fields and result columns."
 weight = 20
 +++
 
@@ -87,8 +87,9 @@ In JSON and in the result tables the unit is part of the field name: `pressure_b
   `a0 + a1·V + a2·V²`.
 - A plant has exactly one of `lift_bar` and `mdot_kg_per_s`; a consumer exactly one of
   `dt_k`, `return_c` and `mdot_kg_per_s`. A source's `temperature_c` is optional.
-- A consumer's `min_supply_c` and `min_dp_bar` are optional; only the
-  [supply temperature search](@/docs/supply-temperature.md) reads them.
+- A consumer's `min_supply_c` and `min_dp_bar` are optional. Both the
+  [supply temperature search](@/docs/supply-temperature.md) and the
+  [fixed schedule check](@/docs/service.md) use them.
 - `Network::to_json` writes a network back; reading it gives the same network.
 - Loading checks size limits first (`Limits`: 256 MiB and 10 million elements by default) and
   reports every problem of the network at once.

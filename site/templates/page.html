@@ -24,7 +24,7 @@
     "@type": "SoftwareSourceCode",
     "name": {{ config.extra.crate_name | json_encode | safe }},
     "codeRepository": {{ config.extra.repository | json_encode | safe }},
-    "programmingLanguage": "Rust"
+    "programmingLanguage": ["Rust", "Python"]
   }
 }
 </script>

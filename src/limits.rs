@@ -41,7 +41,11 @@ impl Limits {
         Ok(())
     }
 
-    pub(crate) fn check_scenarios(&self, count: usize) -> Result<(), Error> {
+    /// Check a scenario count before allocating or packing profile values.
+    ///
+    /// # Errors
+    /// Returns [`Error::Limit`] when the count exceeds [`Limits::scenarios`].
+    pub fn check_scenarios(&self, count: usize) -> Result<(), Error> {
         let actual = count as u64;
         if actual > self.scenarios {
             return Err(Error::Limit { what: "scenarios", limit: self.scenarios, actual });

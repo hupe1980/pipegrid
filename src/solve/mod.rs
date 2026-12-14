@@ -147,7 +147,7 @@ fn consumer_transfer(
 }
 
 /// Whether a consumer draws water at all.
-pub(crate) fn consumer_flows(c: &crate::model::Consumer) -> bool {
+fn consumer_flows(c: &crate::model::Consumer) -> bool {
     c.in_service
         && match c.control {
             ConsumerControl::MassFlow(m) => m.0 > 0.0,
@@ -361,9 +361,14 @@ pub(crate) fn solve(
         couplings.push((t, f));
         couplings.push((f, t));
     }
+    let mut return_control = false;
     for c in net.consumers.iter().filter(|c| consumer_flows(c)) {
+        return_control |= matches!(c.control, ConsumerControl::ReturnTemperature(_));
         couplings.push((c.outlet.0, c.inlet.0));
     }
+    // With more branches than free pressures, flow can redistribute between paths.
+    // A single small secant update can precede a larger change in the mixing temperature.
+    let confirm = return_control && active.len() + fixed.iter().flatten().count() > n_rows;
     let key = SystemsKey { pairs, ideal, fixed: fixed.clone(), supplied: supplied.clone(), couplings };
     let reused = start.as_mut().and_then(|s| s.systems.take()).filter(|s| s.key == key);
     let systems = if let Some(systems) = reused {
@@ -766,7 +771,11 @@ pub(crate) fn solve(
                 }
             }
         }
-        let error = fixed_point_distance(change, changes.last().copied());
+        let previous = changes.last().copied();
+        let mut error = fixed_point_distance(change, previous);
+        if confirm && error.is_finite() {
+            error = error.max(previous.unwrap_or(change));
+        }
         changes.push(change);
         if coupling > 1 && error <= options.temperature_tolerance.0 {
             break;
@@ -778,7 +787,7 @@ pub(crate) fn solve(
             return Err(Error::NotConverged(Box::new(NotConverged {
                 stage: Stage::Coupling,
                 iterations: coupling,
-                residual: change,
+                residual: error,
                 tolerance: options.temperature_tolerance.0,
                 unit: "K",
                 worst: Some(junction_ref(net, worst)),
@@ -1072,11 +1081,10 @@ pub(crate) fn solve(
     ))
 }
 
-/// The distance to the fixed point, bounded from the last two changes: with contraction ratio
+/// Estimate the distance to the fixed point from the last two changes. For contraction ratio
 /// r = change / previous, it is at most change · r / (1 − r) (the a posteriori estimate of the
-/// Banach fixed-point theorem; Kreyszig, E. (1978), Introductory Functional Analysis with
-/// Applications, Wiley, Theorem 5.1-2). A slowly contracting loop takes small steps long
-/// before it arrives; the step alone would stop it early.
+/// Banach fixed-point theorem, Kreyszig, E. (1978), Introductory Functional Analysis with
+/// Applications, Wiley, Theorem 5.1-2). The observed ratio is an estimate, not a proof of contraction.
 fn fixed_point_distance(change: f64, previous: Option<f64>) -> f64 {
     match previous {
         Some(previous) if change < previous => {

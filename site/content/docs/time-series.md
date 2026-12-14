@@ -1,17 +1,13 @@
 +++
-title = "Time series"
-description = "Solve a district-heating network for every hour or quarter-hour of a year in seconds: demand and temperature profiles in, scenario × element arrays out, in Rust and Python."
+title = "Time series and batch solves"
+description = "Run hourly profiles, select result columns, estimate memory and replay individual scenarios."
 weight = 25
 +++
 
-A batch solves one network for many scenarios: the hours of a year, a set of design cases,
-pipes taken out one at a time. It runs on every core, starts each scenario from the one
-before, and returns the results as arrays of scenarios × elements. A year of quarter-hours
-(35,040 scenarios) on the 488-junction Schutterwald heat network takes 2 s on 14 cores.
-
-Each scenario is a steady state of its own (quasi-static): no travel time of water between
-hours and no heat stored in the pipes. That dynamic model is outside the
-[scope](@/docs/scope.md).
+Use `solve_batch` for hourly loads, design cases or outages. Each scenario is a
+steady state. The model omits transport delay and heat storage between hours.
+Select result columns to limit memory or [check service](@/docs/service.md)
+to find the worst margins without keeping full tables.
 
 ## Rust
 
@@ -39,7 +35,13 @@ fn main() -> Result<(), Error> {
     let batch = Batch::new(hours)
         .set(Kind::Consumer, "heat_kw", &[0, 1], demand) // hour by hour, consumer by consumer
         .set(Kind::Plant, "supply_c", &[0], supply);
-    let year = net.solve_batch(&batch, &Options::default())?;
+    let batch = batch.columns(&[(Kind::Consumer, "dp_bar")]);
+    let bytes = net.batch_output_bytes(&batch)?;
+    assert_eq!(bytes, 8760 * 2 * 8);
+    let year = net.solve_batch(&batch.max_output_bytes(150_000), &Options::default())?;
+    if let Some(e) = (0..hours).find_map(|h| year.error(h)) {
+        return Err(e.clone());
+    }
 
     let dp = year.table(Kind::Consumer).unwrap().column("dp_bar").unwrap(); // hours × consumers
     let worst = dp.iter().copied().fold(f64::INFINITY, f64::min);
@@ -49,8 +51,11 @@ fn main() -> Result<(), Error> {
 }
 ```
 
-A profile sets one field of pipegrid JSON for a list of elements, one value per scenario and
-element, scenario by scenario. `NaN` keeps the network's value.
+A profile sets one field of pipegrid JSON for a list of elements. `Batch::set` takes
+a row per scenario with one value per element. For a common schedule, use
+`Batch::new(2).broadcast(Kind::Consumer, "heat_kw", &[0, 1], vec![100.0, 120.0])`.
+Each selected consumer draws 100 kW in the first scenario and 120 kW in the second.
+Only two values are stored. `NaN` keeps each element’s own base value.
 
 | Kind | Fields |
 |---|---|
@@ -69,8 +74,30 @@ Setting `dt_k`, `return_c` or `mdot_kg_per_s` of a consumer selects that control
 A wrong field, id, length or flag is reported before anything is solved, all of them at
 once, like the problems of a network.
 
+## Select columns and budget memory
+
+For 8,760 hours and 488 junctions, pressure alone takes 34,199,040 bytes.
+Forecast the payload before deciding which results to retain.
+
+```python
+columns = {"junctions": ["p_bar"]}
+size = net.batch_output_bytes(scenarios=8760, columns=columns)
+year = net.solve_batch(scenarios=8760, columns=columns, max_output_bytes=64 * 1024**2)
+assert year.junctions["p_bar"].nbytes == size
+```
+
+Each selected floating-point column uses eight bytes per scenario per row, including
+failed scenarios. Use `columns={}` in Python or `.columns(&[])` in Rust to retain only
+outcomes and summaries. Choose either `keep` or `columns`. Unknown, duplicate and
+nonnumeric fields fail validation. An over-budget request fails before the first solve.
+The limit includes only retained numeric columns. Reserve additional space for the network,
+profiles, summaries, errors, worker scratch space and Python copies.
+
+For fixed schedules, [check service](@/docs/service.md) computes the worst margins without
+keeping every station's readings.
+
 `keep` chooses the tables to return (default: every kind but junctions and pipes, which can
-be large); memory grows as scenarios × kept rows; `summary(k)` is always there. `year.solution(k)` solves scenario `k` again with
+be large); memory grows as scenarios × kept rows; `summary(k)` is available for successful scenarios. `year.solution(k)` replays through scenario `k` with
 every table, and `batch.network(&net, k)` gives its network. The same profiles drive
 [the lowest supply temperature](@/docs/supply-temperature.md) of every scenario.
 
@@ -94,7 +121,9 @@ year.plants.scenario(0).to_pandas()  # one hour as a table
 ```
 
 The keys are the table names, plus `"network"` for `ambient_c`; `"id"` selects elements
-(default: all, in order). The number of scenarios is the arrays' first dimension. Each
+with a vector of non-negative integers (default: all, in order).
+A vector of shape `(hours,)` shares one value per hour. A matrix of shape
+`(hours, 1)` requires exactly one selected element. The number of scenarios is the arrays' first dimension. Each
 table is a `BatchTable` of read-only arrays of shape (scenarios, elements); `summary` is a
 `Table` with one row per scenario, including the iteration counts. The solve releases the
 GIL.
@@ -108,10 +137,11 @@ the error a single solve of that scenario raises; its rows are `NaN`, its summar
 
 ## Speed and reproducibility
 
-Scenarios run in blocks of 64 consecutive scenarios. Within a block each starts from the
-flows and temperatures of the one before and reuses its matrix structure, which makes a
-scenario about 1.5 times as fast as a solve on its own; blocks spread over the cores. Each
-block starts cold, so the results do not depend on the number of threads, bit for bit, and
-the first scenario of each block equals its single solve exactly. The others agree with
-their single solves within the tolerances. [Methods](@/docs/methods.md#batches) has the
+Each block of 64 scenarios starts cold. Later scenarios reuse compatible flows,
+temperatures and matrix structure. A failed solve resets the next start. Thread
+count does not change results. On a mesh, the starting point can affect which converged flow pattern
+the solver finds. For example, a small cross-flow can persist after loads become
+symmetric. Both `year.solution(k)` and `curve.solution(k)` reproduce the original
+starts from the block boundary or the latest failure, whichever is later. Allow
+up to 64 scenarios or searches per call. Keep selected columns for repeated access. [Methods](@/docs/methods.md#batches) has the
 details.

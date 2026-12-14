@@ -165,7 +165,7 @@ pub enum Error {
     },
     /// The input is larger than a configured limit.
     Limit {
-        /// What was counted: `bytes` or `elements`.
+        /// The resource counted, such as scenarios or output bytes.
         what: &'static str,
         /// The limit.
         limit: u64,
@@ -228,6 +228,12 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Parse { format, message } => write!(f, "{format} input: {}", escape(message)),
+            Error::Limit { what: "output bytes", limit, actual } => {
+                write!(
+                    f,
+                    "batch needs {actual} output bytes, limit {limit}. Select fewer columns or raise the limit"
+                )
+            }
             Error::Limit { what, limit, actual } => {
                 write!(f, "input exceeds the limit of {limit} {what} (found {actual}); raise the limit")
             }

@@ -67,7 +67,7 @@ fn check_closed(net: &Network, batch: &Batch, curve: &SupplyCurve) {
         };
         let s = at(point.supply.0).unwrap();
         assert!(served(&s), "hour {k}: {} not served", point.supply.celsius());
-        assert_eq!(curve.solution(k).unwrap().summary(), s.summary(), "hour {k}");
+        assert_eq!(curve.solution(k).unwrap().summary(), &point.summary, "hour {k}");
         match point.set_by {
             SetBy::Floor => assert_eq!(point.supply, curve.search().floor, "hour {k}"),
             SetBy::Supply(c) => {
@@ -332,4 +332,54 @@ fn requirements_round_trip_through_json() {
     assert_eq!(back.consumers[0].min_supply, net2.consumers[0].min_supply);
     assert!((back.consumers[0].min_dp.unwrap().0 - 0.4e5).abs() < 1e-9);
     assert!(net2.to_json().contains("\"min_supply_c\""));
+}
+
+#[test]
+fn ambient_gain_and_idle_circulation_do_not_exclude_a_served_floor() {
+    for (ambient, idle) in [(80., false), (20., false), (10., true)] {
+        let mut net = Network::new();
+        let [s, a, b, r] = net.junctions();
+        net.add(Plant::with_lift(r, s, bar(6.), bar(3.), celsius(50.)));
+        net.add(Pipe::new(s, a, m(1000.), mm(80.)).heat_loss(w_per_mk(1.)).ambient(celsius(ambient)));
+        net.add(Pipe::new(b, r, m(1000.), mm(80.)));
+        let c = if idle {
+            Consumer::with_mass_flow(a, b, kw(0.), kg_per_s(0.25))
+        } else {
+            Consumer::with_temperature_drop(a, b, kw(25.), k(25.))
+        };
+        let id = net.add(c.min_supply(celsius(60.)));
+        let inlet = net.solve().unwrap().consumer(id).unwrap().inlet_temperature;
+        let curve = run(&net, &Batch::new(1), &SupplySearch::new(celsius(50.), celsius(55.)));
+        if idle || inlet >= celsius(60.) {
+            assert_eq!(curve.supply(0), Some(celsius(50.)));
+        } else {
+            assert!(curve.error(0).unwrap().to_string().contains("32.87"));
+        }
+    }
+}
+
+#[test]
+fn a_failed_floor_is_never_an_empty_success() {
+    let mut net = line([60.; 3]);
+    for c in &mut net.consumers {
+        c.min_supply = None;
+        c.control = pipegrid::ConsumerControl::ReturnTemperature(celsius(55.));
+    }
+    assert!(matches!(run(&net, &Batch::new(1), &search()).error(0), Some(Error::Infeasible { .. })));
+}
+
+#[test]
+fn indexed_failure_and_narrow_interval() {
+    let net = line([55., 60., 65.]);
+    let mut req = vec![65.; 129];
+    req[64] = 120.;
+    let batch = Batch::new(129).set(Kind::Consumer, "min_supply_c", &[2], req);
+    let one = run(&net, &batch.clone().threads(1), &search());
+    let three = run(&net, &batch.threads(3), &search());
+    assert_eq!(one.failed(), 1);
+    assert!(one.error(64).is_some());
+    assert_eq!(format!("{:?}", one.points()), format!("{:?}", three.points()));
+    assert!(one.points().iter().flatten().all(|p| p.solves <= pipegrid::MAX_SOLVES));
+    let narrow = SupplySearch::new(celsius(80.), celsius(80.001));
+    assert_eq!(run(&net, &Batch::new(1), &narrow).supply(0), Some(celsius(80.)));
 }

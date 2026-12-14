@@ -1,0 +1,118 @@
++++
+title = "Check a heat schedule"
+description = "Find the hours and consumers below temperature or differential pressure targets using Rust or Python."
+weight = 26
++++
+
+A converged network can still leave a building short of heat or differential pressure.
+Use `check_service` to test a proposed schedule **without moving the plants**. To search
+for a common plant temperature, use [lowest supply](@/docs/supply-temperature.md).
+
+## Python
+
+Here one station needs 65 °C at its inlet and 0.3 bar across it. The plant supplies
+70 °C in the first hour and 62 °C in the second.
+
+```python
+import pipegrid
+
+net = pipegrid.Network()
+s, a, b, r = net.junctions(4)
+net.plant(r, s, supply_pressure_bar=6, lift_bar=2, supply_c=70)
+net.pipe(s, a, length_m=200, inner_diameter_mm=80)
+net.pipe(b, r, length_m=200, inner_diameter_mm=80)
+net.consumer(a, b, heat_kw=100, dt_k=20, min_supply_c=65, min_dp_bar=0.3)
+
+study = net.check_service({"plants": {"supply_c": [70, 62]}})
+print(study.status)  # violated
+if study.failed:
+    print(study.errors)  # scenario index to exception
+t = study.temperature
+h = t.worst
+if h is not None:
+    print(h, t["consumer"][h], round(t["margin_k"][h], 2))  # 1 0 -3.0
+```
+
+With no arguments, `net.check_service()` checks the current settings once.
+Both groups are read-only tables. Each row describes one scenario.
+
+| Field | Temperature | Differential pressure |
+|---|---|---|
+| Group | `study.temperature` | `study.pressure` |
+| Actual and target | `actual_c`, `required_c` | `actual_bar`, `required_bar` |
+| Actual minus target | `margin_k` | `margin_bar` |
+| Limiting station | `consumer` | `consumer` |
+
+A group’s `.checked` and `.violated` count **hours**. The columns `["checked"]`
+and `["violated"]` count **consumers per hour**, with −1 on failure. The
+`.valid` mask identifies hours with a measured minimum. Missing minima have consumer
+−1 and NaN readings. The worst hour is `None` if no readings exist.
+
+## Check a year from CSV
+
+[Download check_schedule.py](https://raw.githubusercontent.com/hupe1980/pipegrid/v0.4.0/python/examples/check_schedule.py).
+Use a network with a pressure-lift plant at ID 0 and consumer targets
+(`min_supply_c`, `min_dp_bar` or both). The example changes only that plant’s
+supply temperature and pressure lift. Demand comes from the network.
+
+```sh
+python check_schedule.py network.json schedule.csv
+```
+
+Start on January 1 at midnight UTC. Provide one row per hour through December 31
+at 23:00 UTC, including February 29 in leap years. The first rows look like this.
+
+```csv
+hour_utc,supply_c,lift_bar
+2025-01-01T00:00Z,62,2
+2025-01-01T01:00Z,70,2
+```
+
+With a 65 °C target at a consumer directly connected to the plant, the first
+hour prints `2025-01-01T00:00Z temperature consumer 0 -3 K`. Each negative
+pressure margin gets a separate line in bar. Failed hours show the error kind.
+A gap, duplicate or nonfinite setting stops the check before solving.
+
+## Rust
+
+```rust
+use pipegrid::prelude::*;
+use pipegrid::{Batch, Kind, ServiceStatus};
+
+fn main() -> Result<(), Error> {
+    let mut net = Network::new();
+    let [s, a, b, r] = net.junctions();
+    net.add(Plant::with_lift(r, s, bar(6.0), bar(2.0), celsius(70.0)));
+    net.add(Pipe::new(s, a, m(200.0), mm(80.0)));
+    net.add(Pipe::new(b, r, m(200.0), mm(80.0)));
+    net.add(Consumer::with_temperature_drop(a, b, kw(100.0), k(20.0))
+        .min_supply(celsius(65.0)).min_dp(bar(0.3)));
+    let plan = Batch::new(2).set(Kind::Plant, "supply_c", &[0], vec![70.0, 62.0]);
+    let study = net.check_service(&plan, &Options::default())?;
+    assert_eq!(study.status(), ServiceStatus::Violated);
+    if let Some(h) = study.temperature.worst {
+        let hour = study.hours[h].as_ref().map_err(Clone::clone)?;
+        if let Some(w) = hour.temperature.worst {
+            println!("hour {h}, consumer {}: {}", w.consumer.index(), w.margin);
+        }
+    }
+    Ok(())
+}
+```
+
+For an existing Rust solution, `solution.service()?` reads its results directly.
+Batch assessment keeps only the two checks and counts per scenario or the original error.
+Use a [batch](@/docs/time-series.md) without a table selection.
+
+## Interpret the result
+
+- **Incomplete** means at least one solve failed. Known violations remain visible.
+- **Violated** means all solves succeeded and at least one margin was negative.
+- **Met** means all solves succeeded and every applicable target passed, including equality.
+- **Unconstrained** means no target applied anywhere and all solves succeeded.
+
+Only consumers in service drawing positive heat participate. Circulation alone imposes
+no target. Counts use each hour's profiled requirements. A missing target contributes
+no measurement. For ties, the first hour and then the first consumer win, both zero-based.
+The two minima can belong to different stations. A deficit identifies a symptom and
+does not by itself establish which pipe to replace.

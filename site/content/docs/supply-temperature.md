@@ -1,14 +1,13 @@
 +++
-title = "Supply temperature"
-description = "The lowest plant supply temperature that still serves every consumer of a district-heating network, hour by hour over a year, and the consumer that sets it, in Rust and Python."
+title = "Minimum supply temperature"
+description = "Find the lowest plant temperature that meets consumer targets and identify the limiting station each hour."
 weight = 27
 +++
 
-How low can the plant go? For every scenario of a [batch](@/docs/time-series.md), pipegrid
-finds the lowest supply temperature at which every consumer gets the supply temperature and
-differential pressure it needs, and names the consumer that sets it. Lower supply
-temperatures mean lower heat losses and room for heat pumps and waste heat; the curve over
-a year shows where and when the network holds them back.
+Use `lowest_supply` to find the lowest common plant temperature that meets
+consumer targets in each scenario. This assumes every higher setting through the
+ceiling also works. The search reports contradictory trials but cannot exclude
+disconnected feasible intervals. To test a specific setting, [check consumer service](@/docs/service.md).
 
 ## Rust
 
@@ -74,10 +73,14 @@ Python builder, `.min_supply()` and `.min_dp()` in Rust. Profiles can set them p
 
 - **Served.** Every consumer that draws heat gets at least `min_supply_c` at its inlet and
   `min_dp_bar` across it. Consumers without requirements, without demand or out of service
-  impose nothing; without any requirement the answer is the floor.
+  impose nothing, even with fixed circulation.
+  Without any requirement the floor must still solve. Surroundings warmer than the water
+  can deliver a station temperature above the plant setting.
 - **Within the tolerance.** The answer serves every consumer and the answer minus the
-  tolerance (0.01 K by default) does not, unless it is the floor. Every point is a converged
-  solve, `curve.solution(k)` returns it.
+  tolerance (0.01 K by default) does not, unless it is the floor. The lower
+  trial is clamped to the floor. Every answer comes from a converged solve.
+  `curve.solution(k)` replays up to 64 searches and returns the original served
+  trial, preserving its warm start.
 - **Plants.** The searched plants (default: all in service) supply the same temperature;
   `SupplySearch::plants` (Python `plants=`) names them, the others keep their own.
 - **Failures.** A scenario that the ceiling does not serve is an error naming the consumer

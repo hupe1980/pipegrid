@@ -2,6 +2,8 @@
 //! searched plants between a floor and a ceiling at which every consumer that draws heat gets
 //! its required supply temperature and differential pressure, and what sets it.
 //!
+//! A minimum assumes that increasing supply preserves service. Contradictory observed
+//! trials fail the search. An unserved ceiling reports a shortfall at that setting.
 //! Each scenario is a root search on the plant temperature: the smallest temperature margin
 //! (supply reaching a station less its requirement) first, then the smallest pressure margin
 //! above that. Both are bracketed by regula falsi with the Illinois modification (Dowell, M. &
@@ -23,7 +25,8 @@ use crate::batch::Batch;
 use crate::error::{ElementRef, Error, Kind, NotConverged, Problem, Stage};
 use crate::model::{ConsumerId, Network, PlantId};
 use crate::results::{Solution, Summary};
-use crate::solve::{Options, Start, consumer_flows, solve};
+use crate::service::eligible;
+use crate::solve::{Options, Start, solve};
 use crate::units::{Kelvin, KelvinDelta, PA_PER_BAR, ZERO_CELSIUS};
 
 /// The most solves one scenario's search may take before it ends in an error.
@@ -244,30 +247,31 @@ impl SupplyCurve {
         &self.search
     }
 
-    /// Scenario `k` solved at its answer, with every table.
+    /// Replay the search through scenario `k` in its block and return the served trial with every table.
     ///
     /// # Errors
     /// The scenario's error; [`Error::Unsupported`] for `k` out of range.
     pub fn solution(&self, k: usize) -> Result<Solution, Error> {
-        let point = match self.point(k) {
-            None => return Err(Error::Unsupported { what: format!("scenario {k} of {}", self.len()) }),
-            Some(Err(e)) => return Err(e.clone()),
-            Some(Ok(p)) => *p,
-        };
-        let mut net = self.batch.network(&self.network, k)?;
-        for i in searched(&net, &self.search) {
-            if let Some(p) = net.plants.get_mut(i) {
-                p.supply_temperature = point.supply;
+        let first = crate::batch::replay_start(&self.points, k)?;
+        let fields = self.batch.check(&self.network)?;
+        let (mut start, mut hint, mut answer) = (None, None, None);
+        for i in first..=k {
+            let net = self.batch.apply(&self.network, &fields, i);
+            let mut hour = Hour::new(&net, &self.search, &self.options, &mut start, hint);
+            if i == k {
+                hour.capture = self.supply(k).map(|t| (t, &mut answer));
             }
+            hint = Some(hour.search()?.supply.0);
         }
-        net.solve_with(&self.options)
+        answer.ok_or_else(|| Error::Unsupported { what: "supply replay missed the recorded trial".into() })
     }
 }
 
 impl Network {
     /// The lowest supply temperature of every scenario of `batch`: see [`SupplySearch`]. A
     /// scenario that cannot be served at the ceiling, or not solved, keeps its error; the
-    /// others are answered.
+    /// others are answered. A minimum assumes that raising the temperature preserves
+    /// service. Contradictory observed trials produce a search error.
     ///
     /// # Errors
     /// [`Error::Invalid`] with every problem of the settings or the profiles,
@@ -326,13 +330,6 @@ fn serves(margin: f64) -> bool {
     margin >= 0.0
 }
 
-/// One consumer's requirements: supply temperature (K) and differential pressure (Pa).
-struct Need {
-    consumer: usize,
-    supply: Option<f64>,
-    dp: Option<f64>,
-}
-
 /// The outcome of one trial temperature.
 #[derive(Clone)]
 struct Trial {
@@ -344,9 +341,8 @@ struct Trial {
     /// The consumer with the largest shortfall of each kind, and what it got.
     short_t: Option<(usize, f64)>,
     short_p: Option<(usize, f64)>,
-    summary: Summary,
-    /// The solve's error, when a consumer cannot work at this temperature.
-    failure: Option<Error>,
+    /// Only a converged trial can provide the summary of an answer.
+    summary: Result<Summary, Error>,
 }
 
 impl Trial {
@@ -362,7 +358,10 @@ struct Hour<'a> {
     options: &'a Options,
     start: &'a mut Option<Start>,
     plants: Vec<usize>,
-    needs: Vec<Need>,
+    /// During replay only, retain the recorded trial.
+    capture: Option<(Kelvin, &'a mut Option<Solution>)>,
+    lowest_served: Option<f64>,
+    highest_miss: Option<f64>,
     solves: u32,
     /// The previous scenario's answer.
     hint: Option<f64>,
@@ -376,24 +375,15 @@ impl<'a> Hour<'a> {
         start: &'a mut Option<Start>,
         hint: Option<f64>,
     ) -> Hour<'a> {
-        let needs = net
-            .consumers
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| consumer_flows(c) && (c.min_supply.is_some() || c.min_dp.is_some()))
-            .map(|(consumer, c)| Need {
-                consumer,
-                supply: c.min_supply.map(|t| t.0),
-                dp: c.min_dp.map(|p| p.0),
-            })
-            .collect();
         Hour {
             plants: searched(net, search),
             net: net.clone(),
             search,
             options,
             start,
-            needs,
+            capture: None,
+            lowest_served: None,
+            highest_miss: None,
             solves: 0,
             hint,
         }
@@ -403,18 +393,36 @@ impl<'a> Hour<'a> {
         ElementRef::new(Kind::Consumer, i, self.net.consumers.get(i).and_then(|c| c.name.as_deref()))
     }
 
-    /// The network solved with the searched plants at `t`.
+    fn unresolved(&self) -> Error {
+        let hi = self.lowest_served.unwrap_or(self.search.ceiling.0);
+        let lo = self.highest_miss.unwrap_or(self.search.floor.0);
+        Error::NotConverged(Box::new(NotConverged {
+            stage: Stage::Search,
+            iterations: self.solves,
+            residual: (hi - lo).abs(),
+            tolerance: self.search.tolerance.0,
+            unit: "K",
+            worst: None,
+        }))
+    }
+
     fn trial(&mut self, t: f64) -> Result<Trial, Error> {
         if self.solves >= MAX_SOLVES {
-            return Err(Error::NotConverged(Box::new(NotConverged {
-                stage: Stage::Search,
-                iterations: self.solves,
-                residual: f64::NAN,
-                tolerance: self.search.tolerance.0,
-                unit: "K",
-                worst: None,
-            })));
+            return Err(self.unresolved());
         }
+        let at = self.evaluate(t)?;
+        if at.served() {
+            self.lowest_served = Some(self.lowest_served.map_or(t, |hi| hi.min(t)));
+        } else {
+            self.highest_miss = Some(self.highest_miss.map_or(t, |lo| lo.max(t)));
+        }
+        if matches!((self.highest_miss, self.lowest_served), (Some(lo), Some(hi)) if lo >= hi) {
+            return Err(self.unresolved());
+        }
+        Ok(at)
+    }
+
+    fn evaluate(&mut self, t: f64) -> Result<Trial, Error> {
         self.solves += 1;
         for &i in &self.plants {
             if let Some(p) = self.net.plants.get_mut(i) {
@@ -427,55 +435,46 @@ impl<'a> Hour<'a> {
             Err(_) if had => solve(&self.net, self.options, None),
             r => r,
         };
-        let solution = match result {
-            Ok((solution, end)) => {
-                *self.start = Some(end);
-                solution
-            }
-            // A consumer that cannot work at this temperature is not served by it.
-            Err(e @ Error::Infeasible { .. }) if matches!(&e, Error::Infeasible { element, .. } if element.kind == Kind::Consumer) =>
-            {
-                let Error::Infeasible { element, .. } = &e else { return Err(e) };
-                return Ok(Trial {
-                    t,
-                    margin_t: f64::NAN,
-                    margin_p: f64::NAN,
-                    short_t: Some((element.index, f64::NAN)),
-                    short_p: None,
-                    summary: Summary::default(),
-                    failure: Some(e),
-                });
-            }
-            Err(e) => return Err(e),
-        };
-        let mut trial = Trial {
+        let solution =
+            match result {
+                Ok((solution, end)) => {
+                    *self.start = Some(end);
+                    solution
+                }
+                // A consumer that cannot work at this temperature is not served by it.
+                Err(e) => {
+                    let Error::Infeasible { element, .. } = &e else { return Err(e) };
+                    if element.kind != Kind::Consumer
+                        || !self.net.consumers.get(element.index).is_some_and(|c| {
+                            matches!(c.control, crate::ConsumerControl::ReturnTemperature(_))
+                        })
+                    {
+                        return Err(e);
+                    }
+                    return Ok(Trial {
+                        t,
+                        margin_t: f64::NAN,
+                        margin_p: f64::NAN,
+                        short_t: Some((element.index, f64::NAN)),
+                        short_p: None,
+                        summary: Err(e),
+                    });
+                }
+            };
+        let service = solution.service()?;
+        let temp = service.temperature.worst;
+        let dp = service.pressure.worst;
+        let trial = Trial {
             t,
-            margin_t: f64::INFINITY,
-            margin_p: f64::INFINITY,
-            short_t: None,
-            short_p: None,
-            summary: solution.summary,
-            failure: None,
+            margin_t: temp.map_or(f64::INFINITY, |w| w.margin.0),
+            margin_p: dp.map_or(f64::INFINITY, |w| w.margin.0),
+            short_t: temp.filter(|w| w.margin.0 < 0.).map(|w| (w.consumer.index(), w.actual.0)),
+            short_p: dp.filter(|w| w.margin.0 < 0.).map(|w| (w.consumer.index(), w.actual.0)),
+            summary: Ok(solution.summary),
         };
-        for need in &self.needs {
-            let Some(r) = solution.consumers.get(need.consumer).and_then(Option::as_ref) else { continue };
-            if let Some(req) = need.supply {
-                let (got, margin) = (r.inlet_temperature.0, r.inlet_temperature.0 - req);
-                if margin < trial.margin_t {
-                    trial.margin_t = margin;
-                    if margin < 0.0 {
-                        trial.short_t = Some((need.consumer, got));
-                    }
-                }
-            }
-            if let Some(req) = need.dp {
-                let (got, margin) = (r.differential_pressure.0, r.differential_pressure.0 - req);
-                if margin < trial.margin_p {
-                    trial.margin_p = margin;
-                    if margin < 0.0 {
-                        trial.short_p = Some((need.consumer, got));
-                    }
-                }
+        if let Some((wanted, slot)) = &mut self.capture {
+            if wanted.0.to_bits() == t.to_bits() && trial.served() {
+                **slot = Some(solution);
             }
         }
         Ok(trial)
@@ -490,8 +489,12 @@ impl<'a> Hour<'a> {
         }
     }
 
-    fn point(&self, hi: &Trial, set_by: SetBy) -> SupplyPoint {
-        SupplyPoint { supply: Kelvin(hi.t), set_by, solves: self.solves, summary: hi.summary }
+    fn point(&self, hi: &Trial, set_by: SetBy) -> Result<SupplyPoint, Error> {
+        let summary = hi.summary.clone()?;
+        if !hi.served() {
+            return Err(self.unresolved());
+        }
+        Ok(SupplyPoint { supply: Kelvin(hi.t), set_by, solves: self.solves, summary })
     }
 
     /// The scenario's answer.
@@ -504,35 +507,20 @@ impl<'a> Hour<'a> {
             });
         }
         let (floor, ceiling, tol) = (self.search.floor.0, self.search.ceiling.0, self.search.tolerance.0);
-        if self.needs.is_empty() {
+        if !self.net.consumers.iter().any(eligible) {
             let at = self.trial(floor)?;
-            return Ok(self.point(&at, SetBy::Floor));
+            return self.point(&at, SetBy::Floor);
         }
-        // Water only cools on its way: without other heat the plants supply at least the
-        // highest requirement.
-        let others = self.net.feeds.iter().any(|f| f.in_service && f.temperature.is_some())
-            || self
-                .net
-                .sources
-                .iter()
-                .any(|s| s.in_service && s.temperature.is_some() && s.mass_flow.0 > 0.0)
-            || self.net.plants.iter().enumerate().any(|(i, p)| p.in_service && !self.plants.contains(&i));
-        let top = self.needs.iter().filter_map(|n| n.supply.map(|s| (n.consumer, s))).fold(
-            None,
-            |m: Option<(usize, f64)>, (i, s)| if m.is_none_or(|(_, b)| s > b) { Some((i, s)) } else { m },
-        );
-        if let Some((i, req)) = top.filter(|&(_, s)| s > ceiling && !others) {
-            return Err(Error::Infeasible {
-                element: self.consumer(i),
-                message: format!(
-                    "it requires {:.2} °C, above the ceiling of {:.2} °C",
-                    req - ZERO_CELSIUS,
-                    ceiling - ZERO_CELSIUS
-                ),
-                fix: "raise the ceiling or lower its requirement".into(),
-            });
-        }
-        let lowest = top.filter(|_| !others).map_or(floor, |(_, s)| s.max(floor));
+        // A useful first estimate, never a feasibility bound. Surroundings or
+        // another source can raise the temperature above the plant setting.
+        let lowest = self
+            .net
+            .consumers
+            .iter()
+            .filter(|c| eligible(c))
+            .filter_map(|c| c.min_supply.map(|v| v.0))
+            .fold(floor, f64::max);
+        let lowest = if lowest < ceiling { lowest } else { floor };
         // The previous scenario's answer first: neighbouring hours lie close.
         let (mut served, mut unserved) = (None, None);
         if let Some(h) = self.hint.filter(|&h| h - tol > lowest && h < ceiling) {
@@ -540,7 +528,7 @@ impl<'a> Hour<'a> {
             if at.served() {
                 let below = self.trial(h - tol)?;
                 if !below.served() {
-                    return Ok(self.point(&at, Hour::set_by(&below)));
+                    return self.point(&at, Hour::set_by(&below));
                 }
                 served = Some(below);
             } else {
@@ -552,32 +540,35 @@ impl<'a> Hour<'a> {
         } else {
             let at = self.trial(ceiling)?;
             if !at.served() {
-                return Err(self.unserved(&at));
+                // Keep the measured ceiling shortfall if the floor itself is physically
+                // impossible. Numerical failures and contradictory evidence must surface.
+                match self.trial(floor) {
+                    Ok(_) | Err(Error::Infeasible { .. }) => return Err(self.unserved(&at)),
+                    Err(e) => return Err(e),
+                }
             }
             at
         };
         let lo = if let Some(at) = unserved {
             at
         } else {
-            {
-                let at = self.trial(lowest)?;
-                if !at.served() {
-                    at
-                } else if lowest <= floor {
-                    return Ok(self.point(&at, SetBy::Floor));
-                } else {
-                    let below = self.trial((lowest - tol).max(floor))?;
-                    if !below.served() {
-                        return Ok(self.point(&at, Hour::set_by(&below)));
-                    }
-                    // Served below the highest requirement (heat from the surroundings): from
-                    // the floor.
-                    let at_floor = self.trial(floor)?;
-                    if at_floor.served() {
-                        return Ok(self.point(&at_floor, SetBy::Floor));
-                    }
-                    at_floor
+            let at = self.trial(lowest)?;
+            if !at.served() {
+                at
+            } else if lowest <= floor {
+                return self.point(&at, SetBy::Floor);
+            } else {
+                let below = self.trial((lowest - tol).max(floor))?;
+                if !below.served() {
+                    return self.point(&at, Hour::set_by(&below));
                 }
+                // Served below the highest requirement (heat from the surroundings): from
+                // the floor.
+                let at_floor = self.trial(floor)?;
+                if at_floor.served() {
+                    return self.point(&at_floor, SetBy::Floor);
+                }
+                at_floor
             }
         };
         // The temperature requirements, then the pressure requirements above them.
@@ -586,24 +577,17 @@ impl<'a> Hour<'a> {
         } else {
             self.boundary(lo, ceil.clone(), |t| t.margin_t)?
         };
-        let mut set_by = Hour::set_by(&lo);
         if hi.margin_p < 0.0 {
             (hi, lo) = self.boundary(hi, ceil, |t| t.margin_p)?;
-            if !serves(hi.margin_t) {
-                return Err(Error::Infeasible {
-                    element: ElementRef::network(),
-                    message: format!(
-                        "the requirements are not met by a single range of supply temperatures near {:.2} °C",
-                        hi.t - ZERO_CELSIUS
-                    ),
-                    fix: "check the requirements, or search with a finer tolerance".into(),
-                });
-            }
-            set_by = lo
-                .short_p
-                .map_or_else(|| Hour::set_by(&lo), |(i, _)| SetBy::DifferentialPressure(ConsumerId(i)));
         }
-        Ok(self.point(&hi, set_by))
+        let below = (hi.t - tol).max(floor);
+        if lo.t.to_bits() != below.to_bits() {
+            lo = self.trial(below)?;
+        }
+        if lo.served() {
+            return Err(self.unresolved());
+        }
+        self.point(&hi, Hour::set_by(&lo))
     }
 
     /// The boundary between `lo` (whose `margin` is negative or unknown) and `hi` (non-negative)
@@ -667,13 +651,13 @@ impl<'a> Hour<'a> {
     /// The error of a scenario not served at the ceiling: the largest temperature shortfall,
     /// else the largest pressure shortfall.
     fn unserved(&self, ceil: &Trial) -> Error {
-        if let Some(e) = &ceil.failure {
+        if let Err(e) = &ceil.summary {
             return e.clone();
         }
         let c = ceil.t - ZERO_CELSIUS;
-        let need = |i: usize| self.needs.iter().find(|n| n.consumer == i);
+        let need = |i: usize| self.net.consumers.get(i);
         if let Some((i, got)) = ceil.short_t {
-            let req = need(i).and_then(|n| n.supply).unwrap_or(f64::NAN);
+            let req = need(i).and_then(|n| n.min_supply.map(|v| v.0)).unwrap_or(f64::NAN);
             return Error::Infeasible {
                 element: self.consumer(i),
                 message: format!(
@@ -685,7 +669,7 @@ impl<'a> Hour<'a> {
             };
         }
         let (i, got) = ceil.short_p.unwrap_or((0, f64::NAN));
-        let req = need(i).and_then(|n| n.dp).unwrap_or(f64::NAN);
+        let req = need(i).and_then(|n| n.min_dp.map(|v| v.0)).unwrap_or(f64::NAN);
         Error::Infeasible {
             element: self.consumer(i),
             message: format!(
@@ -695,5 +679,32 @@ impl<'a> Hour<'a> {
             ),
             fix: "raise the plant's lift, enlarge the pipes to it, or lower its requirement".into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::prelude::*;
+
+    #[test]
+    fn trial_limit_and_contradictions_are_search_errors() {
+        let mut net = Network::new();
+        let [s, r] = net.junctions();
+        net.add(Plant::with_lift(r, s, bar(6.), bar(2.), celsius(80.)));
+        net.add(Consumer::with_temperature_drop(s, r, kw(100.), k(20.)).min_supply(celsius(60.)));
+        let search = SupplySearch::new(celsius(50.), celsius(90.));
+        let options = Options::default();
+        let mut start = None;
+        let mut hour = Hour::new(&net, &search, &options, &mut start, None);
+        hour.solves = MAX_SOLVES;
+        assert!(
+            matches!(hour.trial(celsius(80.).0),Err(Error::NotConverged(e)) if e.stage==Stage::Search && e.residual.is_finite() && e.iterations==MAX_SOLVES)
+        );
+        hour.solves = 0;
+        hour.highest_miss = Some(celsius(85.).0);
+        assert!(
+            matches!(hour.trial(celsius(80.).0),Err(Error::NotConverged(e)) if e.stage==Stage::Search && e.residual>0.)
+        );
     }
 }

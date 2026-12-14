@@ -22,7 +22,7 @@
 //! Simpson, A.R. (2016), J. Water Resour. Plann. Manage. 142(2):04015047,
 //! doi:10.1061/(ASCE)WR.1943-5452.0000578).
 //!
-//! Three details keep it exact in floating point:
+//! Three details control floating-point error:
 //! - Branches without resistance (open valves without loss, zero-length pipes) have `F = 0`
 //!   and cannot enter `Eᵀ F⁻¹ E`; their junctions are contracted into one pressure (see
 //!   [`System`]). A small `F` elsewhere is floored at 10⁻⁹ of the largest.
@@ -314,7 +314,8 @@ pub(crate) fn solve(
         let mut f_max: f64 = 0.0;
         for (b, e) in edges.iter().enumerate().filter(|(b, _)| live(*b)) {
             let (rb, fb) = e.law.eval(get(q, b));
-            set(&mut r, b, rb);
+            let dp = get(&pc, cl(e.from)) - get(&pc, cl(e.to));
+            set(&mut r, b, rb + get(&k, b) - dp);
             set(&mut f, b, fb);
             f_max = f_max.max(fb);
         }
@@ -336,10 +337,10 @@ pub(crate) fn solve(
                 add(&mut rhs, *u, get(&sc, c));
             }
         }
-        for (b, e) in edges.iter().enumerate().filter(|(b, _)| live(*b)) {
+        for (b, _) in edges.iter().enumerate().filter(|(b, _)| live(*b)) {
             let (qb, fb) = (get(q, b), get(&f, b));
             let g = 1.0 / fb;
-            let res = get(&r, b) + get(&k, b) - (get(&pc, cl(e.from)) - get(&pc, cl(e.to)));
+            let res = get(&r, b);
             let [sf, st, sft, stf] = sys.slots.get(b).copied().unwrap_or([None; 4]);
             if let Some(i) = sf {
                 add(&mut values, i, g);
@@ -361,24 +362,27 @@ pub(crate) fn solve(
             let factor = sys.pattern.factor(&values).map_err(|_| Failure::Singular)?;
             factor.solve_vec(&mut rhs);
         }
-        for (c, u) in sys.unknown.iter().enumerate() {
-            if let Some(u) = u {
-                add(&mut pc, c, get(&rhs, *u));
-            }
-        }
-
         // Newton direction and its residual F·d = ΔP − R − k (Pa).
         let mut residual: f64 = 0.0;
         let mut worst = 0;
-        for (b, e) in edges.iter().enumerate().filter(|(b, _)| live(*b)) {
-            let dp = get(&pc, cl(e.from)) - get(&pc, cl(e.to));
-            let rb = get(&r, b) + get(&k, b) - dp;
+        // Subtract the correction before adding it to absolute pressures. Rounding
+        // away a small increment there would amplify the flow error on a stiff branch.
+        for (b, slots) in sys.slots.iter().enumerate().filter(|(b, _)| live(*b)) {
+            let [from, to, _, _] = *slots;
+            let correction = |u: Option<usize>| u.map_or(0.0, |i| get(&rhs, i));
+            let rb = get(&r, b) - (correction(from) - correction(to));
             set(&mut d, b, -rb / get(&f, b));
             if rb.abs() > residual {
                 residual = rb.abs();
                 worst = b;
             }
         }
+        for (c, u) in sys.unknown.iter().enumerate() {
+            if let Some(u) = u {
+                add(&mut pc, c, get(&rhs, *u));
+            }
+        }
+
         if !residual.is_finite() || !pc.iter().all(|v| v.is_finite()) {
             return Err(Failure::Singular);
         }

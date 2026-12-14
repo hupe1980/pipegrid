@@ -1,6 +1,6 @@
 +++
-title = "From pandapipes"
-description = "Loading pandapipes networks into pipegrid, and where the results differ."
+title = "Import from pandapipes"
+description = "Load pandapipes networks and check supported components, units and model differences."
 weight = 50
 +++
 

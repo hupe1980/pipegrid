@@ -11,7 +11,9 @@ yanked = "deny"
 
 [licenses]
 # Exactly what the graph needs; a new licence is added deliberately, never by wildcard.
-allow = ["MIT", "Apache-2.0", "Unicode-3.0"]  # Unicode-3.0: unicode-ident (proc-macro2, build time)
+allow = ["MIT", "Apache-2.0"]
+# Only the identifier tables used by the build-time procedural macros.
+exceptions = [{ name = "unicode-ident", allow = ["Unicode-3.0"] }]
 confidence-threshold = 0.93
 
 [bans]

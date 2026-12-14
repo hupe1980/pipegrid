@@ -1,6 +1,6 @@
 +++
-title = "Python"
-description = "pipegrid in Python: build or load a district-heating network, solve it, read the results as NumPy arrays, pandas or polars."
+title = "Python and NumPy"
+description = "Build or load a network in Python. Read results as NumPy arrays or data frames in pandas or Polars."
 weight = 60
 +++
 
@@ -43,7 +43,7 @@ method returns the new element's id, its row in the result table.
 | `feed(junction)` | `pressure_bar`, `temperature_c` | |
 | `sink(junction)` | `mdot_kg_per_s` | |
 | `source(junction)` | `mdot_kg_per_s` | `temperature_c` |
-| `consumer(inlet, outlet)` | `heat_kw`, one of `dt_k`, `return_c`, `mdot_kg_per_s` | |
+| `consumer(inlet, outlet)` | `heat_kw`, one of `dt_k`, `return_c`, `mdot_kg_per_s` | `min_supply_c`, `min_dp_bar` |
 
 Every element also takes `name` and `in_service`. `solve()` takes `pressure_tolerance_pa`,
 `temperature_tolerance_k`, `max_iterations` and `max_coupling_iterations`.
@@ -74,6 +74,16 @@ solution.report["hydraulic_iterations"]
 A `Table` maps column names to arrays; the columns are those of the
 [result tables](@/docs/model.md). `NaN` marks a value that does not exist, such as the
 pressure of an unsupplied junction. `solution.tables()` gives all of them by name.
+
+Use [`net.check_service()`](@/docs/service.md) to check a fixed schedule. Inspect
+`status`, then `errors`, before interpreting the worst temperature or pressure margin.
+Pass a one-dimensional array to share a profile across selected elements without
+allocating repeated columns. For individual inputs use a scenario-by-element
+matrix. Supply `id` as a vector of non-negative integers. The scenario limit is
+checked before packing the values for Rust.
+
+Use `net.batch_output_bytes(profiles, columns={"junctions": ["p_bar"]})` to forecast
+retained numeric bytes and pass the same selection to `solve_batch`.
 
 `net.solve_batch` solves many scenarios at once ([time series](@/docs/time-series.md)) and
 `net.lowest_supply` finds the lowest supply temperature of each

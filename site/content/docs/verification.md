@@ -1,10 +1,12 @@
 +++
-title = "Verification"
-description = "How close pipegrid's results are to pandapipes, to OpenModelica and STANET reference values, and to analytic solutions."
+title = "Verification and benchmarks"
+description = "Compare pipegrid with analytic solutions, pandapipes, OpenModelica, STANET and DESTEST."
 weight = 40
 +++
 
-Every claim on this page is a test in the repository; `just ci` runs them on every change.
+Run `just ci` for correctness, `just speed` for release timings and `just speed-pandapipes`
+for external comparison. The stored oracle cases also check mass balance at each junction
+and energy balance for closed circuits without feeds, sinks or sources.
 
 ## Analytic cases
 
@@ -14,6 +16,31 @@ exponential temperature decay along a pipe, hydrostatics, ideal valves with elev
 a loop, and the energy balance of a heat ring (plant heat equals consumer heat plus losses
 to 10⁻⁹). For gas: the isothermal pipe law p₁² − p₂² for an ideal gas, methane and hydrogen
 to 10⁻⁶, and the gas column at rest.
+
+## Independent heat network comparison
+
+After `just python`, run `just destest` with network access. The script downloads
+six [pinned submissions](https://github.com/ibpsa/project1-destest/tree/ac1488189439b341df09dbfa13b47d1ef73e6650/Networks/CE_1/Results)
+and prints pipegrid’s values followed by signed differences in CSV. Network_0 is
+the [steady-state exercise](https://publications.ibpsa.org/conference/paper/?id=bs2023_1592).
+
+The [case description](https://docs.google.com/document/d/1DJnhsGFzkdIKSy9IZ3BrnCXD3Ko-4JHfkC39-XdT9r8/edit)
+specifies 16 loads of 19.3473 kW, a 30 K drop and constant water properties.
+We use table 6 dimensions, concentric pipe and insulation conduction to 10 °C,
+and 70 °C supply. Those inputs imply 555.425 kg/h per home. Submitted flows
+differ. The script checks pressure symmetry, total flow and heat balance, then
+compares the final sample in each file. Segment heat loss is excluded because
+the headers disagree about endpoints.
+
+| Quantity | pipegrid | Range across submissions |
+|---|---:|---:|
+| Supply flow at i (kg/h) | 8886.8 | 8847.9–8870.4 |
+| Supply pressure drop i to e (Pa) | 23599.8 | 22385.4–25398.6 |
+| Supply temperature at building 1 (°C) | 69.454 | 69.431–69.480 |
+| Source heat (kW) | 314.923 | 308.203–314.334 |
+
+The spread includes differences in model assumptions. Agreement between simulations
+cannot establish accuracy against field measurements.
 
 ## Compressibility
 
@@ -52,36 +79,34 @@ The remaining differences have known causes, and each is a deliberate choice:
 - **Temperature-dependent water.** pipegrid uses the formulas of Popiel & Wojtkowiak (1998);
   pandapipes interpolates its own property tables.
 
-Against the OpenModelica and STANET reference values, pipegrid is in no case further off than
-pandapipes itself (pressures within 1 mbar plus the hydrostatic allowance, velocities,
+Against the OpenModelica and STANET reference values, pipegrid stays within the test allowances relative to pandapipes (pressures within 1 mbar plus the hydrostatic allowance, velocities,
 pipe outlet temperatures within 0.1 K).
 
 ## Robustness
 
 - A corpus of malformed files and 1000 random byte mutations of valid ones: every one is
   either read or refused with an error, never a panic.
-- Zero, negative, `NaN` and infinite values are reported as problems of the network, never
-  passed to the solver.
-- Size limits are checked before a file is parsed.
-- The same network gives bit-identical results on every run.
+- Validation reports out-of-range values by element and field. File loading checks
+  byte limits before parsing.
+- Replay preserves the original starts, including on meshes with multiple flow patterns.
 
 ## Speed
 
-The largest example, the Schutterwald network, solves in 3 ms as a water network with
-2559 junctions, in 0.8 ms as a heat network with 488 junctions and temperature-dependent
-water, and in 4 ms as a gas network with 2559 junctions. Measured with `just speed`
-(release build, Rust 1.100, Apple M4 Pro, macOS); the test fails above 100 ms. pandapipes
-0.18.0 takes 19 ms, 19 ms and 16 ms on the same networks and machine
-(`just speed-pandapipes`: `pipeflow`, median of seven runs).
+Reference timings on an Apple M4 Pro with 14 cores, macOS and Rust 1.100 in release mode.
+Run `just speed` and `just speed-pandapipes` to compare on your hardware.
 
-A year of quarter-hours (35,040 scenarios) of the heat network with a seasonal and daily
-demand profile and a supply temperature that follows the season solves as a
-[batch](@/docs/time-series.md) in 2 s on 14 cores; the test fails above 10 s. On one
-thread a batch is 1.5 times as fast as the same scenarios solved one by one; the test
-fails below 1.3. The [lowest supply temperature](@/docs/supply-temperature.md) of every hour
-of a year takes 1 s, about two solves per hour; the test fails above 10 s.
+| Schutterwald network | Junctions | pipegrid | pandapipes 0.18 |
+|---|---:|---:|---:|
+| Water | 2,559 | 3 ms | 19 ms |
+| Heat | 488 | 0.8 ms | 19 ms |
+| Gas | 2,559 | 4 ms | 16 ms |
 
-## Same bits on every platform
+The Rust benchmark averages ten solves after warm-up. The Python comparison uses
+the median of seven `pipeflow` calls. The annual tests cover 35,040 heat scenarios
+and 8,760 supply searches. Fixed-flow stations favour reuse of the previous
+answer. A separate variable-demand case checks service margins against full tables.
+
+## Cross-platform reproducibility
 
 The crate builds for `wasm32-unknown-unknown` in CI. Digests of whole heat, gas and
 supply-temperature solves are pinned in `tests/portable.rs`, and CI checks them on Linux

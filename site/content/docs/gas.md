@@ -1,7 +1,7 @@
 +++
-title = "Gas networks"
-description = "Steady-state pressures and flows of natural-gas, methane and hydrogen distribution networks: real-gas compressibility checked against NIST, the pandapipes gas examples, Rust and Python."
-weight = 27
+title = "Gas distribution networks"
+description = "Calculate methane and hydrogen flow, pressure drop and normal volume flow with isothermal gas models."
+weight = 28
 +++
 
 The same core that solves heat networks solves gas distribution networks: junctions,

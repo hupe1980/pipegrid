@@ -11,6 +11,7 @@ __all__ = [
     "Network",
     "NotConvergedError",
     "ParseError",
+    "ServiceReport",
     "Solution",
     "SupplyCurve",
     "UnsuppliedError",
@@ -79,12 +80,15 @@ class Network:
     def add(self, kind_name: str, element: str) -> int: ...
     def to_json(self) -> str: ...
     def __len__(self) -> int: ...
+    def check_scenarios(self, count: int, maximum: int | None) -> None: ...
     def count(self, kind_name: str) -> int: ...
     def solve_batch(
         self,
         scenarios: int,
-        profiles: list[tuple[str, str, list[int] | None, bytes]],
+        profiles: list[tuple[str, str, list[int] | None, bool, bytes]],
         keep: list[str] | None = None,
+        columns: list[tuple[str, str]] | None = None,
+        max_output_bytes: int | None = None,
         threads: int | None = None,
         max_scenarios: int | None = None,
         pressure_tolerance_pa: float | None = None,
@@ -92,10 +96,29 @@ class Network:
         max_iterations: int | None = None,
         max_coupling_iterations: int | None = None,
     ) -> BatchSolution: ...
+    def check_service(
+        self,
+        scenarios: int,
+        profiles: list[tuple[str, str, list[int] | None, bool, bytes]],
+        threads: int | None = None,
+        max_scenarios: int | None = None,
+        pressure_tolerance_pa: float | None = None,
+        temperature_tolerance_k: float | None = None,
+        max_iterations: int | None = None,
+        max_coupling_iterations: int | None = None,
+    ) -> ServiceReport: ...
+    def batch_output_bytes(
+        self,
+        scenarios: int,
+        profiles: list[tuple[str, str, list[int] | None, bool, bytes]],
+        keep: list[str] | None = None,
+        columns: list[tuple[str, str]] | None = None,
+        max_scenarios: int | None = None,
+    ) -> int: ...
     def lowest_supply(
         self,
         scenarios: int,
-        profiles: list[tuple[str, str, list[int] | None, bytes]],
+        profiles: list[tuple[str, str, list[int] | None, bool, bytes]],
         floor_c: float,
         ceiling_c: float,
         tolerance_k: float | None = None,
@@ -137,3 +160,11 @@ class SupplyCurve:
     def table(self) -> list[tuple[str, str, Any]]: ...
     def errors(self) -> list[tuple[int, Error]]: ...
     def solution(self, k: int) -> Solution: ...
+
+@final
+class ServiceReport:
+    def status(self) -> str: ...
+    def unconstrained(self) -> int: ...
+    def errors(self) -> list[tuple[int, Error]]: ...
+    def coverage(self, pressure: bool) -> tuple[int, int, int | None]: ...
+    def table(self, pressure: bool) -> list[tuple[str, str, Any]]: ...

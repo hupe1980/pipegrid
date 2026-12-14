@@ -220,7 +220,7 @@ hr { border: 0; border-top: 1px solid var(--line); margin: 2.5rem 0; }
   border-radius: var(--radius);
   padding: 1.15rem 1.25rem;
 }
-.card h3 { margin: 0 0 0.4rem; font-size: 1rem; }
+.card h2, .card h3 { margin: 0 0 0.4rem; font-size: 1rem; }
 .card p { margin: 0; color: var(--fg-muted); font-size: 0.92rem; max-width: none; }
 
 .split { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2rem; }

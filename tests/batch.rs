@@ -245,3 +245,136 @@ fn any_scenario_solves_again_in_full() {
     assert_eq!(full.tables().len(), 9);
     assert!(b.solution(9).is_err());
 }
+
+#[test]
+fn projected_columns_match_full_tables_and_budget() {
+    let net = ring();
+    for n in [0, 63, 64, 65, 129] {
+        let mut heat = vec![100.; n];
+        if n > 64 {
+            heat[64] = -1.;
+        }
+        let input = Batch::new(n).set(Kind::Consumer, "heat_kw", &[0], heat);
+        let full = net
+            .solve_batch(&input.clone().keep(&[Kind::Junction, Kind::Consumer]), &Options::default())
+            .unwrap();
+        let selection = input.columns(&[(Kind::Consumer, "dp_bar"), (Kind::Junction, "p_bar")]);
+        let bytes = net.batch_output_bytes(&selection).unwrap();
+        assert_eq!(bytes, (n * 14 * 8) as u64);
+        for workers in [1, 3, 8] {
+            let projected = net
+                .solve_batch(&selection.clone().threads(workers).max_output_bytes(bytes), &Options::default())
+                .unwrap();
+            assert_eq!(projected.failed(), full.failed());
+            for table in projected.tables() {
+                assert_eq!(table.columns.len(), 1);
+                let col = &table.columns[0];
+                assert!(col.values.iter().map(|x| x.to_bits()).eq(
+                    full.table(table.kind).unwrap().column(col.name).unwrap().iter().map(|x| x.to_bits())
+                ));
+            }
+        }
+        if bytes > 0 {
+            assert!(
+                matches!(net.solve_batch(&selection.max_output_bytes(bytes-1),&Options::default()),Err(Error::Limit{actual,..}) if actual==bytes)
+            );
+        }
+    }
+}
+
+#[test]
+fn selectors_are_checked_before_solving() {
+    let net = ring();
+    let b = Batch::new(1);
+    let p = (Kind::Junction, "p_bar");
+    for bad in [
+        b.clone().columns(&[p, p]),
+        b.clone().columns(&[p]).keep(&[]),
+        b.clone().keep(&[]).columns(&[p]),
+        b.clone().columns(&[(Kind::Pipe, "vdot_norm_m3_per_h")]),
+        b.clone().columns(&[(Kind::Pipe, "bad\x1b")]),
+    ] {
+        let err = net.batch_output_bytes(&bad).unwrap_err();
+        assert!(matches!(err, Error::Invalid(_)));
+        assert!(!err.to_string().contains('\x1b'));
+    }
+    assert_eq!(net.batch_output_bytes(&b.clone().columns(&[])).unwrap(), 0);
+    let huge =
+        Batch::new(usize::MAX).limits(Limits { scenarios: u64::MAX, ..Limits::default() }).columns(&[p]);
+    assert!(matches!(net.batch_output_bytes(&huge), Err(Error::Unsupported { .. })));
+}
+
+#[test]
+fn pressure_forecast_and_empty_gas_tables() {
+    let mut net = Network::new();
+    let _: [_; 488] = net.junctions();
+    let year = Batch::new(35_040).columns(&[(Kind::Junction, "p_bar")]);
+    assert_eq!(net.batch_output_bytes(&year).unwrap(), 136_796_160);
+    let mut gas = Network::with_fluid(Fluid::methane());
+    let [a] = gas.junctions();
+    gas.add(Feed::gas(a, bar(1.)));
+    let batch = Batch::new(3).columns(&[(Kind::Pipe, "vdot_norm_m3_per_h")]);
+    let result = gas.solve_batch(&batch, &Options::default()).unwrap();
+    assert_eq!(result.table(Kind::Pipe).unwrap().column("vdot_norm_m3_per_h").unwrap().len(), 0);
+    assert!(gas.batch_output_bytes(&Batch::new(1).columns(&[(Kind::Pipe, "t_in_c")])).is_err());
+}
+
+#[test]
+fn shared_profiles_match_dense_rows() {
+    let net = ring();
+    let mut values = vec![100.0; BLOCK + 2];
+    values[1] = f64::NAN;
+    values[BLOCK] = -1.0;
+    let ids = [2, 0];
+    let dense = Batch::new(values.len())
+        .set(Kind::Consumer, "heat_kw", &ids, values.iter().flat_map(|&v| [v, v]).collect())
+        .threads(1);
+    let shared = Batch::new(values.len()).broadcast(Kind::Consumer, "heat_kw", &ids, values).threads(3);
+    assert_eq!(shared.profiles()[0].values.len(), shared.len());
+    let run = |batch: &Batch| net.solve_batch(batch, &Options::default()).unwrap();
+    let solution = run(&shared);
+    assert_eq!(columns(&solution), columns(&run(&dense)));
+    assert!(solution.solution(BLOCK).is_err());
+    // Equal demands on a symmetric ring can sustain a small cross-flow from
+    // the asymmetric preceding hour. A fresh cold solve can miss that branch.
+    for k in [1, BLOCK + 1] {
+        let replay = solution.solution(k).unwrap();
+        assert_eq!(replay.summary(), solution.summary(k).unwrap());
+        for table in solution.tables() {
+            let full = replay.table(table.kind);
+            for column in &table.columns {
+                let Some(pipegrid::Values::F64(values)) = full.column(column.name) else { panic!() };
+                for (i, v) in values.iter().enumerate() {
+                    assert_eq!(table.get(column.name, k, i).unwrap().to_bits(), v.to_bits());
+                }
+            }
+        }
+    }
+    assert!(run(&Batch::new(0).broadcast(Kind::Consumer, "heat_kw", &ids, vec![])).is_empty());
+    assert_eq!(
+        columns(&run(&Batch::new(1).broadcast(Kind::Consumer, "heat_kw", &[], vec![3.]))),
+        columns(&run(&Batch::new(1)))
+    );
+    let bad = Batch::new(2).broadcast(Kind::Pipe, "in_service", &ids, vec![1., 2.]);
+    assert!(net.batch_output_bytes(&bad).unwrap_err().to_string().contains("scenario 1"));
+    let short = Batch::new(2).broadcast(Kind::Consumer, "heat_kw", &ids, vec![1.]);
+    assert!(net.batch_output_bytes(&short).unwrap_err().to_string().contains("one value per scenario"));
+}
+
+/// A small secant update on a heat ring can precede a larger mixing change.
+/// Compare with the same warm branch at a much tighter coupling tolerance.
+#[test]
+fn return_control_confirms_the_temperature_on_a_mesh() {
+    let mut net = ring();
+    net.fluid = Fluid::constant(988.0, 0.00055, 4180.0);
+    let batch = Batch::new(2)
+        .broadcast(Kind::Consumer, "heat_kw", &[2, 0], vec![100.0, f64::NAN])
+        .columns(&[(Kind::Junction, "t_c")]);
+    let temperatures = |options: Options| {
+        let run = net.solve_batch(&batch, &options).unwrap();
+        run.table(Kind::Junction).unwrap().get("t_c", 1, 2).unwrap()
+    };
+    let default = Options::default();
+    let reference = temperatures(Options { temperature_tolerance: k(1e-8), ..default });
+    assert!((temperatures(default) - reference).abs() <= default.temperature_tolerance.0);
+}

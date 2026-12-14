@@ -47,14 +47,14 @@ fn values(s: &Solution) -> Vec<f64> {
 #[test]
 fn heat_network() {
     let net = pandapipes(include_str!("data/oracle/schutterwald_heat_stanet.json"));
-    check("schutterwald heat", &values(&net.solve().unwrap()), 0x1623_632e_b6f8_3ea7);
+    check("schutterwald heat", &values(&net.solve().unwrap()), 0x0e11_2c45_d4bf_ca97);
 }
 
 /// The Schutterwald gas network: real-gas compressibility (powers), the atmosphere by height.
 #[test]
 fn gas_network() {
     let net = pandapipes(include_str!("data/oracle/schutterwald_gas.json"));
-    check("schutterwald gas", &values(&net.solve().unwrap()), 0xed45_8406_5306_a7c1);
+    check("schutterwald gas", &values(&net.solve().unwrap()), 0x5149_345c_e5ac_957d);
 }
 
 /// A day of the lowest supply temperature on the Schutterwald heat network, every consumer
@@ -74,5 +74,26 @@ fn supply_search() {
         .lowest_supply(&batch, &SupplySearch::new(celsius(55.0), celsius(95.0)), &Options::default())
         .unwrap();
     let supply: Vec<f64> = (0..24).map(|k| curve.supply(k).unwrap().0).collect();
-    check("supply search", &supply, 0x7f68_14e2_ea98_3a75);
+    check("supply search", &supply, 0xfc8c_61ac_99e1_2065);
+}
+
+#[test]
+fn projected_service_and_replay() {
+    let mut net = Network::new();
+    let [s, a, b, r] = net.junctions();
+    net.add(Plant::with_lift(r, s, bar(6.), bar(3.), celsius(50.)));
+    net.add(Pipe::new(s, a, m(1000.), mm(80.)).heat_loss(w_per_mk(1.)).ambient(celsius(80.)));
+    net.add(Pipe::new(b, r, m(1000.), mm(80.)));
+    net.add(Consumer::with_temperature_drop(a, b, kw(25.), k(25.)).min_supply(celsius(60.)));
+    let batch = Batch::new(1);
+    let options = Options::default();
+    let curve = net.lowest_supply(&batch, &SupplySearch::new(celsius(50.), celsius(55.)), &options).unwrap();
+    assert_eq!(curve.supply(0), Some(celsius(50.)));
+    let report = net.check_service(&batch, &options).unwrap();
+    let w = report.hours[0].as_ref().unwrap().temperature.worst.unwrap();
+    let projected = batch.columns(&[(Kind::Consumer, "t_in_c")]).max_output_bytes(8);
+    let results = net.solve_batch(&projected, &options).unwrap();
+    let inlet = results.table(Kind::Consumer).unwrap().get("t_in_c", 0, 0).unwrap();
+    assert_eq!(inlet.to_bits(), w.actual.celsius().to_bits());
+    check("service", &[inlet, w.margin.0], 0xb542_d7f8_99c1_47fc);
 }

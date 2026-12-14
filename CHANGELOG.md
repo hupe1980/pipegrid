@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.4.0 (2026-12-14)
+
+### Breaking changes
+
+- Rust `Profile` literals require `broadcast`. Use `Batch::set` for dense rows or
+  `Batch::broadcast` for a shared series. Python plant and profile IDs must be a vector of
+  non-negative integers.
+- Full batch and supply replay preserves the original warm starts. Retrieving one
+  solution can repeat up to 64 scenarios or searches.
+
+### Added
+
+- Check fixed plant settings with `check_service`. Find the consumers and hours
+  with the smallest temperature and differential pressure margins.
+  `python/examples/check_schedule.py` reads an hourly CSV for a calendar year.
+- Select batch columns, forecast retained bytes with `batch_output_bytes` and
+  enforce `max_output_bytes`. Shared Python profiles stay compact.
+- Compare heat network results with six DESTEST submissions using `just destest`.
+
+### Fixed
+
+- Supply searches account for heat gain, zero demand, infeasible floors and
+  contradictory trials.
+- Apply pressure corrections before rounding to improve mass balance. Confirm
+  temperature convergence when return control can redistribute flow.
+- Check scenario limits before packing Python profiles.
+
 ## 0.3.0 (2026-12-14)
 
 The lowest supply temperature, and the same bits on every platform.

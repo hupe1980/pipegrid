@@ -1,6 +1,6 @@
 # pipegrid
 
-**Steady-state flow in district-heating and gas networks for Rust and Python: pressures, mass flows and temperatures, radial and meshed.**
+**Simulate district heating and gas networks in Rust and Python.** Calculate steady-state pressures, flows and temperatures in radial or meshed networks.
 
 [![crates.io](https://img.shields.io/crates/v/pipegrid)](https://crates.io/crates/pipegrid)
 [![PyPI](https://img.shields.io/pypi/v/pipegrid)](https://pypi.org/project/pipegrid/)
@@ -10,6 +10,14 @@
 [![unsafe](https://img.shields.io/badge/unsafe-forbidden-success)](https://github.com/hupe1980/pipegrid/blob/main/src/lib.rs)
 
 **[Documentation](https://hupe1980.github.io/pipegrid/) · [API reference](https://docs.rs/pipegrid)**
+
+## Status
+
+Pre-1.0. Tests cover steady-state heat and gas networks against analytic cases
+and reference simulations. Field accuracy depends on your inputs. The model
+omits transport delays and heat storage. See [verification](https://hupe1980.github.io/pipegrid/docs/verification/).
+
+## Rust
 
 ```sh
 cargo add pipegrid
@@ -29,7 +37,7 @@ fn main() -> Result<(), Error> {
 }
 ```
 
-A heat network: a plant between return and supply line, consumers drawing heat.
+### District heating
 
 ```rust
 use pipegrid::prelude::*;
@@ -52,8 +60,7 @@ fn main() -> Result<(), Error> {
 }
 ```
 
-A gas network: methane, hydrogen or a gas of your own, real-gas compressibility, flowing at
-the ground temperature.
+### Hydrogen distribution
 
 ```rust
 use pipegrid::prelude::*;
@@ -74,7 +81,7 @@ fn main() -> Result<(), Error> {
 Or load a network: `Network::from_json` (pipegrid JSON, units in the field names) or
 `Network::from_pandapipes_json` (a file written by `pandapipes.to_json`, heat or gas).
 
-A year of hours in one call, on every core:
+### Hourly pressure over a year
 
 ```rust
 use pipegrid::prelude::*;
@@ -87,8 +94,9 @@ fn main() -> Result<(), Error> {
     net.add(Pipe::new(a, b, m(200.0), mm(80.0)));
     net.add(Sink::new(b, kg_per_s(2.0)));
     let flow: Vec<f64> = (0..8760).map(|h| 1.0 + (h % 24) as f64 / 12.0).collect(); // kg/s, hour by hour
-    let batch = Batch::new(8760).set(Kind::Sink, "mdot_kg_per_s", &[0], flow).keep(&[Kind::Junction]);
+    let batch = Batch::new(8760).broadcast(Kind::Sink, "mdot_kg_per_s", &[0], flow).columns(&[(Kind::Junction, "p_bar")]);
     let year = net.solve_batch(&batch, &Options::default())?;
+    if let Some(e) = (0..year.len()).find_map(|k| year.error(k)) { return Err(e.clone()); }
     let p = year.table(Kind::Junction).unwrap().column("p_bar").unwrap(); // hours × junctions
     println!("lowest {:.3} bar", p.iter().copied().fold(f64::INFINITY, f64::min));
     Ok(())
@@ -112,10 +120,15 @@ net.sink(b, mdot_kg_per_s=2)
 print(net.solve().junctions["p_bar"][b])  # 2.9525 bar
 ```
 
+### Check an existing heat schedule
+
+The [annual CSV example](https://hupe1980.github.io/pipegrid/docs/service/#check-a-year-from-csv)
+prints each hour below target, the limiting consumer and its margin.
+
 ```python
-net = pipegrid.load("network.json")  # pipegrid JSON or a pandapipes file
+net = pipegrid.load("network.json")  # heat network with a plant and consumers
 solution = net.solve()
-solution.pipes.to_pandas()  # one row per pipe: mdot_kg_per_s, v_m_per_s, dp_bar, t_out_c, ...
+solution.pipes["dp_bar"]  # one pressure drop per pipe
 solution.consumers["dp_bar"].min()  # NumPy arrays, units in the column names
 ```
 
@@ -123,15 +136,31 @@ solution.consumers["dp_bar"].min()  # NumPy arrays, units in the column names
 import numpy as np
 
 hours = np.arange(8760)
-demand = 150 + 100 * np.cos(2 * np.pi * hours / 8760)  # kW, every consumer
-year = net.solve_batch({"consumers": {"heat_kw": demand}})  # a year of hours, every core
-year.consumers["dp_bar"].min(axis=0)  # the worst hour of every consumer
-year.summary["heat_loss_kw"].sum() / 1e3  # MWh lost in the year
+demand = 150 + 100 * np.cos(2 * np.pi * hours / 8760)  # kW at consumer 0
+profiles = {"consumers": {"id": [0], "heat_kw": demand, "min_supply_c": np.full(8760, 60.0)}}
+study = net.check_service(profiles)  # keep the plant settings fixed
+print(study.status, study.failed)
+h = study.temperature.worst
+if not study.failed and h is not None:
+    print(h, study.temperature["consumer"][h], study.temperature["margin_k"][h])
 
-# The lowest plant supply temperature that serves every consumer's min_supply_c, hour by hour
-curve = net.lowest_supply({"consumers": {"heat_kw": demand}}, floor_c=55, ceiling_c=95)
-curve.supply_c, curve.consumer  # °C per hour, and the consumer that sets it
+columns = {"consumers": ["dp_bar"]}
+print(net.batch_output_bytes(profiles, columns=columns))
+year = net.solve_batch(profiles, columns=columns, max_output_bytes=128 * 1024**2)
+if not year.failed:
+    print(year.summary["heat_loss_kw"].sum() / 1e3)  # MWh lost in the year
+
+# Search assumes increasing supply preserves service.
+curve = net.lowest_supply(profiles, floor_c=55, ceiling_c=95)
+if not curve.failed:
+    print(curve.supply_c.max())  # peak required supply in °C
 ```
+
+Use a vector for a shared schedule or a matrix for per-consumer demand. Pass
+`id` as a vector of non-negative integers. For full tables, `year.solution(k)`
+replays up to 64 scenarios.
+
+### Methane distribution
 
 ```python
 gas = pipegrid.Network(fluid="methane")  # or "hydrogen", or your own gas
@@ -142,28 +171,21 @@ gas.sink(b, mdot_kg_per_s=0.01)
 gas.solve().pipes["vdot_norm_m3_per_h"]  # normal volume flow
 ```
 
-The same results as the crate, bit for bit; `pipegrid.from_pandapipes(net)` takes a
-pandapipes network directly. Every failure is a `pipegrid.Error` subclass with the details
-([Python guide](https://hupe1980.github.io/pipegrid/docs/python/)).
+## Guides
 
-## What it does
-
-| | |
+| Task | Guide |
 |---|---|
-| Hydraulics | pressures and mass flows in radial and meshed networks: Darcy–Weisbach friction with Colebrook–White solved exactly, minor losses, valves, pumps, plants, feeds, sinks, sources, elevation; flow direction is a result |
-| Gas | methane, hydrogen and natural-gas distribution networks up to 30 bar: isothermal flow at the ground temperature, real-gas compressibility checked against NIST, the weight of the gas column, normal volume flows ([gas](https://hupe1980.github.io/pipegrid/docs/gas/)) |
-| Heat | supply and return temperatures, heat losses along pipes, mixing at junctions; consumers by heat demand with a temperature drop, return temperature or mass flow; water properties depend on temperature |
-| Results | typed results per element, tables with units in the column names, CSV, a summary (plant heat, losses, worst consumer) and a convergence report |
-| Errors | every problem of a network at once, with the element and a fix; a solve that misses its tolerance is an error, never a best effort |
-| Verified | analytic solutions, NIST compressibilities, and 54 pandapipes example networks (heat, water and gas) with their OpenModelica and STANET reference values ([verification](https://hupe1980.github.io/pipegrid/docs/verification/)) |
-| Time series | a year of hours or quarter-hours in one call: demand, temperature and switching profiles in, scenario × element arrays out, on every core, failures per scenario ([time series](https://hupe1980.github.io/pipegrid/docs/time-series/)) |
-| Supply temperature | the lowest plant supply temperature that gives every consumer its required supply temperature and differential pressure, hour by hour, and the consumer that sets it; a year of hours of the Schutterwald heat network in 1 s ([supply temperature](https://hupe1980.github.io/pipegrid/docs/supply-temperature/)) |
-| Speed | 3 ms for the 2559-junction Schutterwald water network, 0.8 ms for its 488-junction heat network, 4 ms for its gas network, where pandapipes takes 19 ms, 19 ms and 16 ms; a year of quarter-hours of the heat network in 2 s (`just speed`, `just speed-pandapipes`, Apple M4 Pro, 14 cores) |
+| Set units, limits and result columns | [Network model](https://hupe1980.github.io/pipegrid/docs/model/) |
+| Import existing networks | [pandapipes](https://hupe1980.github.io/pipegrid/docs/pandapipes/) |
+| Model methane or hydrogen | [Gas networks](https://hupe1980.github.io/pipegrid/docs/gas/) |
+| Estimate output memory and replay failures | [Time series](https://hupe1980.github.io/pipegrid/docs/time-series/) |
+| Identify a consumer below its targets | [Service margins](https://hupe1980.github.io/pipegrid/docs/service/) |
+| Find the lowest feasible plant setting | [Supply temperature](https://hupe1980.github.io/pipegrid/docs/supply-temperature/) |
+| Review reference comparisons and benchmarks | [Verification](https://hupe1980.github.io/pipegrid/docs/verification/) |
 
-Pure Rust without `unsafe` and without a C toolchain; typed Python wheels for every
-platform; builds for WebAssembly; the same results bit for bit on every platform; every
-dependency MIT or Apache-2.0. Every method is cited in the
-[documentation](https://hupe1980.github.io/pipegrid/docs/methods/).
+The solver uses safe Rust 1.85+ and builds for WebAssembly. Python uses the same
+solver and returns read-only NumPy arrays. See the [Python guide](https://hupe1980.github.io/pipegrid/docs/python/)
+for pandas, Polars and error handling.
 
 ## License
 

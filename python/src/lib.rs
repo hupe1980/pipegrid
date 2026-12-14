@@ -192,34 +192,54 @@ fn id(i: Option<usize>) -> i64 {
     i.and_then(|i| i64::try_from(i).ok()).unwrap_or(-1)
 }
 
-/// A profile as it crosses: (kind, field, ids or `None` for every element, scenario-major
+/// A profile as it crosses: (kind, field, ids or `None` for every element, shared flag, scenario-major
 /// little-endian f64 values).
-type RawProfile = (String, String, Option<Vec<usize>>, Vec<u8>);
+type RawProfile<'a> = (String, String, Option<Vec<usize>>, bool, Bound<'a, PyBytes>);
 
 /// A batch of `scenarios` from raw profiles.
 fn batch(
     net: &RsNetwork,
     scenarios: usize,
-    profiles: Vec<RawProfile>,
+    profiles: Vec<RawProfile<'_>>,
     threads: Option<usize>,
     max_scenarios: Option<u64>,
 ) -> PyResult<Batch> {
     let mut batch = Batch::new(scenarios);
-    for (kind_name, field, ids, bytes) in profiles {
+    for (kind_name, field, ids, shared, bytes) in profiles {
         let k = profile_kind(&kind_name)?;
         let ids = ids.unwrap_or_else(|| (0..net.count(k)).collect());
+        let bytes = bytes.as_bytes();
         if bytes.len() % 8 != 0 {
             return Err(PyValueError::new_err("profile values must be float64 bytes"));
         }
         let values =
             bytes.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap_or([0; 8]))).collect();
-        batch = batch.set(k, &field, &ids, values);
+        batch = if shared {
+            batch.broadcast(k, &field, &ids, values)
+        } else {
+            batch.set(k, &field, &ids, values)
+        };
     }
     if let Some(n) = threads {
         batch = batch.threads(n);
     }
     if let Some(n) = max_scenarios {
         batch = batch.limits(Limits { scenarios: n, ..Limits::default() });
+    }
+    Ok(batch)
+}
+
+type Selection = Vec<(String, String)>;
+
+fn output(mut batch: Batch, keep: Option<Vec<String>>, columns: Option<Selection>) -> PyResult<Batch> {
+    if let Some(keep) = keep {
+        let kinds = keep.iter().map(|n| table_kind(n)).collect::<PyResult<Vec<_>>>()?;
+        batch = batch.keep(&kinds);
+    }
+    if let Some(columns) = columns {
+        let fields =
+            columns.iter().map(|(k, n)| Ok((table_kind(k)?, n.as_str()))).collect::<PyResult<Vec<_>>>()?;
+        batch = batch.columns(&fields);
     }
     Ok(batch)
 }
@@ -329,16 +349,64 @@ mod _native {
             Ok(self.0.count(profile_kind(kind_name)?))
         }
 
+        fn check_scenarios(&self, py: Python<'_>, count: usize, maximum: Option<u64>) -> PyResult<()> {
+            let mut limits = Limits::default();
+            if let Some(maximum) = maximum {
+                limits.scenarios = maximum;
+            }
+            limits.check_scenarios(count).map_err(|e| to_py(py, &e))
+        }
+
+        #[pyo3(signature=(scenarios,profiles,keep=None,columns=None,max_scenarios=None))]
+        fn batch_output_bytes(
+            &self,
+            py: Python<'_>,
+            scenarios: usize,
+            profiles: Vec<RawProfile<'_>>,
+            keep: Option<Vec<String>>,
+            columns: Option<Selection>,
+            max_scenarios: Option<u64>,
+        ) -> PyResult<u64> {
+            let b = output(batch(&self.0, scenarios, profiles, None, max_scenarios)?, keep, columns)?;
+            py.detach(|| self.0.batch_output_bytes(&b)).map_err(|e| to_py(py, &e))
+        }
+
+        #[pyo3(signature=(scenarios,profiles,threads=None,max_scenarios=None,pressure_tolerance_pa=None,temperature_tolerance_k=None,max_iterations=None,max_coupling_iterations=None))]
+        #[allow(clippy::too_many_arguments)]
+        fn check_service(
+            &self,
+            py: Python<'_>,
+            scenarios: usize,
+            profiles: Vec<RawProfile<'_>>,
+            threads: Option<usize>,
+            max_scenarios: Option<u64>,
+            pressure_tolerance_pa: Option<f64>,
+            temperature_tolerance_k: Option<f64>,
+            max_iterations: Option<u32>,
+            max_coupling_iterations: Option<u32>,
+        ) -> PyResult<ServiceReport> {
+            let b = batch(&self.0, scenarios, profiles, threads, max_scenarios)?;
+            let o = options(
+                pressure_tolerance_pa,
+                temperature_tolerance_k,
+                max_iterations,
+                max_coupling_iterations,
+            );
+            py.detach(|| self.0.check_service(&b, &o)).map(ServiceReport).map_err(|e| to_py(py, &e))
+        }
+
         /// Solve `scenarios` variants of the network. A profile is (kind, field, ids or `None`
-        /// for every element, scenario-major little-endian f64 values).
-        #[pyo3(signature = (scenarios, profiles, keep=None, threads=None, max_scenarios=None, pressure_tolerance_pa=None, temperature_tolerance_k=None, max_iterations=None, max_coupling_iterations=None))]
+        /// for every element, shared flag, scenario-major little-endian f64 values).
+        #[pyo3(signature = (scenarios, profiles, keep=None, columns=None, max_output_bytes=None, threads=None, max_scenarios=None, pressure_tolerance_pa=None, temperature_tolerance_k=None, max_iterations=None, max_coupling_iterations=None))]
         #[allow(clippy::too_many_arguments)]
         fn solve_batch(
             &self,
             py: Python<'_>,
             scenarios: usize,
-            profiles: Vec<RawProfile>,
+            profiles: Vec<RawProfile<'_>>,
             keep: Option<Vec<String>>,
+            columns: Option<Selection>,
+            max_output_bytes: Option<u64>,
             threads: Option<usize>,
             max_scenarios: Option<u64>,
             pressure_tolerance_pa: Option<f64>,
@@ -346,10 +414,10 @@ mod _native {
             max_iterations: Option<u32>,
             max_coupling_iterations: Option<u32>,
         ) -> PyResult<BatchSolution> {
-            let mut batch = batch(&self.0, scenarios, profiles, threads, max_scenarios)?;
-            if let Some(keep) = keep {
-                let kinds = keep.iter().map(|n| table_kind(n)).collect::<PyResult<Vec<_>>>()?;
-                batch = batch.keep(&kinds);
+            let mut batch =
+                output(batch(&self.0, scenarios, profiles, threads, max_scenarios)?, keep, columns)?;
+            if let Some(limit) = max_output_bytes {
+                batch = batch.max_output_bytes(limit);
             }
             let o = options(
                 pressure_tolerance_pa,
@@ -368,7 +436,7 @@ mod _native {
             &self,
             py: Python<'_>,
             scenarios: usize,
-            profiles: Vec<RawProfile>,
+            profiles: Vec<RawProfile<'_>>,
             floor_c: f64,
             ceiling_c: f64,
             tolerance_k: Option<f64>,
@@ -556,10 +624,81 @@ mod _native {
             }))
         }
 
-        /// Scenario `k` solved again on its own, with every table.
+        /// Replay through scenario `k` with every table.
         fn solution(&self, py: Python<'_>, k: usize) -> PyResult<Solution> {
             let b = &self.0;
             py.detach(|| b.solution(k)).map(Solution).map_err(|e| to_py(py, &e))
+        }
+    }
+
+    #[pyclass(module = "pipegrid._native", frozen)]
+    struct ServiceReport(pipegrid::ServiceReport);
+
+    #[pymethods]
+    impl ServiceReport {
+        fn status(&self) -> &'static str {
+            use pipegrid::ServiceStatus;
+            match self.0.status() {
+                ServiceStatus::Incomplete => "incomplete",
+                ServiceStatus::Violated => "violated",
+                ServiceStatus::Met => "met",
+                ServiceStatus::Unconstrained => "unconstrained",
+            }
+        }
+
+        fn unconstrained(&self) -> usize {
+            self.0.unconstrained
+        }
+
+        fn errors(&self, py: Python<'_>) -> Vec<(usize, PyErr)> {
+            self.0
+                .hours
+                .iter()
+                .enumerate()
+                .filter_map(|(k, h)| h.as_ref().err().map(|e| (k, to_py(py, e))))
+                .collect()
+        }
+
+        fn coverage(&self, pressure: bool) -> (usize, usize, Option<usize>) {
+            let c = if pressure { self.0.pressure } else { self.0.temperature };
+            (c.checked, c.violated, c.worst)
+        }
+
+        fn table<'py>(&self, py: Python<'py>, pressure: bool) -> Vec<RawColumn<'py>> {
+            let hours = &self.0.hours;
+            let number = |get: &dyn Fn(&pipegrid::Service) -> Option<f64>| {
+                f64_bytes(py, hours.iter().map(|r| r.as_ref().ok().and_then(get).unwrap_or(f64::NAN)))
+                    .into_any()
+            };
+            let index = |get: &dyn Fn(&pipegrid::Service) -> Option<usize>| {
+                i64_bytes(py, hours.iter().map(|r| id(r.as_ref().ok().and_then(get)))).into_any()
+            };
+            let mut cols = if pressure {
+                vec![
+                    ("consumer", "i8", index(&|s| s.pressure.worst.map(|w| w.consumer.index()))),
+                    ("actual_bar", "f8", number(&|s| s.pressure.worst.map(|w| w.actual.bar()))),
+                    ("required_bar", "f8", number(&|s| s.pressure.worst.map(|w| w.required.bar()))),
+                    ("margin_bar", "f8", number(&|s| s.pressure.worst.map(|w| w.margin.bar()))),
+                ]
+            } else {
+                vec![
+                    ("consumer", "i8", index(&|s| s.temperature.worst.map(|w| w.consumer.index()))),
+                    ("actual_c", "f8", number(&|s| s.temperature.worst.map(|w| w.actual.celsius()))),
+                    ("required_c", "f8", number(&|s| s.temperature.worst.map(|w| w.required.celsius()))),
+                    ("margin_k", "f8", number(&|s| s.temperature.worst.map(|w| w.margin.0))),
+                ]
+            };
+            cols.push((
+                "checked",
+                "i8",
+                index(&|s| Some(if pressure { s.pressure.checked } else { s.temperature.checked })),
+            ));
+            cols.push((
+                "violated",
+                "i8",
+                index(&|s| Some(if pressure { s.pressure.violated } else { s.temperature.violated })),
+            ));
+            cols
         }
     }
 

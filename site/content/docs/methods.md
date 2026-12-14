@@ -1,6 +1,6 @@
 +++
-title = "Methods"
-description = "How pipegrid computes pressures, mass flows and temperatures of heat and gas networks, with the sources."
+title = "Solver methods"
+description = "How pipegrid computes pressure, flow, heat losses and temperature, with sources for the equations."
 weight = 30
 +++
 
@@ -11,11 +11,13 @@ A solve has four steps:
    with a fixed pressure (a feed or a plant) is solved; a part without one is unsupplied,
    which is an error only if something in it draws or delivers water.
 3. **Coupling.** Fluid properties and consumer flows from the current temperatures, then
-   pressures and flows, then temperatures, until every temperature is within the tolerance
-   (0.1 mK by default) of the fixed point. The distance is bounded from the last two
-   changes: with contraction ratio r between them, by the last change times r/(1 − r)
-   (the a posteriori estimate of Banach's fixed-point theorem; Kreyszig 1978, §5.1), so a
-   slowly contracting loop does not stop early on small steps.
+   pressures and flows, then temperatures. The stopping test uses the largest temperature
+   change and the mismatch in return-controlled flow expressed in kelvin. For shrinking
+   changes with ratio r, the estimated remaining change is the latest change times
+   r/(1 − r) (Kreyszig 1978, §5.1). The observed ratio cannot prove contraction.
+   Both the change and estimate must meet the tolerance (0.1 mK by default). When
+   return control can redistribute flow between paths, the preceding change must
+   also meet it.
 4. **Checks.** Temperatures in the fluid's range, absolute pressures above zero, every
    consumer's supply above its return temperature.
 
@@ -107,8 +109,9 @@ bracketed and closed by regula falsi with the Illinois modification (Dowell & Ja
 With fixed flows a consumer's supply is affine in the plant temperature (the pipe solution
 above), so the first estimate usually lands within the tolerance. Every estimate is solved
 half a tolerance above, and when it serves, one tolerance below: the answer is a converged
-solve that serves every consumer next to one a tolerance lower that does not. Each scenario
-tries the answer of the one before first; a year of hours takes about two solves per hour.
+solve that serves every consumer next to one a tolerance lower that does not. The lower trial stays within the search interval. A global minimum assumes
+that service persists at higher temperatures. The previous answer can accelerate a search
+within a block. Target changes and fixed-return controls can require more trials.
 
 ## Same bits everywhere
 

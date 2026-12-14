@@ -39,16 +39,13 @@ def test_arrays_in_arrays_out(ring: pipegrid.Network) -> None:
     assert "70 scenarios" in repr(day)
 
 
-def test_block_starts_equal_single_solves_exactly(ring: pipegrid.Network) -> None:
+def test_replay_matches_retained_values_exactly(ring: pipegrid.Network) -> None:
     day = ring.solve_batch(_day(), keep=("consumers", "plants"))
-    for k in (0, 64):
+    for k in (0, 30, 63, 64, 69):
         single = day.solution(k)
         for name in ("consumers", "plants"):
             for column, values in day.table(name).items():
                 np.testing.assert_array_equal(values[k], single.table(name)[column])
-    # Warm-started scenarios agree within the tolerances.
-    single = day.solution(30)
-    np.testing.assert_allclose(day.consumers["dp_bar"][30], single.consumers["dp_bar"], atol=1e-6)
 
 
 def test_threads_do_not_change_a_bit(ring: pipegrid.Network) -> None:

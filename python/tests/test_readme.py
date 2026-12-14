@@ -37,7 +37,13 @@ def test_examples_run(
     namespace: dict[str, object] = {}
     for block in blocks:
         exec(compile(block, str(readme), "exec"), namespace)
-    assert float(capsys.readouterr().out) == pytest.approx(2.9525, abs=5e-5)
+    lines = capsys.readouterr().out.splitlines()
+    assert float(lines[0]) == pytest.approx(2.9525, abs=5e-5)
+    assert lines[1] == "met 0"
+    for key in ("year", "curve"):
+        result = namespace[key]
+        assert isinstance(result, pipegrid.BatchSolution | pipegrid.SupplyCurve)
+        assert len(result) == 8760 and result.failed == 0
 
 
 def test_the_guide_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -98,3 +104,15 @@ def test_the_gas_guide_runs(capsys: pytest.CaptureFixture[str]) -> None:
         exec(compile(block, str(guide), "exec"), namespace)
     assert isinstance(namespace["solution"], pipegrid.Solution)
     assert "[" in capsys.readouterr().out
+
+
+def test_service_guide_runs() -> None:
+    guide = ROOT / "site" / "content" / "docs" / "service.md"
+    namespace: dict[str, object] = {}
+    for block in _blocks(guide):
+        exec(compile(block, str(guide), "exec"), namespace)
+    study = namespace["study"]
+    assert isinstance(study, pipegrid.ServiceReport)
+    assert study.status == "violated"
+    assert study.temperature.worst == 1
+    assert study.temperature["margin_k"][1] == pytest.approx(-3, abs=1e-10)

@@ -7,7 +7,7 @@ name = "pipegrid"
 # From python/Cargo.toml: the version and the readme. A static readme would resolve to the
 # crate's README.md when a wheel is built from the sdist.
 dynamic = ["version", "readme"]
-description = "Steady-state flow in district-heating and gas networks: pressures, mass flows and temperatures, radial and meshed, from a Rust core"
+description = "Steady-state simulation of district heating and gas networks in Python with a Rust solver and NumPy results"
 requires-python = ">=3.11"
 license = "MIT OR Apache-2.0"
 # Copies of the repository's files (`just python` checks they are identical).

@@ -40,6 +40,8 @@ def _value(text: str) -> object:
         return float("nan")
     if text in ("true", "false"):
         return text == "true"
+    if text == "-0":
+        return -0.0
     try:
         return int(text)
     except ValueError:
@@ -73,6 +75,10 @@ def assert_equals_rust(solution: pipegrid.Solution, path: Path) -> None:
             for x, y in zip(ours, expected, strict=True):
                 if isinstance(y, float) and y != y:  # an empty CSV field
                     assert x is None or x != x, (path.name, name, column, x)
+                elif isinstance(x, float) and isinstance(y, int | float):
+                    # An f64 printed in decimal can look like an integer above 2**53.
+                    # Parse it back to the column type and compare even the sign of zero.
+                    assert x.hex() == float(y).hex(), (path.name, name, column, x, y)
                 else:
                     assert x == y, (path.name, name, column, x, y)
 

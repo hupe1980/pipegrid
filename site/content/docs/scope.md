@@ -1,6 +1,6 @@
 +++
-title = "Scope"
-description = "What pipegrid computes, where it runs, and what it leaves to other tools."
+title = "Model limits"
+description = "Check supported fluids, network components, operating ranges and platforms."
 weight = 70
 +++
 
@@ -12,6 +12,7 @@ weight = 70
 | Heat | supply and return temperatures, heat losses along pipes, mixing at junctions; consumers by heat demand with a temperature drop, return temperature or mass flow |
 | Gas | natural-gas, methane and hydrogen distribution networks up to 30 bar: isothermal flow at the ground temperature, real-gas compressibility checked against NIST, the weight of the gas column; pipes, valves, feeds, sinks and sources |
 | Time series | many scenarios at once (the hours or quarter-hours of a year, design cases, elements switched off), each its own steady state |
+| Service | check fixed plant settings and identify the worst temperature and pressure margins per scenario and across the study |
 | Supply temperature | the lowest plant supply temperature that gives every consumer its required supply temperature and differential pressure, per scenario, and the consumer that sets it |
 | Fluid | liquid water from 0 °C to 150 °C with temperature-dependent properties, or a liquid with constant, linear or tabulated properties; methane, hydrogen, or a gas of your own (ideal, from critical constants, or pandapipes' linear compressibility) |
 | Input | Rust, Python, pipegrid JSON, pandapipes JSON (also a pandapipes object in Python) |
@@ -19,11 +20,9 @@ weight = 70
 
 ## Where it runs
 
-Everywhere Rust compiles, WebAssembly (`wasm32-unknown-unknown`) included, with the same
-results bit for bit on every platform. Pure Rust, no
-`unsafe` code, no C or C++ toolchain; every dependency is MIT or Apache-2.0. Minimum Rust
-version 1.85. The Python package installs from wheels on Linux (x86-64, ARM64, glibc and
-musl), macOS (ARM64, x86-64) and Windows (x86-64, ARM64) for CPython 3.11 and later.
+The core uses safe Rust 1.85+ and builds for WebAssembly. CI checks selected
+[results across platforms](@/docs/verification.md). The Python package provides
+CPython 3.11+ wheels for Linux, macOS and Windows on x86-64 and ARM64.
 
 ## What it leaves to other tools
 

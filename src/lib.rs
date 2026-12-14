@@ -43,7 +43,7 @@
 //!   search on the network's convex content (Collins et al. 1978), so no damping factor has
 //!   to be chosen and zero and reverse flows need no special case.
 //! - Temperatures: the exact exponential decay along each pipe (Frederiksen & Werner 2013)
-//!   and mass-weighted mixing, solved as one sparse linear system.
+//!   and enthalpy mixing, solved as one sparse linear system.
 //! - Water properties depend on temperature (Popiel & Wojtkowiak 1998); hydraulics and
 //!   temperatures alternate until they agree.
 //! - Gas: isothermal flow in the squared pressure (Osiadacz 1987; Menon 2005), real-gas
@@ -66,6 +66,7 @@ mod math;
 mod model;
 mod pandapipes;
 mod results;
+mod service;
 mod solve;
 mod supply;
 pub mod units;
@@ -84,6 +85,7 @@ pub use results::{
     Column, ConsumerResult, FeedResult, JunctionResult, PipeResult, PlantResult, PumpResult, Report,
     Solution, Summary, TABLE_KINDS, Table, Values, ValveResult,
 };
+pub use service::{Coverage, Service, ServiceCheck, ServiceReport, ServiceStatus, Witness};
 pub use solve::Options;
 pub use supply::{MAX_SOLVES, SetBy, SupplyCurve, SupplyPoint, SupplySearch};
 
@@ -100,6 +102,8 @@ mod docs {
     struct Pandapipes;
     #[doc = include_str!("../site/content/docs/time-series.md")]
     struct TimeSeries;
+    #[doc = include_str!("../site/content/docs/service.md")]
+    struct ServiceGuide;
     #[doc = include_str!("../site/content/docs/gas.md")]
     struct Gas;
     #[doc = include_str!("../site/content/docs/supply-temperature.md")]

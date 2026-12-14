@@ -17,6 +17,8 @@
 // Test inputs and references may use the platform's functions; the crate does not.
 #![allow(clippy::disallowed_methods)]
 
+mod common;
+
 use std::path::Path;
 use std::time::Instant;
 
@@ -100,6 +102,20 @@ fn agrees_with_pandapipes_and_references() {
                 continue;
             }
         };
+        let (balance, scale) = common::imbalances(&sol);
+        for (j, residual) in balance.iter().enumerate() {
+            if residual.abs() > 1e-9 * scale.max(1.0) {
+                fail(format!("mass imbalance at junction {j}: {residual} kg/s, scale {scale}"));
+            }
+        }
+        // Only a closed circuit has no external enthalpy flux.
+        if c.net.feeds.is_empty() && c.net.sources.is_empty() && c.net.sinks.is_empty() {
+            let sum = sol.summary();
+            let residual = sum.plant_heat.0 - sum.consumer_heat.0 - sum.heat_loss.0;
+            if residual.abs() > 1e-8 * sum.plant_heat.0.abs().max(1.0) {
+                fail(format!("heat imbalance {residual} W for {} W", sum.plant_heat.0));
+            }
+        }
         let nj = c.net.junctions.len();
         let np = c.net.pipes.len();
         let junction = |j: usize| JunctionId::from_index(j);
@@ -329,4 +345,81 @@ fn schutterwald_supply_year_is_fast() {
     );
     assert!(s < 10.0, "{s:.2} s");
     assert!(per_hour <= 6.0, "{per_hour:.2} solves per hour");
+}
+
+/// Changing station requirements and fixed returns exercise different search boundaries.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "timed in release builds")]
+fn variable_service_year() {
+    use pipegrid::prelude::*;
+    use pipegrid::{Batch, Kind, SetBy};
+    let mut net = Network::new();
+    let [s, r] = net.junctions();
+    net.add(Plant::with_lift(r, s, bar(6.), bar(3.), celsius(70.)));
+    for _ in 0..2 {
+        let [a, b] = net.junctions();
+        net.add(Pipe::new(s, a, m(250.), mm(100.)).heat_loss(w_per_mk(0.25)));
+        net.add(Pipe::new(b, r, m(250.), mm(100.)));
+        net.add(Consumer::with_return_temperature(a, b, kw(150.), celsius(40.)).min_dp(bar(0.3)));
+    }
+    let n = 8760_u32;
+    let demand = (0..n)
+        .flat_map(|h| {
+            let season = 1. + 0.3 * (std::f64::consts::TAU * f64::from(h) / 8760.).cos();
+            let load = season * (150. + 30. * (std::f64::consts::TAU * f64::from(h) / 24.).cos());
+            [load, load * 0.9]
+        })
+        .collect();
+    let targets: Vec<_> = (0..n).flat_map(|h| if h % 24 < 12 { [68., 60.] } else { [60., 72.] }).collect();
+    let batch = Batch::new(8760).set(Kind::Consumer, "heat_kw", &[0, 1], demand).set(
+        Kind::Consumer,
+        "min_supply_c",
+        &[0, 1],
+        targets.clone(),
+    );
+    let o = Options::default();
+    let start = Instant::now();
+    let curve = net.lowest_supply(&batch, &SupplySearch::new(celsius(55.), celsius(95.)), &o).unwrap();
+    let elapsed = start.elapsed();
+    assert_eq!(curve.failed(), 0);
+    let mut trials = 0;
+    for (h, point) in curve.points().iter().enumerate() {
+        let point = point.as_ref().unwrap();
+        assert_eq!(point.set_by, SetBy::Supply(ConsumerId::from_index(usize::from(h % 24 >= 12))));
+        trials += point.solves;
+    }
+    assert!(curve.supply(0) < curve.supply(12));
+    let start = Instant::now();
+    let report = net.check_service(&batch, &o).unwrap();
+    let service_time = start.elapsed();
+    let full = net
+        .solve_batch(&batch.columns(&[(Kind::Consumer, "t_in_c"), (Kind::Consumer, "dp_bar")]), &o)
+        .unwrap();
+    let consumers = full.table(Kind::Consumer).unwrap();
+    assert_eq!(report.failed, 0);
+    assert_eq!(report.temperature.violated, 4380);
+    for (h, row) in report.hours.iter().enumerate() {
+        let row = row.as_ref().unwrap();
+        for (field, required, actual, index) in [
+            (
+                "t_in_c",
+                &targets[h * 2..h * 2 + 2],
+                row.temperature.worst.unwrap().margin.0,
+                row.temperature.worst.unwrap().consumer.index(),
+            ),
+            (
+                "dp_bar",
+                &[0.3, 0.3][..],
+                row.pressure.worst.unwrap().margin.bar(),
+                row.pressure.worst.unwrap().consumer.index(),
+            ),
+        ] {
+            let margin = |i: usize| consumers.get(field, h, i).unwrap() - required[i];
+            assert_eq!(index, usize::from(margin(1) < margin(0)));
+            assert!((actual - margin(index)).abs() < 1e-10);
+        }
+    }
+    println!(
+        "two-station changing year: search {elapsed:?}, {trials} trials, fixed service {service_time:?}"
+    );
 }

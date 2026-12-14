@@ -1,7 +1,5 @@
 {% extends "base.html" %}
 
-{#- The landing page. Copy lives in content/_index.md (`extra.example`, `extra.stats`,
-    `extra.features`, `extra.faq`); this template only lays it out. -#}
 
 {% block structured_data %}
 {{ super() }}
@@ -27,15 +25,11 @@
   <div class="wrap hero-grid">
     <div>
       <p class="eyebrow">Open source · Rust and Python · MIT or Apache-2.0</p>
-      <h1>Steady-state flow in <span class="hl">district-heating and gas networks</span></h1>
-      <p class="lede">Pressures, mass flows, temperatures, heat losses and the differential
-        pressure at every consumer of a heat network; pressures and normal volume flows of
-        methane, hydrogen and natural gas; radial and meshed. Converged within a stated
-        tolerance, or an error that says what is wrong and where. Pure Rust with a typed Python
-        package, runs in the browser, reads pandapipes files.</p>
+      <h1>Simulate <span class="hl">district heating and gas networks</span></h1>
+      <p class="lede">pipegrid calculates steady-state pressures, flows and temperatures in Rust and Python. Check a plant schedule against consumer targets or find the lowest supply temperature that meets them.</p>
       <div class="cta">
         <a class="btn btn-primary" href="{{ get_url(path='@/docs/getting-started.md') }}">Get started</a>
-        <a class="btn" href="{{ config.extra.repository }}">View on GitHub</a>
+        <a class="btn" href="{{ get_url(path='@/docs/python.md') }}">Python guide</a>
       </div>
       <p class="install"><code>cargo add pipegrid</code> <code>pip install pipegrid</code></p>
     </div>
@@ -43,14 +37,14 @@
   </div>
 </section>
 
-<section class="stats" aria-label="Verification and speed">
+<section class="stats" aria-label="Verification and units">
   <div class="wrap">
     <dl>
       {%- for s in section.extra.stats %}
       <div><dt>{{ s.label }}</dt><dd>{{ s.value }}</dd><p>{{ s.text }}</p></div>
       {%- endfor %}
     </dl>
-    <p class="note"><a href="{{ get_url(path='@/docs/verification.md') }}">Every case, the machine and the scripts to reproduce →</a></p>
+    <p class="note"><a href="{{ get_url(path='@/docs/verification.md') }}">Verification and benchmarks →</a></p>
   </div>
 </section>
 
@@ -67,7 +61,7 @@
 </section>
 
 <section class="wrap" aria-labelledby="faq">
-  <h2 id="faq" class="section-title">Questions</h2>
+  <h2 id="faq" class="section-title">Common questions</h2>
   <div class="faq">
     {%- for item in section.extra.faq %}
     <details{% if loop.first %} open{% endif %}>

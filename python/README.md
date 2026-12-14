@@ -3,9 +3,17 @@
 [![PyPI](https://img.shields.io/pypi/v/pipegrid)](https://pypi.org/project/pipegrid/)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](https://github.com/hupe1980/pipegrid#license)
 
-**Steady-state flow in district-heating and gas networks: pressures, mass flows and
-temperatures, radial and meshed.** The Python package of the Rust crate
-[`pipegrid`](https://crates.io/crates/pipegrid), with the same results bit for bit.
+**Simulate district heating and gas networks in Python.** The
+[Rust solver](https://crates.io/crates/pipegrid) computes steady-state pressures,
+flows and temperatures and returns read-only NumPy arrays.
+
+## Status
+
+Pre-1.0. Tests cover steady-state heat and gas networks against analytic cases
+and reference simulations. Field accuracy depends on your inputs. The model
+omits transport delays and heat storage. See [verification](https://hupe1980.github.io/pipegrid/docs/verification/).
+
+## Install
 
 ```sh
 pip install pipegrid  # Python 3.11+, wheels for Linux, macOS and Windows
@@ -22,10 +30,15 @@ net.sink(b, mdot_kg_per_s=2)
 print(net.solve().junctions["p_bar"][b])  # 2.9525 bar
 ```
 
+### Check an existing heat schedule
+
+The [annual CSV example](https://hupe1980.github.io/pipegrid/docs/service/#check-a-year-from-csv)
+prints each hour below target, the limiting consumer and its margin.
+
 ```python
-net = pipegrid.load("network.json")  # pipegrid JSON or a pandapipes file
+net = pipegrid.load("network.json")  # heat network with a plant and consumers
 solution = net.solve()
-solution.pipes.to_pandas()  # one row per pipe: mdot_kg_per_s, v_m_per_s, dp_bar, t_out_c, ...
+solution.pipes["dp_bar"]  # one pressure drop per pipe
 solution.consumers["dp_bar"].min()  # NumPy arrays, units in the column names
 solution.summary["heat_loss_kw"]
 ```
@@ -34,15 +47,31 @@ solution.summary["heat_loss_kw"]
 import numpy as np
 
 hours = np.arange(8760)
-demand = 150 + 100 * np.cos(2 * np.pi * hours / 8760)  # kW, every consumer
-year = net.solve_batch({"consumers": {"heat_kw": demand}})  # a year of hours, every core
-year.consumers["dp_bar"].min(axis=0)  # the worst hour of every consumer
-year.summary["heat_loss_kw"].sum() / 1e3  # MWh lost in the year
+demand = 150 + 100 * np.cos(2 * np.pi * hours / 8760)  # kW at consumer 0
+profiles = {"consumers": {"id": [0], "heat_kw": demand, "min_supply_c": np.full(8760, 60.0)}}
+study = net.check_service(profiles)  # keep the plant settings fixed
+print(study.status, study.failed)
+h = study.temperature.worst
+if not study.failed and h is not None:
+    print(h, study.temperature["consumer"][h], study.temperature["margin_k"][h])
 
-# The lowest plant supply temperature that serves every consumer's min_supply_c, hour by hour
-curve = net.lowest_supply({"consumers": {"heat_kw": demand}}, floor_c=55, ceiling_c=95)
-curve.supply_c, curve.consumer  # °C per hour, and the consumer that sets it
+columns = {"consumers": ["dp_bar"]}
+print(net.batch_output_bytes(profiles, columns=columns))
+year = net.solve_batch(profiles, columns=columns, max_output_bytes=128 * 1024**2)
+if not year.failed:
+    print(year.summary["heat_loss_kw"].sum() / 1e3)  # MWh lost in the year
+
+# Search assumes increasing supply preserves service.
+curve = net.lowest_supply(profiles, floor_c=55, ceiling_c=95)
+if not curve.failed:
+    print(curve.supply_c.max())  # peak required supply in °C
 ```
+
+Use a vector for a shared schedule or a matrix for per-consumer demand. Pass
+`id` as a vector of non-negative integers. For full tables, `year.solution(k)`
+replays up to 64 scenarios.
+
+### Methane distribution
 
 ```python
 gas = pipegrid.Network(fluid="methane")  # or "hydrogen", or your own gas
@@ -53,11 +82,12 @@ gas.sink(b, mdot_kg_per_s=0.01)
 gas.solve().pipes["vdot_norm_m3_per_h"]  # normal volume flow
 ```
 
-NumPy is the only dependency; pandas and polars are optional. A network that cannot be
-loaded or solved raises a `pipegrid.Error` subclass (`InvalidNetworkError`,
-`NotConvergedError`, …) that lists every problem with the element, the field and the fix.
+NumPy is required. Install `pipegrid[pandas]` or `pipegrid[polars]` for data frames.
+Solver errors inherit from `pipegrid.Error`. For batches, inspect `year.errors` by scenario.
 
-**[Documentation](https://hupe1980.github.io/pipegrid/docs/python/)**
+[Python guide](https://hupe1980.github.io/pipegrid/docs/python/) ·
+[Service margins](https://hupe1980.github.io/pipegrid/docs/service/) ·
+[Time series](https://hupe1980.github.io/pipegrid/docs/time-series/)
 
 ## License
 

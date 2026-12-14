@@ -613,9 +613,9 @@ pub struct Consumer {
     pub demand: Watts,
     /// How the flow follows from the demand.
     pub control: ConsumerControl,
-    /// The supply temperature it needs at its inlet, for [`Network::lowest_supply`].
+    /// The supply temperature it needs at its inlet, for [`Network::lowest_supply`] and [`Network::check_service`].
     pub min_supply: Option<Kelvin>,
-    /// The differential pressure it needs, for [`Network::lowest_supply`].
+    /// The differential pressure it needs, for [`Network::lowest_supply`] and [`Network::check_service`].
     pub min_dp: Option<Pascals>,
     /// In service (default true).
     pub in_service: bool,
