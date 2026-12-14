@@ -1,6 +1,6 @@
 +++
 title = "Documentation"
-description = "Guides for pipegrid: steady-state flow in district-heating and gas networks, in Rust and Python."
+description = "Build a network in Rust or Python, import pandapipes files, check hourly heat schedules and model gas distribution."
 sort_by = "weight"
 template = "section.html"
 page_template = "page.html"

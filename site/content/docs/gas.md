@@ -4,11 +4,9 @@ description = "Calculate methane and hydrogen flow, pressure drop and normal vol
 weight = 28
 +++
 
-The same core that solves heat networks solves gas distribution networks: junctions,
-pipes, valves, feeds (the stations that hold the pressure), and offtakes as sinks and
-sources. Choose methane, hydrogen or a gas of your own, and get the pressure at every
-junction and the mass flow, normal volume flow, velocity and pressure drop of every pipe.
-Flow direction is a result; meshes, elevation and batches work as for heat networks.
+Choose methane, hydrogen or a custom gas. The isothermal solver calculates junction
+pressures, pipe pressure drops, velocities, mass flows and normal volume flows.
+It handles loops, elevation and flow reversal.
 
 ## Rust
 

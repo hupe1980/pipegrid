@@ -12,7 +12,7 @@ heat rates, with a floor of 1 µW for open networks and 0.01 µW for closed circ
 
 ## Analytic cases
 
-Closed-form solutions, checked to round-off: Hagen–Poiseuille flow, the Colebrook equation,
+Analytic tests cover Hagen–Poiseuille flow, the Colebrook equation,
 a hydraulically smooth pipe, a minor loss, reverse flow, a laminar parallel split, the
 exponential temperature decay along a pipe, hydrostatics, ideal valves with elevation and in
 a loop, and the energy balance of a heat ring (plant heat equals consumer heat plus losses

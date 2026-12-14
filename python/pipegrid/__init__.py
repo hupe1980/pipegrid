@@ -12,11 +12,10 @@
     >>> round(float(net.solve().junctions["p_bar"][b]), 4)
     2.9525
 
-Keyword arguments are named as in pipegrid JSON, with the unit in the name; an argument left
-out takes the crate's default. Networks also load from pipegrid or pandapipes JSON
-(:func:`load`, :func:`loads`) or from a pandapipes object (:func:`from_pandapipes`). Results
-are :class:`Table` objects of read-only NumPy arrays. Every failure is a :class:`Error`
-subclass that says what is wrong, where, and how to fix it.
+Keyword arguments include units and follow pipegrid JSON. Load pipegrid or
+pandapipes JSON with :func:`load` or :func:`loads`, or import a pandapipes
+object with :func:`from_pandapipes`. Results use read-only NumPy arrays.
+Solver errors inherit from :class:`Error`.
 """
 
 from __future__ import annotations

@@ -8,15 +8,15 @@ weight = 70
 
 | Part | Scope |
 |---|---|
-| Hydraulics | pressures and mass flows in radial and meshed networks: pipes with Darcy–Weisbach friction and minor losses, valves, fixed-speed pumps, plants, feeds, sinks and sources, with elevation |
-| Heat | supply and return temperatures, heat losses along pipes, mixing at junctions; consumers by heat demand with a temperature drop, return temperature or mass flow |
-| Gas | natural-gas, methane and hydrogen distribution networks up to 30 bar: isothermal flow at the ground temperature, real-gas compressibility checked against NIST, the weight of the gas column; pipes, valves, feeds, sinks and sources |
-| Time series | many scenarios at once (the hours or quarter-hours of a year, design cases, elements switched off), each its own steady state |
-| Service | check fixed plant settings and identify the worst temperature and pressure margins per scenario and across the study |
-| Supply temperature | the lowest plant supply temperature that gives every consumer its required supply temperature and differential pressure, per scenario, and the consumer that sets it |
-| Fluid | liquid water from 0 °C to 150 °C with temperature-dependent properties, or a liquid with constant, linear or tabulated properties; methane, hydrogen, or a gas of your own (ideal, from critical constants, or pandapipes' linear compressibility) |
-| Input | Rust, Python, pipegrid JSON, pandapipes JSON (also a pandapipes object in Python) |
-| Output | typed results per element, tables with units in the column names, CSV, NumPy, pandas and polars, a summary and a convergence report |
+| Hydraulics | Pressure and mass flow in radial and meshed networks with elevation, friction and minor losses |
+| Heat | Supply and return temperatures, pipe losses, junction mixing and heat balance |
+| Consumers | Heat demand with a temperature drop, return temperature or mass flow |
+| Gas | Isothermal flow at ground temperature. The virial model allows up to 30 bar absolute. |
+| Fluids | Water at 0–150 °C, custom liquids, methane, hydrogen and custom gases |
+| Scenarios | Hourly or subhourly profiles and independent design cases |
+| Service | Temperature and differential pressure margins for fixed schedules or minimum supply settings |
+| Input | Rust, Python, pipegrid JSON, pandapipes JSON or Python objects |
+| Output | Typed results, convergence reports, CSV, NumPy, pandas and Polars |
 
 ## Where it runs
 

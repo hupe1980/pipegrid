@@ -1,36 +1,26 @@
 # Changelog
 
-## Unreleased
+## 0.5.0 (2026-12-14)
 
-- Inspect individual inputs with Rust `Network::element_json` or Python
-  `net.element` and `net.count`. The annual checker reads just the selected
-  plant and supports `--list-plants` without a schedule.
+### Breaking changes
 
-- **Breaking** — Batch profiles reject duplicate field targets and simultaneous
-  controls for the same element. Use `NaN` to alternate control modes by hour.
-- The annual CSV example accepts `--plant`, checks that the plant is active
-  and lift-controlled, and returns distinct exit codes for unmet targets,
-  input errors, failed hours and missing targets.
+- Plants require equal supply and return rates and forward circulation. Use a feed for one-way supply.
+- Batch profiles reject duplicate fields and simultaneous controls on one element. Use `NaN` to alternate control modes by hour.
+- A lower supply trial blocked by a fixed return setting reports `SetBy::ReturnTemperature` in Rust and `"return"` in Python. Python `curve.ok` is read-only.
+- Rust struct literals need `Summary.boundary_heat` and `SupplyPoint.service`.
 
-- **Breaking** — A lower trial that cannot meet a fixed return setting now
-  gives `SetBy::ReturnTemperature` in Rust and `"return"` in Python.
-  `SupplyPoint` gains a `service` field. Python `curve.ok` is read-only.
-- `curve.service()` reports temperature and pressure margins at the chosen
-  settings without replay. Python `curve.failed` and `curve.ok` skip table export.
+### Added
 
-- **Breaking** — A plant with unequal supply and return rates or reverse
-  circulation raises an infeasibility error. Use a feed for one-way supply.
-- Liquid summaries expose net boundary heat and a signed heat residual in
-  Rust and Python. Rust `Summary` literals need the new `boundary_heat` field.
+- Compare design cases with Rust `Batch::independent()` or Python `independent=True` in solves, service checks and supply searches. Replay runs only the selected case.
+- Read temperature and pressure margins at the chosen supply settings with `curve.service()` without solving again.
+- Liquid summaries report net boundary heat and a signed heat residual.
+- Inspect inputs with Rust `Network::element_json` or Python `net.element` and `net.count`.
+- The annual CSV example supports `--list-plants` and `--plant`. Exit codes distinguish unmet targets (1), invalid input (2), failed hours (3) and missing targets (4).
 
-- Python batch tables copy each requested column once. `scenario(k)` copies only
-  that scenario, even when the table spans a full year.
+### Performance
 
-- Compare alternatives with `Batch::independent()` in Rust or `independent=True`
-  in Python. Batch solves, service checks and supply searches can start each case
-  separately. Full replay of an independent case runs only that case.
-- Cap worker requests at available parallelism. Short independent batches can run
-  across several cores. Replay reuses the validated profile fields.
+- Python batch tables copy columns on demand. `scenario(k)` copies only one scenario. Reading `curve.failed` or `curve.ok` skips table export.
+- Short independent batches can run in parallel. Worker counts are capped at available parallelism.
 
 ## 0.4.0 (2026-12-14)
 

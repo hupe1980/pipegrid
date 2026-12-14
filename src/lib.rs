@@ -1,11 +1,8 @@
-//! Steady-state flow in district-heating and gas networks in pure Rust: pressures, mass flows
-//! and temperatures, radial and meshed.
+//! Simulate district heating and gas networks in pure Rust.
 //!
-//! Describe a network — junctions, pipes, valves, pumps, plants, feeds, sinks, sources and
-//! consumers — in code, in pipegrid JSON or from a pandapipes file, and solve it. The result
-//! is either converged within the stated tolerance, with pressures, flows, temperatures,
-//! heat losses and a planner's summary, or an error that says what is wrong, where, and how
-//! to fix it.
+//! Build a radial or meshed network in Rust or load pipegrid or pandapipes JSON.
+//! [`Network::solve`] returns steady-state pressures, mass flows and temperatures
+//! or an error if the solver cannot meet its tolerances.
 //!
 //! ```
 //! use pipegrid::prelude::*;
@@ -37,8 +34,8 @@
 //!
 //! # How results are computed
 //!
-//! - Friction: Darcy–Weisbach with Colebrook–White solved exactly (Clamond 2009), laminar
-//!   flow, and a smooth transition ([`friction`](crate) module docs).
+//! - Friction: Darcy–Weisbach with Colebrook–White (Clamond 2009), laminar
+//!   flow, and a smooth transition.
 //! - Hydraulics: the Global Gradient Algorithm (Todini & Pilati 1988) with an exact line
 //!   search on the network's convex content (Collins et al. 1978), so no damping factor has
 //!   to be chosen and zero and reverse flows need no special case.

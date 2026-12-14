@@ -88,6 +88,10 @@ q = "How is the minimum supply temperature calculated?"
 a = "lowest_supply searches between two temperatures with a default tolerance of 0.01 K. It assumes that increasing supply preserves service."
 
 [[extra.faq]]
+q = "Which gases does pipegrid support?"
+a = "Choose methane, hydrogen or a custom gas. Flow is isothermal. The virial model supports pressures up to 30 bar absolute."
+
+[[extra.faq]]
 q = "Does a time series model heat transport delays?"
 a = "No. Each hour is a separate steady state. A warm start speeds up the calculation without modelling travel time or heat storage."
 

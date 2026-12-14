@@ -4,8 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "pipegrid"
-# From python/Cargo.toml: the version and the readme. A static readme would resolve to the
-# crate's README.md when a wheel is built from the sdist.
+# Read both from Cargo so wheels built from the sdist use the Python README.
 dynamic = ["version", "readme"]
 description = "Steady-state simulation of district heating and gas networks in Python with a Rust solver and NumPy results"
 requires-python = ">=3.11"

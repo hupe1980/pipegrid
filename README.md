@@ -13,9 +13,9 @@
 
 ## Status
 
-Pre-1.0. Tests cover steady-state heat and gas networks against analytic cases
-and reference simulations. Field accuracy depends on your inputs. The model
-omits transport delays and heat storage. See [verification](https://hupe1980.github.io/pipegrid/docs/verification/).
+Pre-1.0. Each scenario is a steady state. The model omits heat storage and
+transport delays. See [verification](https://hupe1980.github.io/pipegrid/docs/verification/)
+for analytic tests and reference comparisons.
 
 ## Rust
 
