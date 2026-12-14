@@ -169,3 +169,24 @@ fn control_characters_in_names_are_escaped() {
     let text = net.solve().unwrap_err().to_string();
     assert!(!text.contains('\u{1b}'), "{text}");
 }
+
+#[test]
+fn one_element_uses_file_units_and_ids() {
+    let (net, _) = line();
+    let file: serde_json::Value = serde_json::from_str(&net.to_json()).unwrap();
+    let mut copy = Network::new();
+    for (kind, table) in
+        [(Kind::Junction, "junctions"), (Kind::Pipe, "pipes"), (Kind::Feed, "feeds"), (Kind::Sink, "sinks")]
+    {
+        for i in 0..net.count(kind) {
+            let text = net.element_json(kind, i).unwrap();
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&text).unwrap(), file[table][i]);
+            assert_eq!(copy.add_json(kind, &text).unwrap(), i);
+        }
+    }
+    assert_eq!(copy.to_json(), net.to_json());
+    for (kind, i) in [(Kind::Network, 0), (Kind::Fluid, 0), (Kind::Junction, usize::MAX), (Kind::Consumer, 0)]
+    {
+        assert!(net.element_json(kind, i).is_err());
+    }
+}

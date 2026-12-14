@@ -341,6 +341,11 @@ mod _native {
             self.0.add_json(k, element).map_err(|e| to_py(py, &e))
         }
 
+        /// One normalized input record, before any scenario overrides.
+        fn element_json(&self, py: Python<'_>, table: &str, index: usize) -> PyResult<String> {
+            self.0.element_json(table_kind(table)?, index).map_err(|e| to_py(py, &e))
+        }
+
         /// The network as pipegrid JSON.
         fn to_json(&self) -> String {
             self.0.to_json()

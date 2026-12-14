@@ -51,18 +51,27 @@ def read_schedule(path: str) -> tuple[list[str], list[float], list[float]]:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("network")
-    parser.add_argument("schedule")
-    parser.add_argument("--plant", type=int, default=0, help="zero-based plant ID (default 0)")
+    parser.add_argument("schedule", nargs="?")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--plant", type=int, default=0, help="zero-based plant ID (default 0)")
+    selection.add_argument("--list-plants", action="store_true", help="list plant inputs and exit")
     args = parser.parse_args()
+    if args.list_plants and args.schedule is not None:
+        parser.error("omit the schedule when listing plants")
+    if not args.list_plants and args.schedule is None:
+        parser.error("provide a schedule or use --list-plants")
     try:
-        hours, supply, lift = read_schedule(args.schedule)
         net = pipegrid.load(args.network)
-        plants = json.loads(net.to_json()).get("plants", [])
-        if not 0 <= args.plant < len(plants):
+        if args.list_plants:
+            for i in range(net.count("plants")):
+                print(json.dumps({"id": i, **net.element("plants", i)}))
+            return 0
+        if not 0 <= args.plant < net.count("plants"):
             raise ValueError(f"no plant with ID {args.plant}")
-        plant = plants[args.plant]
+        plant = net.element("plants", args.plant)
         if not plant.get("in_service", True) or "lift_bar" not in plant:
             raise ValueError(f"plant {args.plant} must be an active pressure-lift plant")
+        hours, supply, lift = read_schedule(args.schedule)
         study = net.check_service(
             {"plants": {"id": [args.plant], "supply_c": supply, "lift_bar": lift}}
         )

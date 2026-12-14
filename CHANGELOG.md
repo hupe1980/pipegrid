@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Inspect individual inputs with Rust `Network::element_json` or Python
+  `net.element` and `net.count`. The annual checker reads just the selected
+  plant and supports `--list-plants` without a schedule.
+
 - **Breaking** — Batch profiles reject duplicate field targets and simultaneous
   controls for the same element. Use `NaN` to alternate control modes by hour.
 - The annual CSV example accepts `--plant`, checks that the plant is active

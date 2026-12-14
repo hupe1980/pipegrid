@@ -1,5 +1,6 @@
 """Run the documented schedule example with real calendar timestamps."""
 
+import json
 import runpy
 import sys
 from calendar import isleap
@@ -47,7 +48,8 @@ def run(
     if plant:
         args.extend(["--plant", str(plant)])
     monkeypatch.setattr(sys, "argv", args)
-    with pytest.raises(SystemExit) as exc:
+    with monkeypatch.context() as context, pytest.raises(SystemExit) as exc:
+        context.delattr(pipegrid.Network, "to_json")
         runpy.run_path(str(SCRIPT), run_name="__main__")
     assert isinstance(exc.value.code, int)
     return exc.value.code
@@ -103,3 +105,34 @@ def test_select_plant(
     rows[0] = rows[0].replace(",70,", ",62,")
     assert run(tmp_path, rows, monkeypatch, 3) == 1
     assert "temperature consumer 2 -3 K" in capsys.readouterr().out
+
+
+def test_list_plants(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    net = pipegrid.Network()
+    s, r = net.junctions(2)
+    net.plant(r, s, supply_pressure_bar=6, supply_c=80, lift_bar=3, name="West\n\x1b[2J")
+    net.plant(r, s, supply_pressure_bar=5, supply_c=75, mdot_kg_per_s=2, in_service=False)
+    path = tmp_path / "network.json"
+    net.save(path)
+    monkeypatch.delattr(pipegrid.Network, "to_json")
+    monkeypatch.delattr(pipegrid.Network, "check_service")
+    for args, code in [
+        (["--list-plants"], 0),
+        ([], 2),
+        (["year.csv", "--list-plants"], 2),
+        (["--list-plants", "--plant", "1"], 2),
+    ]:
+        monkeypatch.setattr(sys, "argv", [str(SCRIPT), str(path), *args])
+        with pytest.raises(SystemExit) as exc:
+            runpy.run_path(str(SCRIPT), run_name="__main__")
+        assert exc.value.code == code
+        out = capsys.readouterr().out
+        if code == 0:
+            assert "\x1b" not in out
+            assert [json.loads(row) for row in out.splitlines()] == [
+                {"id": i, **net.element("plants", i)} for i in range(2)
+            ]
+        else:
+            assert not out

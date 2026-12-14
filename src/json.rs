@@ -16,7 +16,8 @@ use crate::model::{
     PumpCurve, Sink, Source, Valve,
 };
 use crate::units::{
-    KelvinDelta, KilogramsPerSecond, Metres, PA_PER_BAR, Pascals, Watts, WattsPerMetreKelvin, ZERO_CELSIUS,
+    Kelvin, KelvinDelta, KilogramsPerSecond, Metres, PA_PER_BAR, Pascals, Watts, WattsPerMetreKelvin,
+    ZERO_CELSIUS,
 };
 
 const FORMAT: &str = "pipegrid";
@@ -361,17 +362,7 @@ impl Network {
         }
         let mut problems = Vec::new();
         let mut one = build(file, &mut problems);
-        let id = match kind {
-            Kind::Junction => self.junctions.len(),
-            Kind::Pipe => self.pipes.len(),
-            Kind::Valve => self.valves.len(),
-            Kind::Pump => self.pumps.len(),
-            Kind::Plant => self.plants.len(),
-            Kind::Feed => self.feeds.len(),
-            Kind::Sink => self.sinks.len(),
-            Kind::Source => self.sources.len(),
-            Kind::Consumer | Kind::Network | Kind::Fluid => self.consumers.len(),
-        };
+        let id = self.count(kind);
         if !problems.is_empty() {
             for p in &mut problems {
                 p.element.index = id;
@@ -390,7 +381,33 @@ impl Network {
         Ok(id)
     }
 
-    /// The network as pipegrid JSON (pretty-printed). Loading it gives an equal network.
+    /// One input element as a compact pipegrid JSON object, in the same units as
+    /// [`Self::to_json`]. Only the selected row is converted. IDs are zero-based.
+    ///
+    /// # Errors
+    /// [`Error::Unsupported`] for a missing element, a non-element kind or an encoding failure.
+    pub fn element_json(&self, kind: Kind, index: usize) -> Result<String, Error> {
+        fn encode<T: Serialize>(row: T) -> Result<String, Error> {
+            serde_json::to_string(&row).map_err(|e| Error::Unsupported { what: e.to_string() })
+        }
+        match kind {
+            Kind::Junction => self.junctions.get(index).map(junction_json).map(encode),
+            Kind::Pipe => self.pipes.get(index).map(pipe_json).map(encode),
+            Kind::Valve => self.valves.get(index).map(valve_json).map(encode),
+            Kind::Pump => self.pumps.get(index).map(pump_json).map(encode),
+            Kind::Plant => self.plants.get(index).map(plant_json).map(encode),
+            Kind::Feed => self.feeds.get(index).map(feed_json).map(encode),
+            Kind::Sink => self.sinks.get(index).map(sink_json).map(encode),
+            Kind::Source => self.sources.get(index).map(source_json).map(encode),
+            Kind::Consumer => self.consumers.get(index).map(consumer_json).map(encode),
+            Kind::Network | Kind::Fluid => None,
+        }
+        .ok_or_else(|| Error::Unsupported {
+            what: format!("no {} element at index {index}", kind.as_str()),
+        })?
+    }
+
+    /// The network as pipegrid JSON (pretty-printed).
     #[must_use]
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(&write(self)).unwrap_or_default()
@@ -640,137 +657,132 @@ fn write(net: &Network) -> File {
             heat_capacity_j_per_kgk: property_json(c),
         }),
     };
-    let c = |k: crate::units::Kelvin| k.0 - ZERO_CELSIUS;
     File {
         format: FORMAT.into(),
         version: VERSION,
         fluid,
-        ambient_c: c(net.ambient),
-        junctions: net
-            .junctions
-            .iter()
-            .map(|j| JunctionJson { name: j.name.clone(), elevation_m: j.elevation.0 })
-            .collect(),
-        pipes: net
-            .pipes
-            .iter()
-            .map(|p| PipeJson {
-                name: p.name.clone(),
-                from: p.from.0,
-                to: p.to.0,
-                length_m: p.length.0,
-                inner_diameter_mm: p.diameter.0 * 1e3,
-                roughness_mm: p.roughness.0 * 1e3,
-                heat_loss_w_per_mk: p.heat_loss.0,
-                ambient_c: p.ambient.map(c),
-                loss_coefficient: p.loss_coefficient,
-                in_service: p.in_service,
-            })
-            .collect(),
-        valves: net
-            .valves
-            .iter()
-            .map(|v| ValveJson {
-                name: v.name.clone(),
-                from: v.from.0,
-                to: v.to.0,
-                diameter_mm: v.diameter.0 * 1e3,
-                loss_coefficient: v.loss_coefficient,
-                open: v.open,
-                in_service: v.in_service,
-            })
-            .collect(),
-        pumps: net
-            .pumps
-            .iter()
-            .map(|p| PumpJson {
-                name: p.name.clone(),
-                from: p.from.0,
-                to: p.to.0,
-                lift_bar: [
-                    p.curve.a0 / PA_PER_BAR,
-                    p.curve.a1 / (PA_PER_BAR * H),
-                    p.curve.a2 / (PA_PER_BAR * H * H),
-                ],
-                in_service: p.in_service,
-            })
-            .collect(),
-        plants: net
-            .plants
-            .iter()
-            .map(|p| PlantJson {
-                name: p.name.clone(),
-                inlet: p.inlet.0,
-                outlet: p.outlet.0,
-                supply_pressure_bar: p.supply_pressure.0 / PA_PER_BAR,
-                supply_c: c(p.supply_temperature),
-                lift_bar: match p.control {
-                    PlantControl::Lift(l) => Some(l.0 / PA_PER_BAR),
-                    PlantControl::MassFlow(_) => None,
-                },
-                mdot_kg_per_s: match p.control {
-                    PlantControl::MassFlow(m) => Some(m.0),
-                    PlantControl::Lift(_) => None,
-                },
-                in_service: p.in_service,
-            })
-            .collect(),
-        feeds: net
-            .feeds
-            .iter()
-            .map(|f| FeedJson {
-                name: f.name.clone(),
-                junction: f.junction.0,
-                pressure_bar: f.pressure.0 / PA_PER_BAR,
-                temperature_c: f.temperature.map(c),
-                in_service: f.in_service,
-            })
-            .collect(),
-        sinks: net
-            .sinks
-            .iter()
-            .map(|s| SinkJson {
-                name: s.name.clone(),
-                junction: s.junction.0,
-                mdot_kg_per_s: s.mass_flow.0,
-                in_service: s.in_service,
-            })
-            .collect(),
-        sources: net
-            .sources
-            .iter()
-            .map(|s| SourceJson {
-                name: s.name.clone(),
-                junction: s.junction.0,
-                mdot_kg_per_s: s.mass_flow.0,
-                temperature_c: s.temperature.map(c),
-                in_service: s.in_service,
-            })
-            .collect(),
-        consumers: net
-            .consumers
-            .iter()
-            .map(|x| ConsumerJson {
-                name: x.name.clone(),
-                inlet: x.inlet.0,
-                outlet: x.outlet.0,
-                heat_kw: x.demand.0 / 1e3,
-                dt_k: match x.control {
-                    ConsumerControl::TemperatureDrop(d) => Some(d.0),
-                    _ => None,
-                },
-                return_c: match x.control {
-                    ConsumerControl::ReturnTemperature(t) => Some(c(t)),
-                    _ => None,
-                },
-                mdot_kg_per_s: match x.control {
-                    ConsumerControl::MassFlow(m) => Some(m.0),
-                    _ => None,
-                },
-                min_supply_c: x.min_supply.map(c),
-                min_dp_bar: x.min_dp.map(|p| p.0 / PA_PER_BAR),
-                in_service: x.in_service,
-            })
-            .collect(),
+        ambient_c: net.ambient.celsius(),
+        junctions: net.junctions.iter().map(junction_json).collect(),
+        pipes: net.pipes.iter().map(pipe_json).collect(),
+        valves: net.valves.iter().map(valve_json).collect(),
+        pumps: net.pumps.iter().map(pump_json).collect(),
+        plants: net.plants.iter().map(plant_json).collect(),
+        feeds: net.feeds.iter().map(feed_json).collect(),
+        sinks: net.sinks.iter().map(sink_json).collect(),
+        sources: net.sources.iter().map(source_json).collect(),
+        consumers: net.consumers.iter().map(consumer_json).collect(),
+    }
+}
+
+fn junction_json(j: &Junction) -> JunctionJson {
+    JunctionJson { name: j.name.clone(), elevation_m: j.elevation.0 }
+}
+
+fn pipe_json(p: &Pipe) -> PipeJson {
+    PipeJson {
+        name: p.name.clone(),
+        from: p.from.0,
+        to: p.to.0,
+        length_m: p.length.0,
+        inner_diameter_mm: p.diameter.0 * 1e3,
+        roughness_mm: p.roughness.0 * 1e3,
+        heat_loss_w_per_mk: p.heat_loss.0,
+        ambient_c: p.ambient.map(Kelvin::celsius),
+        loss_coefficient: p.loss_coefficient,
+        in_service: p.in_service,
+    }
+}
+
+fn valve_json(v: &Valve) -> ValveJson {
+    ValveJson {
+        name: v.name.clone(),
+        from: v.from.0,
+        to: v.to.0,
+        diameter_mm: v.diameter.0 * 1e3,
+        loss_coefficient: v.loss_coefficient,
+        open: v.open,
+        in_service: v.in_service,
+    }
+}
+
+fn pump_json(p: &Pump) -> PumpJson {
+    PumpJson {
+        name: p.name.clone(),
+        from: p.from.0,
+        to: p.to.0,
+        lift_bar: [p.curve.a0 / PA_PER_BAR, p.curve.a1 / (PA_PER_BAR * H), p.curve.a2 / (PA_PER_BAR * H * H)],
+        in_service: p.in_service,
+    }
+}
+
+fn plant_json(p: &Plant) -> PlantJson {
+    PlantJson {
+        name: p.name.clone(),
+        inlet: p.inlet.0,
+        outlet: p.outlet.0,
+        supply_pressure_bar: p.supply_pressure.0 / PA_PER_BAR,
+        supply_c: p.supply_temperature.celsius(),
+        lift_bar: match p.control {
+            PlantControl::Lift(l) => Some(l.0 / PA_PER_BAR),
+            PlantControl::MassFlow(_) => None,
+        },
+        mdot_kg_per_s: match p.control {
+            PlantControl::MassFlow(m) => Some(m.0),
+            PlantControl::Lift(_) => None,
+        },
+        in_service: p.in_service,
+    }
+}
+
+fn feed_json(f: &Feed) -> FeedJson {
+    FeedJson {
+        name: f.name.clone(),
+        junction: f.junction.0,
+        pressure_bar: f.pressure.0 / PA_PER_BAR,
+        temperature_c: f.temperature.map(Kelvin::celsius),
+        in_service: f.in_service,
+    }
+}
+
+fn sink_json(s: &Sink) -> SinkJson {
+    SinkJson {
+        name: s.name.clone(),
+        junction: s.junction.0,
+        mdot_kg_per_s: s.mass_flow.0,
+        in_service: s.in_service,
+    }
+}
+
+fn source_json(s: &Source) -> SourceJson {
+    SourceJson {
+        name: s.name.clone(),
+        junction: s.junction.0,
+        mdot_kg_per_s: s.mass_flow.0,
+        temperature_c: s.temperature.map(Kelvin::celsius),
+        in_service: s.in_service,
+    }
+}
+
+fn consumer_json(x: &Consumer) -> ConsumerJson {
+    ConsumerJson {
+        name: x.name.clone(),
+        inlet: x.inlet.0,
+        outlet: x.outlet.0,
+        heat_kw: x.demand.0 / 1e3,
+        dt_k: match x.control {
+            ConsumerControl::TemperatureDrop(d) => Some(d.0),
+            _ => None,
+        },
+        return_c: match x.control {
+            ConsumerControl::ReturnTemperature(t) => Some(t.celsius()),
+            _ => None,
+        },
+        mdot_kg_per_s: match x.control {
+            ConsumerControl::MassFlow(m) => Some(m.0),
+            _ => None,
+        },
+        min_supply_c: x.min_supply.map(Kelvin::celsius),
+        min_dp_bar: x.min_dp.map(|p| p.0 / PA_PER_BAR),
+        in_service: x.in_service,
     }
 }

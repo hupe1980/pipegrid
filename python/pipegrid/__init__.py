@@ -1028,6 +1028,25 @@ class Network:
             )
         )
 
+    def count(self, table: str) -> int:
+        """Number of elements in an input table, including inactive elements."""
+        if table == "network":
+            raise ValueError("no table 'network', use an element table such as 'plants'")
+        return self._native.count(table)
+
+    def element(self, table: str, index: int | np.integer[Any]) -> dict[str, Any]:
+        """Read one input row in pipegrid JSON units without solving or exporting the network.
+
+        IDs start at zero. Editing the returned dictionary leaves the network unchanged.
+        """
+        if isinstance(index, bool) or not isinstance(index, int | np.integer):
+            raise TypeError("expected an integer element ID")
+        i = int(index)
+        count = self.count(table)
+        if not 0 <= i < count:
+            raise IndexError(f"{table} has {count} rows, no element at index {i}")
+        return cast(dict[str, Any], json.loads(self._native.element_json(table, i)))
+
     def to_json(self) -> str:
         """The network as pipegrid JSON."""
         return self._native.to_json()

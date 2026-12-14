@@ -45,7 +45,7 @@ method returns the new element's id, its row in the result table.
 | `source(junction)` | `mdot_kg_per_s` | `temperature_c` |
 | `consumer(inlet, outlet)` | `heat_kw`, one of `dt_k`, `return_c`, `mdot_kg_per_s` | `min_supply_c`, `min_dp_bar` |
 
-Every element also takes `name` and `in_service`. `solve()` takes `pressure_tolerance_pa`,
+All elements take `name`. All except junctions take `in_service`. `solve()` takes `pressure_tolerance_pa`,
 `temperature_tolerance_k`, `max_iterations` and `max_coupling_iterations`.
 
 ## Load and save
@@ -60,6 +60,18 @@ net.save("network.json")  # pipegrid JSON
 `load` takes only a path and `loads` only text, so a string from elsewhere is never opened
 as a file. Input above 256 MiB or 10 million elements raises `LimitError`; lower the limits
 with `max_bytes` and `max_elements` when the input comes from others.
+
+## How do I inspect an input before solving?
+
+Use a plural table name and a zero-based ID. Counts include inactive elements.
+Each call reads one base input, with defaults applied and units as in
+[pipegrid JSON](@/docs/model.md). Editing the dictionary leaves the network unchanged.
+
+```python
+for i in range(net.count("plants")):
+    plant = net.element("plants", i)
+    print(i, plant.get("name"), plant["supply_c"], plant["in_service"])
+```
 
 ## Results
 

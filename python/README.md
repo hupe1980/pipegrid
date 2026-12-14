@@ -33,11 +33,12 @@ print(net.solve().junctions["p_bar"][b])  # 2.9525 bar
 ### Check an existing heat schedule
 
 The [annual CSV example](https://hupe1980.github.io/pipegrid/docs/service/#check-a-year-from-csv)
-checks a pressure-lift plant (`--plant 0` by default). It prints the hours below
-target, limiting consumers and margins. Only a complete check with targets met exits 0.
+lists plant IDs with `--list-plants`. Choose a pressure-lift plant with `--plant`
+(default 0) to see hours below target, limiting consumers and margins.
 
 ```python
 net = pipegrid.load("network.json")  # heat network with a plant and consumers
+plant = net.element("plants", 0)  # input settings, before solving
 solution = net.solve()
 solution.pipes["dp_bar"]  # one pressure drop per pipe
 solution.consumers["dp_bar"].min()  # NumPy arrays, units in the column names

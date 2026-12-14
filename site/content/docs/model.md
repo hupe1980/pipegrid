@@ -94,7 +94,9 @@ In JSON and in the result tables the unit is part of the field name: `pressure_b
 - A consumer's `min_supply_c` and `min_dp_bar` are optional. Both the
   [supply temperature search](@/docs/supply-temperature.md) and the
   [fixed schedule check](@/docs/service.md) use them.
-- `Network::to_json` writes a network back; reading it gives the same network.
+- `Network::to_json` writes the whole network. Use
+  `net.element_json(Kind::Plant, 0)?` for one input object in Rust or
+  `net.element("plants", 0)` for a dictionary in Python.
 - Loading checks size limits first (`Limits`: 256 MiB and 10 million elements by default) and
   reports every problem of the network at once.
 
