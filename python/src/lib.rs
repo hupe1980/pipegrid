@@ -202,6 +202,7 @@ fn batch(
     scenarios: usize,
     profiles: Vec<RawProfile<'_>>,
     threads: Option<usize>,
+    independent: bool,
     max_scenarios: Option<u64>,
 ) -> PyResult<Batch> {
     let mut batch = Batch::new(scenarios);
@@ -219,6 +220,9 @@ fn batch(
         } else {
             batch.set(k, &field, &ids, values)
         };
+    }
+    if independent {
+        batch = batch.independent();
     }
     if let Some(n) = threads {
         batch = batch.threads(n);
@@ -367,11 +371,11 @@ mod _native {
             columns: Option<Selection>,
             max_scenarios: Option<u64>,
         ) -> PyResult<u64> {
-            let b = output(batch(&self.0, scenarios, profiles, None, max_scenarios)?, keep, columns)?;
+            let b = output(batch(&self.0, scenarios, profiles, None, false, max_scenarios)?, keep, columns)?;
             py.detach(|| self.0.batch_output_bytes(&b)).map_err(|e| to_py(py, &e))
         }
 
-        #[pyo3(signature=(scenarios,profiles,threads=None,max_scenarios=None,pressure_tolerance_pa=None,temperature_tolerance_k=None,max_iterations=None,max_coupling_iterations=None))]
+        #[pyo3(signature=(scenarios,profiles,threads=None,independent=false,max_scenarios=None,pressure_tolerance_pa=None,temperature_tolerance_k=None,max_iterations=None,max_coupling_iterations=None))]
         #[allow(clippy::too_many_arguments)]
         fn check_service(
             &self,
@@ -379,13 +383,14 @@ mod _native {
             scenarios: usize,
             profiles: Vec<RawProfile<'_>>,
             threads: Option<usize>,
+            independent: bool,
             max_scenarios: Option<u64>,
             pressure_tolerance_pa: Option<f64>,
             temperature_tolerance_k: Option<f64>,
             max_iterations: Option<u32>,
             max_coupling_iterations: Option<u32>,
         ) -> PyResult<ServiceReport> {
-            let b = batch(&self.0, scenarios, profiles, threads, max_scenarios)?;
+            let b = batch(&self.0, scenarios, profiles, threads, independent, max_scenarios)?;
             let o = options(
                 pressure_tolerance_pa,
                 temperature_tolerance_k,
@@ -397,7 +402,7 @@ mod _native {
 
         /// Solve `scenarios` variants of the network. A profile is (kind, field, ids or `None`
         /// for every element, shared flag, scenario-major little-endian f64 values).
-        #[pyo3(signature = (scenarios, profiles, keep=None, columns=None, max_output_bytes=None, threads=None, max_scenarios=None, pressure_tolerance_pa=None, temperature_tolerance_k=None, max_iterations=None, max_coupling_iterations=None))]
+        #[pyo3(signature = (scenarios, profiles, keep=None, columns=None, max_output_bytes=None, threads=None, independent=false, max_scenarios=None, pressure_tolerance_pa=None, temperature_tolerance_k=None, max_iterations=None, max_coupling_iterations=None))]
         #[allow(clippy::too_many_arguments)]
         fn solve_batch(
             &self,
@@ -408,14 +413,18 @@ mod _native {
             columns: Option<Selection>,
             max_output_bytes: Option<u64>,
             threads: Option<usize>,
+            independent: bool,
             max_scenarios: Option<u64>,
             pressure_tolerance_pa: Option<f64>,
             temperature_tolerance_k: Option<f64>,
             max_iterations: Option<u32>,
             max_coupling_iterations: Option<u32>,
         ) -> PyResult<BatchSolution> {
-            let mut batch =
-                output(batch(&self.0, scenarios, profiles, threads, max_scenarios)?, keep, columns)?;
+            let mut batch = output(
+                batch(&self.0, scenarios, profiles, threads, independent, max_scenarios)?,
+                keep,
+                columns,
+            )?;
             if let Some(limit) = max_output_bytes {
                 batch = batch.max_output_bytes(limit);
             }
@@ -430,7 +439,7 @@ mod _native {
         }
 
         /// The lowest supply temperature of every scenario between `floor_c` and `ceiling_c`.
-        #[pyo3(signature = (scenarios, profiles, floor_c, ceiling_c, tolerance_k=None, plants=None, threads=None, max_scenarios=None, pressure_tolerance_pa=None, temperature_tolerance_k=None, max_iterations=None, max_coupling_iterations=None))]
+        #[pyo3(signature = (scenarios, profiles, floor_c, ceiling_c, tolerance_k=None, plants=None, threads=None, independent=false, max_scenarios=None, pressure_tolerance_pa=None, temperature_tolerance_k=None, max_iterations=None, max_coupling_iterations=None))]
         #[allow(clippy::too_many_arguments)]
         fn lowest_supply(
             &self,
@@ -442,13 +451,14 @@ mod _native {
             tolerance_k: Option<f64>,
             plants: Option<Vec<usize>>,
             threads: Option<usize>,
+            independent: bool,
             max_scenarios: Option<u64>,
             pressure_tolerance_pa: Option<f64>,
             temperature_tolerance_k: Option<f64>,
             max_iterations: Option<u32>,
             max_coupling_iterations: Option<u32>,
         ) -> PyResult<SupplyCurve> {
-            let batch = batch(&self.0, scenarios, profiles, threads, max_scenarios)?;
+            let batch = batch(&self.0, scenarios, profiles, threads, independent, max_scenarios)?;
             let mut search = SupplySearch::new(celsius(floor_c), celsius(ceiling_c));
             if let Some(t) = tolerance_k {
                 search = search.tolerance(KelvinDelta(t));

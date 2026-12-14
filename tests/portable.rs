@@ -97,3 +97,21 @@ fn projected_service_and_replay() {
     assert_eq!(inlet.to_bits(), w.actual.celsius().to_bits());
     check("service", &[inlet, w.margin.0], 0xb542_d7f8_99c1_47fc);
 }
+
+#[test]
+fn independent_gas_replay() {
+    let net = pandapipes(include_str!("data/oracle/schutterwald_gas.json"));
+    let options = Options::default();
+    let cases = Batch::new(2).independent().columns(&[(Kind::Junction, "p_bar")]);
+    let batch = net.solve_batch(&cases, &options).unwrap();
+    let standalone = net.solve().unwrap();
+    assert!(
+        values(&batch.solution(1).unwrap())
+            .into_iter()
+            .map(f64::to_bits)
+            .eq(values(&standalone).into_iter().map(f64::to_bits))
+    );
+    let p = batch.table(Kind::Junction).unwrap().column("p_bar").unwrap();
+    let (a, b) = p.split_at(p.len() / 2);
+    assert!(a.iter().zip(b).all(|(x, y)| x.to_bits() == y.to_bits()));
+}

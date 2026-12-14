@@ -67,9 +67,10 @@ if not curve.failed:
     print(curve.supply_c.max())  # peak required supply in °C
 ```
 
-Use a vector for a shared schedule or a matrix for per-consumer demand. Pass
-`id` as a vector of non-negative integers. For full tables, `year.solution(k)`
-replays up to 64 scenarios.
+Use a vector for shared demand or a matrix for individual consumers. Pass
+`id` as a vector of non-negative integers. For design alternatives, use
+`net.solve_batch(profiles, independent=True)`. Each case then starts and
+replays on its own. Time series reuse previous results by default.
 
 ### Methane distribution
 

@@ -82,6 +82,10 @@ allocating repeated columns. For individual inputs use a scenario-by-element
 matrix. Supply `id` as a vector of non-negative integers. The scenario limit is
 checked before packing the values for Rust.
 
+For unordered cases, pass `independent=True` to `solve_batch`, `check_service`
+or `lowest_supply`. The [batch guide](@/docs/time-series.md#should-i-use-independent-scenarios)
+explains how starting points affect meshed networks.
+
 Use `net.batch_output_bytes(profiles, columns={"junctions": ["p_bar"]})` to forecast
 retained numeric bytes and pass the same selection to `solve_batch`.
 

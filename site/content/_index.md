@@ -57,7 +57,7 @@ link = "@/docs/supply-temperature.md"
 
 [[extra.features]]
 title = "Run a year of scenarios"
-text = "Share demand profiles, estimate output size and keep only the columns you need."
+text = "Run hourly profiles or independent design cases. Estimate output size and keep selected columns."
 link = "@/docs/time-series.md"
 
 [[extra.features]]

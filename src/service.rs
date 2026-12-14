@@ -164,7 +164,7 @@ fn coverage(hours: &[Result<Service, Error>], margin: impl Fn(&Service) -> Optio
 
 impl crate::Network {
     /// Check consumer requirements over a batch without retaining full tables.
-    /// Each scenario runs once with the same warm starts as [`Self::solve_batch`].
+    /// Each scenario runs once with the same initialization policy as [`Self::solve_batch`].
     ///
     /// # Errors
     /// Invalid profiles, scenario limits, explicit table selection or gas networks.

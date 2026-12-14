@@ -14,11 +14,11 @@
 //! half a tolerance above, and when served, one tolerance below: the answer is a solve that
 //! serves every station next to a solve one tolerance lower that does not (or the floor).
 //! A trial at which a station cannot work (its return above its supply) does not serve it.
-//! Each scenario tries the previous one's answer first, and closes there when it can.
+//! In a time series, the previous answer can accelerate the next search.
 //!
 //! Each scenario is a steady state: the curve is a planning bound, not a setpoint schedule
-//! (transport delays and storage are not modelled). Scenarios run in the batch's fixed blocks,
-//! warm-started one from the other, so results do not depend on the thread count.
+//! (transport delays and storage are not modelled). The default reuses starts within a block. [`Batch::independent`] starts each
+//! search without the preceding answer or flow state.
 #![deny(clippy::indexing_slicing)]
 
 use crate::batch::Batch;
@@ -195,6 +195,7 @@ pub struct SupplyCurve {
     batch: Batch,
     search: SupplySearch,
     options: Options,
+    fields: Vec<crate::batch::Field>,
     points: Vec<Result<SupplyPoint, Error>>,
 }
 
@@ -247,16 +248,16 @@ impl SupplyCurve {
         &self.search
     }
 
-    /// Replay the search through scenario `k` in its block and return the served trial with every table.
+    /// Return every table for the served trial. Replay the block through `k` or just
+    /// the requested search for independent scenarios.
     ///
     /// # Errors
     /// The scenario's error; [`Error::Unsupported`] for `k` out of range.
     pub fn solution(&self, k: usize) -> Result<Solution, Error> {
-        let first = crate::batch::replay_start(&self.points, k)?;
-        let fields = self.batch.check(&self.network)?;
+        let first = self.batch.replay_start(&self.points, k)?;
         let (mut start, mut hint, mut answer) = (None, None, None);
         for i in first..=k {
-            let net = self.batch.apply(&self.network, &fields, i);
+            let net = self.batch.apply(&self.network, &self.fields, i);
             let mut hour = Hour::new(&net, &self.search, &self.options, &mut start, hint);
             if i == k {
                 hour.capture = self.supply(k).map(|t| (t, &mut answer));
@@ -288,16 +289,18 @@ impl Network {
         }
         let fields = batch.check(self)?;
         search.check(self)?;
-        let points = crate::batch::run_blocks(batch.len(), batch.threads, |first, end| {
+        let points = crate::batch::run_blocks(batch, |first, end| {
             let (mut start, mut hint): (Option<Start>, Option<f64>) = (None, None);
             (first..end)
                 .map(|k| {
                     let net = batch.apply(self, &fields, k);
                     let result = crate::validate::validate(&net)
                         .and_then(|()| Hour::new(&net, search, options, &mut start, hint).search());
-                    hint = result.as_ref().ok().map(|p| p.supply.0);
-                    if result.is_err() {
+                    if batch.independent || result.is_err() {
                         start = None;
+                        hint = None;
+                    } else {
+                        hint = result.as_ref().ok().map(|p| p.supply.0);
                     }
                     result
                 })
@@ -311,6 +314,7 @@ impl Network {
             batch: batch.clone(),
             search: search.clone(),
             options: *options,
+            fields,
             points,
         })
     }

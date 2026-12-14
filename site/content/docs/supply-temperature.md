@@ -90,9 +90,9 @@ Python builder, `.min_supply()` and `.min_dp()` in Rust. Profiles can set them p
   not a setpoint schedule. The travel time of water and heat stored in pipes are outside
   the [scope](@/docs/scope.md).
 
-## Speed
+## Comparing alternatives
 
-A search takes about two solves per hour: each hour starts from the answer of the hour
-before. A year of hours of the 488-junction Schutterwald heat network takes 1 s on 14
-cores, and the results do not depend on the number of threads.
-[Methods](@/docs/methods.md#supply-temperature) has the algorithm.
+By default, neighbouring hours can share a starting point and the previous
+temperature estimate. For unrelated cases, pass `independent=True` in Python
+or call `Batch::independent()` in Rust. Each search starts fresh and can still
+reuse intermediate solutions within that search. See [batch modes](@/docs/time-series.md#should-i-use-independent-scenarios).

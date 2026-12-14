@@ -92,13 +92,16 @@ For fixed flows, temperatures follow from one sparse linear system:
 
 ## Batches
 
-A [batch](@/docs/time-series.md) solves the scenarios in fixed blocks of 64, spread over the
+By default, a [batch](@/docs/time-series.md) solves the scenarios in fixed blocks of 64, spread over the
 cores. The first scenario of a block starts cold; each further one starts from the flows
 and temperatures of the scenario before (a warm start, as in extended-period simulation;
 Rossman 2000, ch. 12) when the same branches are active, and reuses the scenario before's
 matrix structure and ordering when it is built from the same inputs. A warm start that
 fails is retried cold; after a failed scenario the next starts cold. The blocks fix where
 every scenario starts, so the results do not depend on the number of threads, bit for bit.
+
+Independent scenarios start cold and omit the previous search hint. Their work
+can be divided into smaller blocks without changing numerical results.
 
 ## Supply temperature
 

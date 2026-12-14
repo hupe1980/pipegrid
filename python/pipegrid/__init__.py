@@ -394,7 +394,7 @@ class BatchSolution:
         return self.table("consumers")
 
     def solution(self, k: int) -> Solution:
-        """Replay up to 64 scenarios to return all tables at ``k`` with the original start."""
+        """Replay one independent case or up to 64 time steps to return all tables at ``k``."""
         return Solution(self._native.solution(k))
 
     def __repr__(self) -> str:
@@ -507,7 +507,7 @@ class SupplyCurve:
         return dict(self._native.errors())
 
     def solution(self, k: int) -> Solution:
-        """Replay up to 64 searches to return every table at the served trial for ``k``."""
+        """Replay one independent search or up to 64 time steps for the served trial at ``k``."""
         return Solution(self._native.solution(k))
 
     def to_pandas(self) -> pandas.DataFrame:
@@ -839,6 +839,7 @@ class Network:
         *,
         scenarios: int | None = None,
         threads: int | None = None,
+        independent: bool = False,
         max_scenarios: int | None = None,
         pressure_tolerance_pa: float | None = None,
         temperature_tolerance_k: float | None = None,
@@ -846,6 +847,7 @@ class Network:
         max_coupling_iterations: int | None = None,
     ) -> ServiceReport:
         """Check heat and differential-pressure requirements at the given settings.
+        Use ``independent=True`` when comparing unrelated schedules or design cases.
         Without profiles the default is one scenario. The status is incomplete if
         any solve fails, otherwise violated, met or unconstrained.
         """
@@ -857,6 +859,7 @@ class Network:
                 n,
                 raw,
                 threads,
+                independent,
                 max_scenarios,
                 pressure_tolerance_pa,
                 temperature_tolerance_k,
@@ -874,6 +877,7 @@ class Network:
         columns: Mapping[str, Sequence[str]] | None = None,
         max_output_bytes: int | None = None,
         threads: int | None = None,
+        independent: bool = False,
         max_scenarios: int | None = None,
         pressure_tolerance_pa: float | None = None,
         temperature_tolerance_k: float | None = None,
@@ -888,7 +892,9 @@ class Network:
         with a vector of non-negative integers (default: all, in order).
         ``NaN`` keeps the network's value; ``in_service`` and ``open`` take 0 and 1.
         ``scenarios`` is needed only without profiles. ``keep`` names the tables to return
-        (default: all but junctions and pipes); ``threads`` defaults to every core. A failed
+        (default: all but junctions and pipes). ``threads`` limits workers up to the
+        available parallelism. ``independent=True`` starts each case from scratch
+        so reordering alternatives preserves their individual results. A failed
         scenario does not stop the others: see :attr:`BatchSolution.errors`.
         Use ``columns={"junctions": ["p_bar"]}`` instead of ``keep`` to select columns.
         ``max_output_bytes`` limits the retained numeric table payload only.
@@ -918,6 +924,7 @@ class Network:
                 _selection(columns),
                 max_output_bytes,
                 threads,
+                independent,
                 max_scenarios,
                 pressure_tolerance_pa,
                 temperature_tolerance_k,
@@ -936,6 +943,7 @@ class Network:
         plants: Sequence[int] | None = None,
         scenarios: int | None = None,
         threads: int | None = None,
+        independent: bool = False,
         max_scenarios: int | None = None,
         pressure_tolerance_pa: float | None = None,
         temperature_tolerance_k: float | None = None,
@@ -947,6 +955,8 @@ class Network:
 
         The searched plants (``plants``, default all) use one common temperature between
         ``floor_c`` and ``ceiling_c``. The search tolerance defaults to 0.01 K.
+        Set ``independent=True`` to start each search without the preceding answer.
+        Trials within that search still share solver state.
         The minimum assumes that raising supply preserves service. See
         :meth:`solve_batch` for profiles and :attr:`SupplyCurve.errors` for failed hours.
 
@@ -974,6 +984,7 @@ class Network:
                 tolerance_k,
                 _indices(plants, "plants"),
                 threads,
+                independent,
                 max_scenarios,
                 pressure_tolerance_pa,
                 temperature_tolerance_k,

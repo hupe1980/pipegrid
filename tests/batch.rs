@@ -378,3 +378,32 @@ fn return_control_confirms_the_temperature_on_a_mesh() {
     let reference = temperatures(Options { temperature_tolerance: k(1e-8), ..default });
     assert!((temperatures(default) - reference).abs() <= default.temperature_tolerance.0);
 }
+
+#[test]
+fn independent_cases_match_standalone_solves() {
+    let mut net = ring();
+    net.fluid = Fluid::constant(988.0, 0.00055, 4180.0);
+    net.consumers[1].min_supply = Some(celsius(78.4));
+    let options = Options::default();
+    let mut values = vec![100.0; BLOCK + 2];
+    values[1] = f64::NAN;
+    values[BLOCK] = -1.;
+    let series = Batch::new(values.len()).broadcast(Kind::Consumer, "heat_kw", &[2, 0], values);
+    let warm = net.check_service(&series, &options).unwrap();
+    assert!(warm.hours[1].as_ref().unwrap().temperature.worst.unwrap().margin.0 < 0.);
+    let cases = series.independent();
+    let report = net.check_service(&cases, &options).unwrap();
+    assert!(report.hours[1].as_ref().unwrap().temperature.worst.unwrap().margin.0 > 0.);
+    let cases = cases.keep(&[Kind::Junction, Kind::Pipe, Kind::Consumer, Kind::Plant]);
+    let one = net.solve_batch(&cases.clone().threads(1), &options).unwrap();
+    let many = net.solve_batch(&cases.clone().threads(8), &options).unwrap();
+    assert_eq!(columns(&one), columns(&many));
+    for k in [0, 1, BLOCK - 1, BLOCK + 1] {
+        assert_matches_single(&net, &cases, &many, k, true);
+        let cold = cases.network(&net, k).unwrap().solve().unwrap();
+        assert_eq!(report.hours[k], cold.service());
+        assert_eq!(many.solution(k).unwrap().summary(), cold.summary());
+    }
+    assert_eq!(many.solution(BLOCK).unwrap_err(), many.error(BLOCK).unwrap().clone());
+    assert!(many.solution(cases.len()).is_err());
+}

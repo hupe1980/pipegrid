@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Compare alternatives with `Batch::independent()` in Rust or `independent=True`
+  in Python. Batch solves, service checks and supply searches can start each case
+  separately. Full replay of an independent case runs only that case.
+- Cap worker requests at available parallelism. Short independent batches can run
+  across several cores. Replay reuses the validated profile fields.
+
 ## 0.4.0 (2026-12-14)
 
 ### Breaking changes

@@ -383,3 +383,15 @@ fn indexed_failure_and_narrow_interval() {
     let narrow = SupplySearch::new(celsius(80.), celsius(80.001));
     assert_eq!(run(&net, &Batch::new(1), &narrow).supply(0), Some(celsius(80.)));
 }
+
+#[test]
+fn independent_search_has_no_previous_hint() {
+    let net = line([55., 60., 65.]);
+    let cases = hours(66).independent().threads(4);
+    let curve = run(&net, &cases, &search());
+    for k in [0, 1, 21, 63, 64, 65] {
+        let single = run(&cases.network(&net, k).unwrap(), &Batch::new(1), &search());
+        assert_eq!(curve.point(k), single.point(0));
+        assert_eq!(curve.solution(k).unwrap().summary(), single.solution(0).unwrap().summary());
+    }
+}

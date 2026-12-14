@@ -4,7 +4,7 @@
 //! A [`Batch`] holds profiles: one field of pipegrid JSON (`heat_kw`, `supply_c`,
 //! `in_service`, …) for a list of elements, a shared or per-element value per scenario, `NaN` keeping
 //! the network's value. Every scenario is the network with its values applied, validated and
-//! solved like [`Network::solve_with`]. Scenarios run in fixed blocks of [`BLOCK`]: the first
+//! solved like [`Network::solve_with`]. By default, scenarios run in fixed blocks of [`BLOCK`]: the first
 //! of a block starts cold, the others from the flows and temperatures of the scenario before
 //! them when the same branches are active, as extended-period simulation starts each period
 //! from the previous solution (Rossman, L.A. (2000), EPANET 2 Users Manual,
@@ -59,7 +59,8 @@ pub struct Batch {
     keep: Option<Vec<Kind>>,
     columns: Option<Vec<(Kind, String)>>,
     max_output_bytes: Option<u64>,
-    pub(crate) threads: Option<usize>,
+    threads: Option<usize>,
+    pub(crate) independent: bool,
     limits: Limits,
 }
 
@@ -75,6 +76,7 @@ impl Batch {
             columns: None,
             max_output_bytes: None,
             threads: None,
+            independent: false,
             limits: Limits::default(),
         }
     }
@@ -134,7 +136,18 @@ impl Batch {
         self.keep.is_some() || self.columns.is_some()
     }
 
-    /// The number of threads (0: every available core). Results do not depend on it.
+    /// Start every scenario as if it were the only case. Use this for unordered
+    /// design alternatives. Service checks and supply searches follow the same
+    /// policy. Trials within one supply search can still reuse prior trials.
+    /// Full replay runs only the requested scenario.
+    #[must_use]
+    pub fn independent(mut self) -> Batch {
+        self.independent = true;
+        self
+    }
+
+    /// Maximum worker count, including the caller. Zero uses all available
+    /// parallelism. The runtime caps larger requests at that estimate.
     #[must_use]
     pub fn threads(mut self, threads: usize) -> Batch {
         self.threads = (threads > 0).then_some(threads);
@@ -513,6 +526,7 @@ pub struct BatchSolution {
     network: Network,
     batch: Batch,
     options: Options,
+    fields: Vec<Field>,
     outcomes: Vec<Result<Scenario, Error>>,
     tables: Vec<BatchTable>,
 }
@@ -572,20 +586,19 @@ impl BatchSolution {
         &self.tables
     }
 
-    /// Replay through scenario `k` with every table, starting at its block boundary
-    /// or after the last failure. This preserves the original warm starts.
+    /// Return all tables for scenario `k`. Independent cases replay alone.
+    /// Time series replay from the block boundary or after the last failure.
     ///
     /// # Errors
     /// The scenario's own error; [`Error::Unsupported`] for `k` out of range.
     pub fn solution(&self, k: usize) -> Result<crate::Solution, Error> {
-        let first = replay_start(&self.outcomes, k)?;
-        let fields = self.batch.check(&self.network)?;
+        let first = self.batch.replay_start(&self.outcomes, k)?;
         let mut start = None;
         for i in first..k {
-            let net = self.batch.apply(&self.network, &fields, i);
+            let net = self.batch.apply(&self.network, &self.fields, i);
             solve_step(&net, &self.options, &mut start)?;
         }
-        let net = self.batch.apply(&self.network, &fields, k);
+        let net = self.batch.apply(&self.network, &self.fields, k);
         solve_step(&net, &self.options, &mut start)
     }
 
@@ -596,18 +609,28 @@ impl BatchSolution {
     }
 }
 
-/// Only successful predecessors in this block can affect the requested solve.
-pub(crate) fn replay_start<T>(results: &[Result<T, Error>], k: usize) -> Result<usize, Error> {
-    results
-        .get(k)
-        .ok_or_else(|| Error::Unsupported { what: format!("scenario {k} of {}", results.len()) })?
-        .as_ref()
-        .map_err(Clone::clone)?;
-    let mut first = k;
-    while first % BLOCK != 0 && results.get(first - 1).is_some_and(Result::is_ok) {
-        first -= 1;
+impl Batch {
+    /// Only successful predecessors in this block can affect the requested solve.
+    pub(crate) fn replay_start<T>(&self, results: &[Result<T, Error>], k: usize) -> Result<usize, Error> {
+        results
+            .get(k)
+            .ok_or_else(|| Error::Unsupported { what: format!("scenario {k} of {}", results.len()) })?
+            .as_ref()
+            .map_err(Clone::clone)?;
+        let mut first = k;
+        while !self.independent && first % BLOCK != 0 && results.get(first - 1).is_some_and(Result::is_ok) {
+            first -= 1;
+        }
+        Ok(first)
     }
-    Ok(first)
+
+    // Time-series boundaries determine starts. Independent cases may be split
+    // into shorter runs to distribute small studies across available workers.
+    fn work_layout(&self, available: usize) -> (usize, usize) {
+        let workers = self.threads.unwrap_or(available).min(available).max(1);
+        let width = if self.independent { self.len().div_ceil(workers).clamp(1, BLOCK) } else { BLOCK };
+        (width, workers.min(self.len().div_ceil(width)))
+    }
 }
 
 fn solve_step(net: &Network, options: &Options, start: &mut Option<Start>) -> Result<crate::Solution, Error> {
@@ -780,7 +803,14 @@ impl Network {
             .into_iter()
             .map(|(_, _, slot)| slot.into_inner().unwrap_or_else(PoisonError::into_inner))
             .collect();
-        Ok(BatchSolution { network: self.clone(), batch: batch.clone(), options: *options, outcomes, tables })
+        Ok(BatchSolution {
+            network: self.clone(),
+            batch: batch.clone(),
+            options: *options,
+            fields,
+            outcomes,
+            tables,
+        })
     }
 
     pub(crate) fn map_batch<T: Send>(
@@ -792,12 +822,16 @@ impl Network {
     ) -> Result<Vec<Result<T, Error>>, Error> {
         let mut outcomes = Vec::new();
         outcomes.try_reserve_exact(batch.len()).map_err(|_| too_large())?;
-        for block in run_blocks(batch.len(), batch.threads, |first, end| {
+        for block in run_blocks(batch, |first, end| {
             let mut start: Option<Start> = None;
             (first..end)
                 .map(|k| {
                     let net = batch.apply(self, fields, k);
-                    let solution = solve_step(&net, options, &mut start)?;
+                    let solution = if batch.independent {
+                        net.solve_with(options)?
+                    } else {
+                        solve_step(&net, options, &mut start)?
+                    };
                     read(k, &solution)
                 })
                 .collect::<Vec<_>>()
@@ -808,15 +842,13 @@ impl Network {
     }
 }
 
-/// Run `run(first, end)` on fixed blocks of [`BLOCK`] of `n` scenarios over `threads` (default:
-/// every core) and return the blocks' results in order: what a block computes never depends on
-/// the thread count. A thread that cannot be started leaves its blocks to the others.
-pub(crate) fn run_blocks<T: Send>(
-    n: usize,
-    threads: Option<usize>,
-    run: impl Fn(usize, usize) -> T + Sync,
-) -> Vec<T> {
-    let blocks = n.div_ceil(BLOCK);
+/// Execute blocks in parallel and collect them in input order. If a worker
+/// cannot start, the remaining workers still consume all blocks.
+pub(crate) fn run_blocks<T: Send>(batch: &Batch, run: impl Fn(usize, usize) -> T + Sync) -> Vec<T> {
+    let n = batch.len();
+    let available = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+    let (width, threads) = batch.work_layout(available);
+    let blocks = n.div_ceil(width);
     let results: Mutex<Vec<Option<T>>> = Mutex::new((0..blocks).map(|_| None).collect());
     let next = AtomicUsize::new(0);
     let worker = || {
@@ -825,15 +857,13 @@ pub(crate) fn run_blocks<T: Send>(
             if b >= blocks {
                 break;
             }
-            let block = run(b * BLOCK, ((b + 1) * BLOCK).min(n));
+            let first = b * width;
+            let block = run(first, first.saturating_add(width).min(n));
             if let Some(slot) = results.lock().unwrap_or_else(PoisonError::into_inner).get_mut(b) {
                 *slot = Some(block);
             }
         }
     };
-    let threads = threads
-        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, std::num::NonZero::get))
-        .min(blocks);
     if threads > 1 {
         std::thread::scope(|scope| {
             for _ in 1..threads {
@@ -852,6 +882,22 @@ pub(crate) fn run_blocks<T: Send>(
 mod tests {
     use super::*;
     use crate::prelude::*;
+
+    #[test]
+    fn bounded_workers_and_replay() -> Result<(), Error> {
+        let cases = Batch::new(65).threads(usize::MAX);
+        assert_eq!(cases.work_layout(8), (BLOCK, 2));
+        let outcomes = vec![Ok(()); 65];
+        assert_eq!(cases.replay_start(&outcomes, 63)?, 0);
+        let cases = cases.independent();
+        assert_eq!(cases.work_layout(8), (9, 8));
+        assert_eq!(cases.replay_start(&outcomes, 63)?, 63);
+        assert_eq!(cases.replay_start(&outcomes, 64)?, 64);
+        assert_eq!(Batch::new(0).independent().work_layout(8), (1, 0));
+        assert_eq!(Batch::new(1).independent().work_layout(8), (1, 1));
+        assert_eq!(Batch::new(4).independent().threads(2).work_layout(8), (2, 2));
+        Ok(())
+    }
 
     #[test]
     fn slow_first_block_keeps_only_worker_local_readings() -> Result<(), Error> {

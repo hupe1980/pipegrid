@@ -34,6 +34,8 @@ if h is not None:
 ```
 
 With no arguments, `net.check_service()` checks the current settings once.
+When comparing unordered alternatives, use `net.check_service(profiles, independent=True)`
+or Rust `Batch::independent()` to start each scenario separately.
 Both groups are read-only tables. Each row describes one scenario.
 
 | Field | Temperature | Differential pressure |

@@ -135,13 +135,30 @@ the error a single solve of that scenario raises; its rows are `NaN`, its summar
 `failed()` counts them. More than a million scenarios is a `LimitError`
 (`Limits::scenarios`, Python `max_scenarios`).
 
-## Speed and reproducibility
+## Should I use independent scenarios?
 
-Each block of 64 scenarios starts cold. Later scenarios reuse compatible flows,
-temperatures and matrix structure. A failed solve resets the next start. Thread
-count does not change results. On a mesh, the starting point can affect which converged flow pattern
-the solver finds. For example, a small cross-flow can persist after loads become
-symmetric. Both `year.solution(k)` and `curve.solution(k)` reproduce the original
-starts from the block boundary or the latest failure, whichever is later. Allow
-up to 64 scenarios or searches per call. Keep selected columns for repeated access. [Methods](@/docs/methods.md#batches) has the
-details.
+Use the default for a time series. Use `Batch::new(n).independent()` in Rust or
+`independent=True` in Python to compare unordered alternatives. The choice applies
+to `solve_batch`, `check_service` and `lowest_supply`.
+
+| Behaviour | Time series | Independent cases |
+|---|---|---|
+| Initial state | Previous successful row within a 64-row block when compatible | Same as a standalone calculation |
+| Full replay with `solution(k)` | Up to 64 rows | One row |
+| Supply search | May try the previous answer first | Starts a new search for every row |
+
+On a mesh, equal loads can sustain different flow patterns depending on the
+starting point. Independent starts make each result reproducible after reordering.
+They do not prove the solution is unique. Ties in a study still select the first
+matching row.
+
+```python
+variants = {"consumers": {"id": [0], "heat_kw": [100, 150, 200]}}
+cases = net.solve_batch(variants, independent=True, columns={"junctions": ["p_bar"]})
+if not cases.failed:
+    print(cases.junctions["p_bar"].min(axis=1))
+```
+
+Thread count does not affect the results. `threads` caps the number of workers,
+including the caller, at the available parallelism. For repeated lookups, keep
+the relevant columns. See [solver methods](@/docs/methods.md#batches).
