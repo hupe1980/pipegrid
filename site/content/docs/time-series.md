@@ -93,6 +93,11 @@ nonnumeric fields fail validation. An over-budget request fails before the first
 The limit includes only retained numeric columns. Reserve additional space for the network,
 profiles, summaries, errors, worker scratch space and Python copies.
 
+In Python, listing column names copies no values. Reading `year.junctions["p_bar"]`
+copies and caches the full pressure array. For one hour, `year.junctions.scenario(k)`
+copies just that hour across the selected columns. Keeping a `BatchTable` alive
+retains the native batch. An extracted array or single hour can outlive it.
+
 For fixed schedules, [check service](@/docs/service.md) computes the worst margins without
 keeping every station's readings.
 

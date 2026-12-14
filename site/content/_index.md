@@ -72,7 +72,7 @@ link = "@/docs/pandapipes.md"
 
 [[extra.features]]
 title = "Use Python and NumPy"
-text = "Build a network, solve it and read arrays or convert results to pandas or Polars."
+text = "Read a single hour or a full column in NumPy. Export tables to pandas or Polars."
 link = "@/docs/python.md"
 
 [[extra.faq]]

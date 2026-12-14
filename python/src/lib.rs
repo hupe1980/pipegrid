@@ -13,7 +13,7 @@ use pipegrid::{
     Network as RsNetwork, Options, PlantId, SetBy, Solution as RsSolution, Summary,
     SupplyCurve as RsSupplyCurve, SupplySearch, Values,
 };
-use pyo3::exceptions::PyValueError;
+use pyo3::exceptions::{PyIndexError, PyKeyError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 
@@ -617,21 +617,37 @@ mod _native {
             self.0.tables().iter().map(|t| t.name).collect()
         }
 
-        /// A kept table as (rows, [(column, bytes)]), each column scenario-major; `None` if
-        /// the table was not kept.
-        #[allow(clippy::type_complexity)]
-        fn table<'py>(
+        /// Schema only. Numeric data crosses the boundary on demand.
+        fn table(&self, name: &str) -> PyResult<Option<(usize, Vec<&'static str>)>> {
+            Ok(self.0.table(table_kind(name)?).map(|t| (t.rows, t.columns.iter().map(|c| c.name).collect())))
+        }
+
+        /// One scenario-major column or a single contiguous row of it.
+        fn column<'py>(
             &self,
             py: Python<'py>,
             name: &str,
-        ) -> PyResult<Option<(usize, Vec<(&'static str, Bound<'py, PyBytes>)>)>> {
-            let k = table_kind(name)?;
-            Ok(self.0.table(k).map(|t| {
-                (
-                    t.rows,
-                    t.columns.iter().map(|c| (c.name, f64_bytes(py, c.values.iter().copied()))).collect(),
-                )
-            }))
+            field: &str,
+            scenario: Option<usize>,
+        ) -> PyResult<Bound<'py, PyBytes>> {
+            let table =
+                self.0.table(table_kind(name)?).ok_or_else(|| PyKeyError::new_err(name.to_owned()))?;
+            let mut values = table.column(field).ok_or_else(|| PyKeyError::new_err(field.to_owned()))?;
+            if let Some(k) = scenario {
+                if k >= table.scenarios {
+                    return Err(PyIndexError::new_err("scenario out of range"));
+                }
+                let start = k * table.rows;
+                values = values
+                    .get(start..start + table.rows)
+                    .ok_or_else(|| PyIndexError::new_err("scenario out of range"))?;
+            }
+            PyBytes::new_with(py, std::mem::size_of_val(values), |buf| {
+                for (dst, value) in buf.chunks_exact_mut(8).zip(values) {
+                    dst.copy_from_slice(&value.to_le_bytes());
+                }
+                Ok(())
+            })
         }
 
         /// Replay through scenario `k` with every table.

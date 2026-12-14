@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Python batch tables copy each requested column once. `scenario(k)` copies only
+  that scenario, even when the table spans a full year.
+
 - Compare alternatives with `Batch::independent()` in Rust or `independent=True`
   in Python. Batch solves, service checks and supply searches can start each case
   separately. Full replay of an independent case runs only that case.

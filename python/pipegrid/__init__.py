@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import json
 import math
+import operator
 import os
 from collections.abc import Iterator, Mapping, Sequence
 from typing import TYPE_CHECKING, Any, TypedDict, cast
@@ -249,7 +250,8 @@ class Solution:
 
 class BatchTable(Mapping[str, "npt.NDArray[np.float64]"]):
     """The numeric columns of one table over a batch: read-only arrays of shape
-    ``(scenarios, rows)``, ``NaN`` where a scenario failed or a value does not exist."""
+    ``(scenarios, rows)``, ``NaN`` where a scenario failed or a value does not exist.
+    Tables from a batch retain its native results and cache each column on first access."""
 
     def __init__(
         self, scenarios: int, rows: int, columns: dict[str, npt.NDArray[np.float64]]
@@ -257,16 +259,39 @@ class BatchTable(Mapping[str, "npt.NDArray[np.float64]"]):
         self._scenarios = scenarios
         self._rows = rows
         self._columns = columns
+        self._names = tuple(columns)
+        self._source: tuple[_native.BatchSolution, str] | None = None
+
+    @classmethod
+    def _from_batch(
+        cls, batch: _native.BatchSolution, name: str, rows: int, names: list[str]
+    ) -> BatchTable:
+        table = cls(len(batch), rows, {})
+        table._names = tuple(names)
+        table._source = (batch, name)
+        return table
+
+    def _read(self, name: str, k: int | None) -> npt.NDArray[np.float64]:
+        assert self._source is not None
+        batch, table = self._source
+        return np.frombuffer(batch.column(table, name, k), dtype="<f8")
 
     def __getitem__(self, name: str) -> npt.NDArray[np.float64]:
+        if name not in self._names:
+            raise KeyError(name)
+        if name not in self._columns:
+            self._columns[name] = self._read(name, None).reshape(self._scenarios, self._rows)
         return self._columns[name]
 
+    def __contains__(self, name: object) -> bool:
+        return name in self._names
+
     def __iter__(self) -> Iterator[str]:
-        return iter(self._columns)
+        return iter(self._names)
 
     def __len__(self) -> int:
         """Number of columns."""
-        return len(self._columns)
+        return len(self._names)
 
     @property
     def scenarios(self) -> int:
@@ -279,11 +304,18 @@ class BatchTable(Mapping[str, "npt.NDArray[np.float64]"]):
         return self._rows
 
     def scenario(self, k: int) -> Table:
-        """Scenario ``k`` as a :class:`Table`."""
-        return Table({name: column[k] for name, column in self._columns.items()})
+        """Read only scenario ``k`` as a :class:`Table`. Negative indices count from the end."""
+        k = operator.index(k)
+        if k < 0:
+            k += self._scenarios
+        if not 0 <= k < self._scenarios:
+            raise IndexError("scenario out of range")
+        if self._source is None:
+            return Table({name: column[k] for name, column in self._columns.items()})
+        return Table({name: self._read(name, k) for name in self})
 
     def __repr__(self) -> str:
-        columns = ", ".join(self._columns)
+        columns = ", ".join(self._names)
         return f"BatchTable({self._scenarios} scenarios, {self._rows} rows: {columns})"
 
 
@@ -319,7 +351,7 @@ class BatchSolution:
     @property
     def summary(self) -> Table:
         """One row per scenario: the columns of :attr:`Solution.summary` plus the iteration
-        counts; ``NaN`` and ``-1`` where a scenario failed."""
+        counts. Failed scenarios have zero iterations, ``NaN`` measurements and ``-1`` IDs."""
         if self._summary is None:
             self._summary = Table(
                 {c: _column(dtype, data) for c, dtype, data in self._native.summary()}
@@ -336,12 +368,7 @@ class BatchSolution:
                     f"the table {name!r} was not kept (kept: {kept}); pass keep=(..., {name!r})"
                 )
             rows, columns = got
-            n = len(self)
-            self._tables[name] = BatchTable(
-                n,
-                rows,
-                {c: np.frombuffer(data, dtype="<f8").reshape(n, rows) for c, data in columns},
-            )
+            self._tables[name] = BatchTable._from_batch(self._native, name, rows, columns)
         return self._tables[name]
 
     def tables(self) -> dict[str, BatchTable]:

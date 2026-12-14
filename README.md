@@ -148,6 +148,7 @@ columns = {"consumers": ["dp_bar"]}
 print(net.batch_output_bytes(profiles, columns=columns))
 year = net.solve_batch(profiles, columns=columns, max_output_bytes=128 * 1024**2)
 if not year.failed:
+    print(year.consumers.scenario(-1)["dp_bar"])  # last hour only
     print(year.summary["heat_loss_kw"].sum() / 1e3)  # MWh lost in the year
 
 # Search assumes increasing supply preserves service.

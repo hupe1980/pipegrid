@@ -93,6 +93,12 @@ retained numeric bytes and pass the same selection to `solve_batch`.
 `net.lowest_supply` finds the lowest supply temperature of each
 ([supply temperature](@/docs/supply-temperature.md)).
 
+## How do I read one hour?
+
+Use `year.consumers.scenario(-1)` for the last hour of a retained table.
+Use `year.consumers["dp_bar"]` for pressure differences over the full series.
+For a table you left out of the solve, `year.solution(k)` replays the case.
+
 ## Errors
 
 ```python
