@@ -126,8 +126,8 @@ print(net.solve().junctions["p_bar"][b])  # 2.9525 bar
 ### Check an existing heat schedule
 
 The [annual CSV example](https://hupe1980.github.io/pipegrid/docs/service/#check-a-year-from-csv)
-lists plant IDs with `--list-plants`. Choose a pressure-lift plant with `--plant`
-(default 0) to see hours below target, limiting consumers and margins.
+lists plants with `--list-plants`. Use `--plant 0` for hourly shortfalls and
+limiting consumers. Add `--summary` for JSON counts.
 
 ```python
 net = pipegrid.load("network.json")  # heat network with a plant and consumers
@@ -145,6 +145,7 @@ demand = 150 + 100 * np.cos(2 * np.pi * hours / 8760)  # kW at consumer 0
 profiles = {"consumers": {"id": [0], "heat_kw": demand, "min_supply_c": np.full(8760, 60.0)}}
 study = net.check_service(profiles)  # keep the plant settings fixed
 print(study.status, study.failed)
+print(study.violated)  # hours below either target, counted once
 h = study.temperature.worst
 if not study.failed and h is not None:
     print(h, study.temperature["consumer"][h], study.temperature["margin_k"][h])

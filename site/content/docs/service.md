@@ -1,6 +1,6 @@
 +++
 title = "Check a heat schedule"
-description = "Find the hours and consumers below temperature or differential pressure targets using Rust or Python."
+description = "Check a district heating schedule in Rust or Python. Count hours below temperature or pressure targets and export a JSON summary from an annual CSV."
 weight = 26
 +++
 
@@ -25,7 +25,7 @@ net.pipe(b, r, length_m=200, inner_diameter_mm=80)
 net.consumer(a, b, heat_kw=100, dt_k=20, min_supply_c=65, min_dp_bar=0.3)
 
 study = net.check_service({"plants": {"supply_c": [70, 62]}})
-print(study.status)  # violated
+print(study.status, study.violated)  # violated 1
 if study.failed:
     print(study.errors)  # scenario index to exception
 t = study.temperature
@@ -37,7 +37,15 @@ if h is not None:
 With no arguments, `net.check_service()` checks the current settings once.
 When comparing unordered alternatives, use `net.check_service(profiles, independent=True)`
 or Rust `Batch::independent()` to start each scenario separately.
-Both groups are read-only tables. Each row describes one scenario.
+Python loads each read-only margin table and the error dictionary on first access.
+
+## How many hours fell short?
+
+For hourly schedules, `study.violated` counts each hour once, even if several
+consumers miss both targets. The four counts `met`, `violated`, `failed` and
+`unconstrained` sum to the number of scenarios. A failed solve leaves service unknown.
+
+## Read the margins
 
 | Field | Temperature | Differential pressure |
 |---|---|---|
@@ -53,7 +61,7 @@ and `["violated"]` count **consumers per hour**, with −1 on failure. The
 
 ## Check a year from CSV
 
-Install `pipegrid` with pip and [download check_schedule.py](https://raw.githubusercontent.com/hupe1980/pipegrid/v0.5.0/python/examples/check_schedule.py).
+Install `pipegrid` with pip and [download check_schedule.py](https://raw.githubusercontent.com/hupe1980/pipegrid/v0.6.0/python/examples/check_schedule.py).
 
 ```sh
 python check_schedule.py network.json --list-plants
@@ -64,6 +72,13 @@ The first command prints one JSON object per plant without running a study.
 Choose an ID with `in_service` set to true and a `lift_bar` setting. The second
 command changes only that plant’s supply temperature and lift. The default ID
 is 0. Demand and consumer targets come from the network.
+
+Add `--summary` for one JSON object with the same exit code. For example,
+a year with two distinct shortfall hours and one failed solve gives
+
+```json
+{"status":"incomplete","met":8757,"violated":2,"failed":1,"unconstrained":0}
+```
 
 Start on January 1 at midnight UTC. Provide one row per hour through December 31
 at 23:00 UTC, including February 29 in leap years. The first rows look like this.
@@ -104,6 +119,7 @@ fn main() -> Result<(), Error> {
     let plan = Batch::new(2).set(Kind::Plant, "supply_c", &[0], vec![70.0, 62.0]);
     let study = net.check_service(&plan, &Options::default())?;
     assert_eq!(study.status(), ServiceStatus::Violated);
+    assert_eq!((study.met, study.violated), (1, 1));
     if let Some(h) = study.temperature.worst {
         let hour = study.hours[h].as_ref().map_err(Clone::clone)?;
         if let Some(w) = hour.temperature.worst {

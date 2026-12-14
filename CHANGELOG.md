@@ -1,6 +1,18 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 (2026-12-14)
+
+### Breaking changes
+
+- Rust `ServiceReport` literals require `met` and `violated`. Each scenario counts
+  once, even if both temperature and pressure fall short.
+
+### Added
+
+- Read `met` and `violated` on fixed and searched service reports in Rust and Python.
+  The annual CSV checker accepts `--summary` for JSON counts with the same exit codes.
+- Python loads each margin table and the error dictionary on first access.
+  Reading counts or status skips these conversions.
 
 - Check all 50 DESTEST Network_0 temperatures with `just destest-offline`.
   The online comparison verifies all six submissions before writing CSV.

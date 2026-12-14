@@ -681,8 +681,8 @@ mod _native {
             }
         }
 
-        fn unconstrained(&self) -> usize {
-            self.0.unconstrained
+        fn counts(&self) -> (usize, usize, usize, usize) {
+            (self.0.met, self.0.violated, self.0.failed, self.0.unconstrained)
         }
 
         fn errors(&self, py: Python<'_>) -> Vec<(usize, PyErr)> {

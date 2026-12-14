@@ -29,6 +29,7 @@ def test_service_without_table() -> None:
     curve = net.lowest_supply(profiles, floor_c=50, ceiling_c=80)
     report = curve.service()
     assert report.status == "met" and report.unconstrained == 1
+    assert (report.met, report.violated) == (3, 0)
     assert report.temperature.worst == 0 and report.pressure.worst == 0
     assert list(report.temperature["consumer"]) == [0, -1, 0, 0]
     assert list(report.pressure["consumer"]) == [1, -1, 1, 1]

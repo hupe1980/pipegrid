@@ -25,6 +25,7 @@ import math
 import operator
 import os
 from collections.abc import Iterator, Mapping, Sequence
+from functools import cached_property
 from typing import TYPE_CHECKING, Any, TypedDict, cast
 
 import numpy as np
@@ -443,23 +444,36 @@ class ServiceMargins(Table):
 
 
 class ServiceReport:
-    """Service at fixed or searched settings. Inspect errors before either minimum."""
+    """Count each scenario once as met, violated, failed or unconstrained."""
 
     def __init__(self, native: _native.ServiceReport) -> None:
+        self._native = native
         self.status = native.status()
-        self.errors = dict(native.errors())
-        self.failed = len(self.errors)
-        self.unconstrained = native.unconstrained()
-        self.temperature = ServiceMargins(native, False)
-        self.pressure = ServiceMargins(native, True)
+        self.met, self.violated, self.failed, self.unconstrained = native.counts()
+        self._rows = self.met + self.violated + self.failed + self.unconstrained
+
+    @cached_property
+    def errors(self) -> dict[int, Error]:
+        """Failed scenarios by index."""
+        return dict(self._native.errors())
+
+    @cached_property
+    def temperature(self) -> ServiceMargins:
+        """Supply temperature margins by scenario."""
+        return ServiceMargins(self._native, False)
+
+    @cached_property
+    def pressure(self) -> ServiceMargins:
+        """Differential pressure margins by scenario."""
+        return ServiceMargins(self._native, True)
 
     def __len__(self) -> int:
-        return self.temperature.rows
+        return self._rows
 
     def __repr__(self) -> str:
         return (
-            f"ServiceReport({self.status}, {len(self)} scenarios, {self.failed} failed, "
-            f"{self.unconstrained} unconstrained)"
+            f"ServiceReport({self.status}, {len(self)} scenarios, {self.violated} violated, "
+            f"{self.failed} failed, {self.unconstrained} unconstrained)"
         )
 
 

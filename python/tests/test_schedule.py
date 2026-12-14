@@ -28,6 +28,7 @@ def run(
     monkeypatch: pytest.MonkeyPatch,
     plant: int = 0,
     targets: bool = True,
+    summary: bool = False,
 ) -> int:
     net = pipegrid.Network()
     s, r = net.junctions(2)
@@ -45,6 +46,8 @@ def run(
     )
     monkeypatch.chdir(tmp_path)
     args = [str(SCRIPT), "heat.json", "year.csv"]
+    if summary:
+        args.append("--summary")
     if plant:
         args.extend(["--plant", str(plant)])
     monkeypatch.setattr(sys, "argv", args)
@@ -120,6 +123,7 @@ def test_list_plants(
     monkeypatch.delattr(pipegrid.Network, "check_service")
     for args, code in [
         (["--list-plants"], 0),
+        (["--list-plants", "--summary"], 2),
         ([], 2),
         (["year.csv", "--list-plants"], 2),
         (["--list-plants", "--plant", "1"], 2),
@@ -136,3 +140,24 @@ def test_list_plants(
             ]
         else:
             assert not out
+
+
+@pytest.mark.parametrize("year", [2024, 2025])
+def test_summary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], year: int
+) -> None:
+    rows = schedule(year)
+    rows[0] = rows[0].replace(",70,2", ",62,0.5")
+    failed = int(isleap(year))
+    if failed:
+        rows[1] = rows[1].replace(",70,", ",999,")
+    assert run(tmp_path, rows, monkeypatch, summary=True) == (3 if failed else 1)
+    assert json.loads(capsys.readouterr().out) == {
+        "status": "incomplete" if failed else "violated",
+        "met": len(rows) - 1 - failed,
+        "violated": 1,
+        "failed": failed,
+        "unconstrained": 0,
+    }
+    assert run(tmp_path, rows[:-1], monkeypatch, summary=True) == 2
+    assert not capsys.readouterr().out

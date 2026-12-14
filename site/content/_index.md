@@ -47,7 +47,7 @@ text = "Separate temperature and differential pressure margins"
 
 [[extra.features]]
 title = "Check a heat schedule"
-text = "List plants, choose one by ID and check an annual CSV for temperature and pressure shortfalls."
+text = "Count hours below target, identify limiting consumers or export a JSON summary from an annual CSV."
 link = "@/docs/service.md"
 
 [[extra.features]]
@@ -81,7 +81,7 @@ a = "It solves steady-state flow in radial and meshed pipe networks. Heat result
 
 [[extra.faq]]
 q = "How do I check an existing plant schedule?"
-a = "Pass hourly plant settings to check_service. Negative margins show how far a consumer falls below its target. Failed hours are listed separately."
+a = "Pass hourly settings to check_service. The violated count includes each hour once, even when both temperature and pressure fall short. Failed solves are counted separately."
 
 [[extra.faq]]
 q = "How is the minimum supply temperature calculated?"

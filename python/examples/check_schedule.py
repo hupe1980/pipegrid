@@ -52,12 +52,15 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("network")
     parser.add_argument("schedule", nargs="?")
+    parser.add_argument(
+        "--summary", action="store_true", help="print one JSON record with hourly counts"
+    )
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--plant", type=int, default=0, help="zero-based plant ID (default 0)")
     selection.add_argument("--list-plants", action="store_true", help="list plant inputs and exit")
     args = parser.parse_args()
-    if args.list_plants and args.schedule is not None:
-        parser.error("omit the schedule when listing plants")
+    if args.list_plants and (args.schedule is not None or args.summary):
+        parser.error("omit the schedule and --summary when listing plants")
     if not args.list_plants and args.schedule is None:
         parser.error("provide a schedule or use --list-plants")
     try:
@@ -77,6 +80,24 @@ def main() -> int:
         )
     except (ValueError, OSError, csv.Error) as exc:
         parser.error(str(exc))
+    if args.summary:
+        print(
+            json.dumps(
+                {
+                    "status": study.status,
+                    "met": study.met,
+                    "violated": study.violated,
+                    "failed": study.failed,
+                    "unconstrained": study.unconstrained,
+                }
+            )
+        )
+    else:
+        print_details(hours, study)
+    return {"met": 0, "violated": 1, "incomplete": 3, "unconstrained": 4}[study.status]
+
+
+def print_details(hours: list[str], study: pipegrid.ServiceReport) -> None:
     print(study.status)
     for i, hour in enumerate(hours):
         if i in study.errors:
@@ -88,7 +109,6 @@ def main() -> int:
         ):
             if group.valid[i] and group[field][i] < 0:
                 print(hour, metric, "consumer", group["consumer"][i], f"{group[field][i]:g}", unit)
-    return {"met": 0, "violated": 1, "incomplete": 3, "unconstrained": 4}[study.status]
 
 
 if __name__ == "__main__":

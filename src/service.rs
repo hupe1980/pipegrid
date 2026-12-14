@@ -124,6 +124,10 @@ pub struct ServiceReport {
     pub temperature: Coverage,
     /// Differential pressure coverage.
     pub pressure: Coverage,
+    /// Scenarios with at least one target and no shortfalls.
+    pub met: usize,
+    /// Scenarios below at least one target, counted once each.
+    pub violated: usize,
     /// Failed scenarios.
     pub failed: usize,
     /// Successful scenarios without targets.
@@ -132,17 +136,32 @@ pub struct ServiceReport {
 
 impl ServiceReport {
     pub(crate) fn from_hours(hours: Vec<Result<Service, Error>>) -> Self {
-        Self {
-            temperature: coverage(&hours, |s| s.temperature.worst.map(|w| w.margin.0)),
-            pressure: coverage(&hours, |s| s.pressure.worst.map(|w| w.margin.0)),
-            failed: hours.iter().filter(|h| h.is_err()).count(),
-            unconstrained: hours
-                .iter()
-                .filter_map(|h| h.as_ref().ok())
-                .filter(|s| s.temperature.checked == 0 && s.pressure.checked == 0)
-                .count(),
-            hours,
+        let mut temperature = Coverage::default();
+        let mut pressure = Coverage::default();
+        let (mut min_t, mut min_p) = (f64::INFINITY, f64::INFINITY);
+        let (mut met, mut violated, mut failed, mut unconstrained) = (0, 0, 0, 0);
+        for (i, hour) in hours.iter().enumerate() {
+            let Ok(service) = hour else {
+                failed += 1;
+                continue;
+            };
+            let t = service.temperature.worst.map(|w| w.margin.0);
+            let p = service.pressure.worst.map(|w| w.margin.0);
+            if let Some(value) = t {
+                temperature.observe(i, value, &mut min_t);
+            }
+            if let Some(value) = p {
+                pressure.observe(i, value, &mut min_p);
+            }
+            if t.is_none() && p.is_none() {
+                unconstrained += 1;
+            } else if service.temperature.violated > 0 || service.pressure.violated > 0 {
+                violated += 1;
+            } else {
+                met += 1;
+            }
         }
+        Self { hours, temperature, pressure, met, violated, failed, unconstrained }
     }
 
     /// Whether the study is complete and the checked targets are met.
@@ -150,9 +169,9 @@ impl ServiceReport {
     pub fn status(&self) -> ServiceStatus {
         if self.failed > 0 {
             ServiceStatus::Incomplete
-        } else if self.temperature.violated + self.pressure.violated > 0 {
+        } else if self.violated > 0 {
             ServiceStatus::Violated
-        } else if self.temperature.checked + self.pressure.checked > 0 {
+        } else if self.met > 0 {
             ServiceStatus::Met
         } else {
             ServiceStatus::Unconstrained
@@ -160,20 +179,15 @@ impl ServiceReport {
     }
 }
 
-fn coverage(hours: &[Result<Service, Error>], margin: impl Fn(&Service) -> Option<f64>) -> Coverage {
-    let mut result = Coverage::default();
-    let mut min = f64::INFINITY;
-    for (i, hour) in hours.iter().enumerate() {
-        if let Some(value) = hour.as_ref().ok().and_then(&margin) {
-            result.checked += 1;
-            result.violated += usize::from(value < 0.);
-            if value < min {
-                result.worst = Some(i);
-                min = value;
-            }
+impl Coverage {
+    fn observe(&mut self, index: usize, margin: f64, min: &mut f64) {
+        self.checked += 1;
+        self.violated += usize::from(margin < 0.);
+        if margin < *min {
+            self.worst = Some(index);
+            *min = margin;
         }
     }
-    result
 }
 
 impl crate::Network {

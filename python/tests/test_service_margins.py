@@ -47,7 +47,7 @@ def test_year_matches_full_scan_with_failures_and_ties() -> None:
     report = net.check_service(profiles, threads=3)
     full = net.solve_batch(profiles, threads=1)
     assert report.errors.keys() == full.errors.keys() == {64}
-    assert report.unconstrained == 1
+    assert (report.met, report.violated, report.failed, report.unconstrained) == (0, 8758, 1, 1)
     for group, field, target, column in (
         (report.temperature, "t_in_c", 71, "margin_k"),
         (report.pressure, "dp_bar", 2.1, "margin_bar"),
@@ -59,3 +59,20 @@ def test_year_matches_full_scan_with_failures_and_ties() -> None:
         np.testing.assert_array_equal(group["consumer"][valid], margins.argmin(axis=1))
         assert group.checked == group.violated == 8758
         assert group.worst == 0
+
+
+def test_summary_without_details() -> None:
+    from unittest.mock import Mock
+
+    native = Mock()
+    native.status.return_value = "incomplete"
+    native.counts.return_value = (4, 3, 2, 1)
+    report = pipegrid.ServiceReport(native)
+    assert (report.met, report.violated, report.failed, report.unconstrained) == (4, 3, 2, 1)
+    assert len(report) == 10 and "10 scenarios" in repr(report)
+    native.table.assert_not_called()
+    native.errors.assert_not_called()
+    native.errors.return_value = []
+    assert report.errors is report.errors
+    native.errors.assert_called_once()
+    native.table.assert_not_called()

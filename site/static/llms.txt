@@ -7,7 +7,7 @@ Install with `cargo add pipegrid` (Rust 1.85+) or `pip install pipegrid` (Python
 ## Guides
 
 - [Getting started](https://hupe1980.github.io/pipegrid/docs/getting-started/) — Solve a network in Rust.
-- [Check a heat schedule](https://hupe1980.github.io/pipegrid/docs/service/) — `check_service` reports temperature (K) and differential pressure (bar) margins. Negative values indicate shortfalls. Check failed hours separately.
+- [Check a heat schedule](https://hupe1980.github.io/pipegrid/docs/service/) — `check_service` reports temperature (K) and differential pressure (bar) margins. Negative margins indicate shortfalls. `study.violated` counts distinct scenarios. Use `--summary` for annual JSON counts.
 - [Time series and batch solves](https://hupe1980.github.io/pipegrid/docs/time-series/) — Compare independent cases or run hourly profiles, select columns and replay scenarios.
 - [Minimum supply temperature](https://hupe1980.github.io/pipegrid/docs/supply-temperature/) — `lowest_supply` searches for the lowest feasible plant temperature. Use `curve.service()` in Python for margins at those settings.
 - [Gas distribution networks](https://hupe1980.github.io/pipegrid/docs/gas/) — Calculate methane and hydrogen flow, pressure drop and normal volume flow with isothermal gas models.

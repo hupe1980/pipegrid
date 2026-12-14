@@ -35,6 +35,7 @@ fn separate_minima_ties_and_failure_coverage() {
     let report = net.check_service(&batch, &Options::default()).unwrap();
     assert_eq!(report.status(), ServiceStatus::Incomplete);
     assert_eq!((report.failed, report.unconstrained), (1, 1));
+    assert_eq!((report.met, report.violated), (0, 2));
     assert!(report.hours[3].is_err());
     for c in [report.temperature, report.pressure] {
         assert_eq!((c.checked, c.violated, c.worst), (2, 2, Some(0)));
@@ -69,4 +70,18 @@ fn equality_passes_and_ties_keep_the_first_station() {
     let first = report.hours[0].as_ref().unwrap();
     assert_eq!(first.temperature.worst.unwrap().consumer.index(), 0);
     assert_eq!(first.pressure.worst.unwrap().consumer.index(), 0);
+}
+
+#[test]
+fn each_scenario_has_one_outcome() {
+    let batch = Batch::new(4).set(Kind::Plant, "supply_c", &[0], vec![72., 70., 72., 70.]).set(
+        Kind::Plant,
+        "lift_bar",
+        &[0],
+        vec![3., 3., 2., 2.],
+    );
+    let report = pair().check_service(&batch, &Options::default()).unwrap();
+    assert_eq!((report.temperature.violated, report.pressure.violated), (2, 2));
+    assert_eq!((report.met, report.violated), (1, 3));
+    assert_eq!(report.status(), ServiceStatus::Violated);
 }
