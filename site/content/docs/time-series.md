@@ -1,6 +1,6 @@
 +++
 title = "Time series and batch solves"
-description = "Run hourly profiles or independent design cases, estimate memory and inspect a single scenario without replay."
+description = "Scale heat demand with one hourly profile, compare independent design cases and estimate result memory for Rust and Python batch solves."
 weight = 25
 +++
 

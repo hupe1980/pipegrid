@@ -126,9 +126,9 @@ print(net.solve().junctions["p_bar"][b])  # 2.9525 bar
 ### Check an existing heat schedule
 
 The [annual CSV example](https://hupe1980.github.io/pipegrid/docs/service/#check-a-year-from-csv)
-lists plants with `--list-plants`. Use `--plant 0` for hourly shortfalls and
-limiting consumers. Add `--summary` for JSON counts and the UTC hour,
-consumer and reading for each minimum margin.
+lists plants with `--list-plants`. Choose a plant with `--plant 0` to see hourly
+shortfalls. Add `--summary` for JSON counts and the limiting hour and consumer
+for each metric.
 
 ```python
 net = pipegrid.load("network.json")  # heat network with a plant and consumers

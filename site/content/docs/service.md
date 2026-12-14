@@ -1,11 +1,11 @@
 +++
-title = "Check a heat schedule"
-description = "Check a district heating schedule in Rust or Python. Count hours below temperature or pressure targets and export a JSON summary from an annual CSV."
+title = "Check a district heating schedule"
+description = "Find the hours and consumers below supply temperature or differential pressure targets. Check an annual CSV and export the lowest margins as JSON."
 weight = 26
 +++
 
 A converged network can still leave a building short of heat or differential pressure.
-Use `check_service` to test a proposed schedule **without moving the plants**. To search
+Use `check_service` to test fixed plant settings against consumer targets. To search
 for a common plant temperature, use [lowest supply](@/docs/supply-temperature.md).
 The resulting `curve.service()` reports the same measurements at the chosen settings.
 
@@ -68,13 +68,14 @@ and `["violated"]` count **consumers per hour**, with −1 on failure. The
 
 ## Check a year from CSV
 
-Run [check_schedule.py](https://github.com/hupe1980/pipegrid/blob/main/python/examples/check_schedule.py)
-with the Python package from the same checkout.
+Download [check_schedule.py](https://raw.githubusercontent.com/hupe1980/pipegrid/v0.8.0/python/examples/check_schedule.py)
+and install the matching Python package.
 
 ```sh
-just python
-target/python/bin/python python/examples/check_schedule.py network.json --list-plants
-target/python/bin/python python/examples/check_schedule.py network.json schedule.csv --plant 0
+python -m pip install pipegrid==0.8.0
+python check_schedule.py network.json --list-plants
+python check_schedule.py network.json schedule.csv --plant 0
+python check_schedule.py network.json schedule.csv --plant 0 --summary
 ```
 
 The `--list-plants` command prints one JSON object per plant without running a study.
@@ -111,10 +112,10 @@ A gap, duplicate or nonfinite setting stops the check before solving.
 
 Add `--summary` to print one JSON object with the same exit code.
 Each metric reports the first hour with the smallest measured margin,
-even when it passes. A missing measurement group is `null`.
+even when it passes. A metric with no readings is `null`.
 Failed solves count toward `failed` and cannot set a minimum.
 
-For example, one temperature shortfall and no pressure targets give
+With one temperature shortfall and no pressure targets, the summary looks like this (values rounded).
 
 ```json
 {

@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.8.0 (2026-12-14)
+
+### Added
 
 - Include `worst_temperature` and `worst_pressure` in the annual checker’s
   `--summary` JSON with the limiting consumer and UTC hour.

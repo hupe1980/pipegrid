@@ -3,8 +3,8 @@
 //!
 //! A [`Batch`] sets a network field or a relative heat demand per scenario.
 //! Profiles can share values across elements. `NaN` keeps the base value.
-//! Each scenario applies its values to a fresh copy of the network and is validated and
-//! solved like [`Network::solve_with`]. By default, scenarios run in fixed blocks of [`BLOCK`]: the first
+//! Each scenario starts from a copy of the base network. Validation and solving
+//! follow [`Network::solve_with`]. Scenarios run in fixed blocks of [`BLOCK`] by default. The first
 //! of a block starts cold, the others from the flows and temperatures of the scenario before
 //! them when the same branches are active, as extended-period simulation starts each period
 //! from the previous solution (Rossman, L.A. (2000), EPANET 2 Users Manual,

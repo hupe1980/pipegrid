@@ -47,7 +47,7 @@ text = "Separate temperature and differential pressure margins"
 
 [[extra.features]]
 title = "Check a heat schedule"
-text = "Check an annual CSV and export the worst temperature and pressure margins, hours and consumers as JSON."
+text = "Export the lowest margins, limiting consumers and UTC hours from an annual CSV as JSON."
 link = "@/docs/service.md"
 
 [[extra.features]]
@@ -81,7 +81,11 @@ a = "It solves steady-state flow in radial and meshed pipe networks. Heat result
 
 [[extra.faq]]
 q = "How do I check an existing plant schedule?"
-a = "Pass hourly settings to check_service. The violated count includes each hour once, even when both temperature and pressure fall short. Failed solves are counted separately."
+a = "Pass hourly settings to check_service. It counts each hour below target once and reports failed solves separately."
+
+[[extra.faq]]
+q = "Can one hourly profile scale different consumer loads?"
+a = "Yes. A heat_factor of 0.5 halves each selected consumer’s base demand. Loads of 200 and 150 kW become 100 and 75 kW."
 
 [[extra.faq]]
 q = "How is the minimum supply temperature calculated?"
