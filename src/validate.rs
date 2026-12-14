@@ -332,6 +332,12 @@ pub(crate) fn validate(net: &Network) -> Result<(), Error> {
             ConsumerControl::ReturnTemperature(t) => c.temperature(&e, "return_c", t.0),
             ConsumerControl::MassFlow(m) => c.positive(&e, "mdot_kg_per_s", m.0),
         }
+        if let Some(t) = x.min_supply {
+            c.temperature(&e, "min_supply_c", t.0);
+        }
+        if let Some(p) = x.min_dp {
+            c.non_negative(&e, "min_dp_bar", p.0);
+        }
     }
     if c.problems.is_empty() { Ok(()) } else { Err(Error::Invalid(c.problems)) }
 }

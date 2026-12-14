@@ -1,4 +1,6 @@
 //! What pipegrid refuses, and how it says so.
+// Test inputs and references may use the platform's functions; the crate does not.
+#![allow(clippy::disallowed_methods)]
 
 use pipegrid::prelude::*;
 use pipegrid::{Kind, Stage};

@@ -1,5 +1,7 @@
 //! Gas networks: closed forms, balances, meshes, elevation, errors, validation, the
 //! compressibility against NIST reference data, JSON and batches.
+// Test inputs and references may use the platform's functions; the crate does not.
+#![allow(clippy::disallowed_methods)]
 
 /// The molar gas constant, J/(mol·K).
 const R: f64 = 8.314_462_618;

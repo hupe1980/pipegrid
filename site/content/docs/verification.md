@@ -77,9 +77,13 @@ water, and in 4 ms as a gas network with 2559 junctions. Measured with `just spe
 A year of quarter-hours (35,040 scenarios) of the heat network with a seasonal and daily
 demand profile and a supply temperature that follows the season solves as a
 [batch](@/docs/time-series.md) in 2 s on 14 cores; the test fails above 10 s. On one
-thread a batch is 1.45 times as fast as the same scenarios solved one by one; the test
-fails below 1.3.
+thread a batch is 1.5 times as fast as the same scenarios solved one by one; the test
+fails below 1.3. The [lowest supply temperature](@/docs/supply-temperature.md) of every hour
+of a year takes 1 s, about two solves per hour; the test fails above 10 s.
 
-## The WebAssembly build
+## Same bits on every platform
 
-The crate builds for `wasm32-unknown-unknown` in CI.
+The crate builds for `wasm32-unknown-unknown` in CI. Digests of whole heat, gas and
+supply-temperature solves are pinned in `tests/portable.rs`, and CI checks them on Linux
+(x86-64 and ARM64), macOS, Windows and WebAssembly (`wasm32-wasip1` under Node): every
+platform gives the same results, bit for bit.

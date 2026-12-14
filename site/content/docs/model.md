@@ -19,7 +19,7 @@ Every element can be named and taken out of service.
 | Feed | junction | pressure, and for a liquid the temperature | |
 | Sink | junction | mass flow drawn | |
 | Source | junction | mass flow fed in; optionally its temperature | enters at its junction's temperature |
-| Consumer | inlet (supply) → outlet (return) | heat demand, and a temperature drop, a return temperature or a mass flow | |
+| Consumer | inlet (supply) → outlet (return) | heat demand, and a temperature drop, a return temperature or a mass flow | no required supply temperature or differential pressure ([supply temperature](@/docs/supply-temperature.md)) |
 
 An elevated junction is `net.add(Junction::at(m(112.0)))`; `net.ambient = celsius(8.0)` sets
 the temperature of the surroundings for pipes without their own, and the temperature a gas
@@ -70,7 +70,7 @@ In JSON and in the result tables the unit is part of the field name: `pressure_b
     { "from": 0, "to": 1, "length_m": 300, "inner_diameter_mm": 100, "heat_loss_w_per_mk": 0.25 },
     { "from": 2, "to": 3, "length_m": 300, "inner_diameter_mm": 100, "heat_loss_w_per_mk": 0.25 }
   ],
-  "consumers": [{ "inlet": 1, "outlet": 2, "heat_kw": 250, "return_c": 45 }]
+  "consumers": [{ "inlet": 1, "outlet": 2, "heat_kw": 250, "return_c": 45, "min_supply_c": 65 }]
 }
 ```
 
@@ -87,6 +87,8 @@ In JSON and in the result tables the unit is part of the field name: `pressure_b
   `a0 + a1·V + a2·V²`.
 - A plant has exactly one of `lift_bar` and `mdot_kg_per_s`; a consumer exactly one of
   `dt_k`, `return_c` and `mdot_kg_per_s`. A source's `temperature_c` is optional.
+- A consumer's `min_supply_c` and `min_dp_bar` are optional; only the
+  [supply temperature search](@/docs/supply-temperature.md) reads them.
 - `Network::to_json` writes a network back; reading it gives the same network.
 - Loading checks size limits first (`Limits`: 256 MiB and 10 million elements by default) and
   reports every problem of the network at once.

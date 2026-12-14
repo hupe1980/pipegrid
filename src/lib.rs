@@ -62,10 +62,12 @@ mod friction;
 mod json;
 mod limits;
 mod linalg;
+mod math;
 mod model;
 mod pandapipes;
 mod results;
 mod solve;
+mod supply;
 pub mod units;
 mod validate;
 
@@ -83,6 +85,7 @@ pub use results::{
     Solution, Summary, TABLE_KINDS, Table, Values, ValveResult,
 };
 pub use solve::Options;
+pub use supply::{MAX_SOLVES, SetBy, SupplyCurve, SupplyPoint, SupplySearch};
 
 /// The README and the site's guides compile and run as doctests.
 #[cfg(doctest)]
@@ -99,6 +102,8 @@ mod docs {
     struct TimeSeries;
     #[doc = include_str!("../site/content/docs/gas.md")]
     struct Gas;
+    #[doc = include_str!("../site/content/docs/supply-temperature.md")]
+    struct SupplyTemperature;
 }
 
 /// Everything for building and solving a network: `use pipegrid::prelude::*;`.
@@ -106,7 +111,7 @@ pub mod prelude {
     pub use crate::units::*;
     pub use crate::{
         Consumer, ConsumerId, Error, Feed, FeedId, Fluid, Junction, JunctionId, Network, Options, Pipe,
-        PipeId, Plant, PlantId, Pump, PumpCurve, PumpId, Sink, SinkId, Solution, Source, SourceId, Valve,
-        ValveId,
+        PipeId, Plant, PlantId, Pump, PumpCurve, PumpId, Sink, SinkId, Solution, Source, SourceId,
+        SupplySearch, Valve, ValveId,
     };
 }

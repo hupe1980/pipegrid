@@ -9,6 +9,7 @@ page_template = "page.html"
 - [Getting started](@/docs/getting-started.md): build a network, solve it, read the results.
 - [The model](@/docs/model.md): elements, units, pipegrid JSON and the result tables.
 - [Time series](@/docs/time-series.md): a year of hours or quarter-hours in one call.
+- [Supply temperature](@/docs/supply-temperature.md): the lowest plant temperature that serves every consumer, hour by hour.
 - [Gas networks](@/docs/gas.md): methane, hydrogen and natural gas, real-gas compressibility checked against NIST.
 - [Methods](@/docs/methods.md): how pressures, flows and temperatures are computed, with sources.
 - [Verification](@/docs/verification.md): how close the results are to pandapipes and to reference values.

@@ -63,6 +63,11 @@ text = "Every hour or quarter-hour of a year in one call: demand, temperature an
 link = "@/docs/time-series.md"
 
 [[extra.features]]
+title = "How low can the plant go?"
+text = "The lowest supply temperature that still gives every consumer its required supply temperature and differential pressure, hour by hour over a year, and the consumer that sets it."
+link = "@/docs/supply-temperature.md"
+
+[[extra.features]]
 title = "Converged, or an error that says why"
 text = "Every problem of a network at once, with the element and a fix. A solve that misses its tolerance names the stage, the iteration and the residual."
 link = "@/docs/getting-started.md"
@@ -84,7 +89,7 @@ link = "@/docs/python.md"
 
 [[extra.features]]
 title = "Runs everywhere"
-text = "Pure Rust without unsafe code or a C toolchain. Builds for WebAssembly, so a planning tool can solve networks in the browser."
+text = "Pure Rust without unsafe code or a C toolchain. The same bits on x86-64, ARM and WebAssembly, so a planning tool can solve networks in the browser and get the server's answer."
 link = "@/docs/scope.md"
 
 [[extra.faq]]
@@ -112,6 +117,10 @@ q = "How do I simulate a district-heating network over a year?"
 a = "Give solve_batch a profile per field, such as the heat demand of every consumer and the plant's supply temperature for each of the 8760 hours, and get every result as an array of hours × elements. It runs on every core and starts each hour from the one before: a year of quarter-hours of a 488-junction network takes 2 seconds. A failed hour is reported with its reason, and the results do not depend on the number of threads."
 
 [[extra.faq]]
+q = "How low can the supply temperature of a district-heating network be?"
+a = "Give each consumer the supply temperature it needs at its inlet (min_supply_c) and optionally a minimum differential pressure (min_dp_bar), then call lowest_supply with the hours of a year. For every hour pipegrid finds the lowest plant supply temperature that serves every consumer, within 0.01 K, and names the consumer that sets it; an hour the plant's maximum cannot serve is an error naming the consumer. A year of hours of a 488-junction network takes about a second. Each hour is a steady state, so the curve is a planning bound, not a control schedule."
+
+[[extra.faq]]
 q = "How do I calculate a gas or hydrogen network?"
 a = "Create the network with the fluid methane, hydrogen or a gas of your own (molar mass, viscosity and, for a real gas, critical constants), add a feed with the station's pressure, pipes and offtakes as sinks, and solve. You get the pressure at every junction and the mass flow, normal volume flow, velocity and pressure drop of every pipe. The flow is isothermal at the ground temperature, the compressibility follows the virial equation and is checked against NIST, and a pressure below vacuum or above the model's 30 bar is an error naming the junction."
 
@@ -121,5 +130,5 @@ a = "You get one error that says why: every problem of an invalid network at onc
 
 [[extra.faq]]
 q = "Which methods does it use?"
-a = "The Global Gradient Algorithm (Todini and Pilati) with an exact line search for hydraulics, Colebrook–White solved by Clamond's method for friction, the exact exponential temperature decay along pipes, and water properties by Popiel and Wojtkowiak. Every method is cited in the documentation."
+a = "The Global Gradient Algorithm (Todini and Pilati) with an exact line search for hydraulics, Colebrook–White solved by Clamond's method for friction, the exact exponential temperature decay along pipes, and water properties by Popiel and Wojtkowiak. Every method is cited in the documentation. Results are equal bit for bit on every platform, WebAssembly included."
 +++

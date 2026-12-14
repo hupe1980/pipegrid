@@ -7,9 +7,11 @@
 #![forbid(unsafe_code)]
 
 use pipegrid::prelude::{KelvinDelta, Pascals};
+use pipegrid::units::celsius;
 use pipegrid::{
     Batch, BatchSolution as RsBatchSolution, ElementRef, Error as RsError, Kind, Limits,
-    Network as RsNetwork, Options, Solution as RsSolution, Summary, Values,
+    Network as RsNetwork, Options, PlantId, SetBy, Solution as RsSolution, Summary,
+    SupplyCurve as RsSupplyCurve, SupplySearch, Values,
 };
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
@@ -194,6 +196,59 @@ fn id(i: Option<usize>) -> i64 {
 /// little-endian f64 values).
 type RawProfile = (String, String, Option<Vec<usize>>, Vec<u8>);
 
+/// A batch of `scenarios` from raw profiles.
+fn batch(
+    net: &RsNetwork,
+    scenarios: usize,
+    profiles: Vec<RawProfile>,
+    threads: Option<usize>,
+    max_scenarios: Option<u64>,
+) -> PyResult<Batch> {
+    let mut batch = Batch::new(scenarios);
+    for (kind_name, field, ids, bytes) in profiles {
+        let k = profile_kind(&kind_name)?;
+        let ids = ids.unwrap_or_else(|| (0..net.count(k)).collect());
+        if bytes.len() % 8 != 0 {
+            return Err(PyValueError::new_err("profile values must be float64 bytes"));
+        }
+        let values =
+            bytes.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap_or([0; 8]))).collect();
+        batch = batch.set(k, &field, &ids, values);
+    }
+    if let Some(n) = threads {
+        batch = batch.threads(n);
+    }
+    if let Some(n) = max_scenarios {
+        batch = batch.limits(Limits { scenarios: n, ..Limits::default() });
+    }
+    Ok(batch)
+}
+
+/// A column as it crosses: (name, dtype, payload).
+type RawColumn<'py> = (&'static str, &'static str, Bound<'py, PyAny>);
+
+/// The summary columns of `summaries`; NaN and -1 where a scenario has none.
+fn summary_columns<'py>(py: Python<'py>, summaries: &[Option<&Summary>]) -> Vec<RawColumn<'py>> {
+    let f = |g: &dyn Fn(&Summary) -> Option<f64>| {
+        f64_bytes(py, summaries.iter().map(|x| x.and_then(g).unwrap_or(f64::NAN))).into_any()
+    };
+    let i = |g: &dyn Fn(&Summary) -> Option<usize>| {
+        i64_bytes(py, summaries.iter().map(|x| id(x.and_then(g)))).into_any()
+    };
+    vec![
+        ("plant_heat_kw", "f8", f(&|s| Some(s.plant_heat.kw()))),
+        ("consumer_heat_kw", "f8", f(&|s| Some(s.consumer_heat.kw()))),
+        ("heat_loss_kw", "f8", f(&|s| Some(s.heat_loss.kw()))),
+        ("pump_power_kw", "f8", f(&|s| Some(s.pump_power.kw()))),
+        ("worst_consumer", "i8", i(&|s| s.worst_consumer.map(|(c, _)| c.index()))),
+        ("worst_consumer_dp_bar", "f8", f(&|s| s.worst_consumer.map(|(_, p)| p.bar()))),
+        ("max_velocity_pipe", "i8", i(&|s| s.max_velocity.map(|(p, _)| p.index()))),
+        ("max_velocity_m_per_s", "f8", f(&|s| s.max_velocity.map(|(_, v)| v.0))),
+        ("min_pressure_junction", "i8", i(&|s| s.min_pressure.map(|(j, _)| j.index()))),
+        ("min_pressure_bar", "f8", f(&|s| s.min_pressure.map(|(_, p)| p.bar()))),
+    ]
+}
+
 fn limits(max_bytes: Option<u64>, max_elements: Option<u64>) -> Limits {
     let d = Limits::default();
     Limits { bytes: max_bytes.unwrap_or(d.bytes), elements: max_elements.unwrap_or(d.elements), ..d }
@@ -291,28 +346,10 @@ mod _native {
             max_iterations: Option<u32>,
             max_coupling_iterations: Option<u32>,
         ) -> PyResult<BatchSolution> {
-            let mut batch = Batch::new(scenarios);
-            for (kind_name, field, ids, bytes) in profiles {
-                let k = profile_kind(&kind_name)?;
-                let ids = ids.unwrap_or_else(|| (0..self.0.count(k)).collect());
-                if bytes.len() % 8 != 0 {
-                    return Err(PyValueError::new_err("profile values must be float64 bytes"));
-                }
-                let values = bytes
-                    .chunks_exact(8)
-                    .map(|c| f64::from_le_bytes(c.try_into().unwrap_or([0; 8])))
-                    .collect();
-                batch = batch.set(k, &field, &ids, values);
-            }
+            let mut batch = batch(&self.0, scenarios, profiles, threads, max_scenarios)?;
             if let Some(keep) = keep {
                 let kinds = keep.iter().map(|n| table_kind(n)).collect::<PyResult<Vec<_>>>()?;
                 batch = batch.keep(&kinds);
-            }
-            if let Some(n) = threads {
-                batch = batch.threads(n);
-            }
-            if let Some(n) = max_scenarios {
-                batch = batch.limits(Limits { scenarios: n, ..Limits::default() });
             }
             let o = options(
                 pressure_tolerance_pa,
@@ -322,6 +359,43 @@ mod _native {
             );
             let net = &self.0;
             py.detach(|| net.solve_batch(&batch, &o)).map(BatchSolution).map_err(|e| to_py(py, &e))
+        }
+
+        /// The lowest supply temperature of every scenario between `floor_c` and `ceiling_c`.
+        #[pyo3(signature = (scenarios, profiles, floor_c, ceiling_c, tolerance_k=None, plants=None, threads=None, max_scenarios=None, pressure_tolerance_pa=None, temperature_tolerance_k=None, max_iterations=None, max_coupling_iterations=None))]
+        #[allow(clippy::too_many_arguments)]
+        fn lowest_supply(
+            &self,
+            py: Python<'_>,
+            scenarios: usize,
+            profiles: Vec<RawProfile>,
+            floor_c: f64,
+            ceiling_c: f64,
+            tolerance_k: Option<f64>,
+            plants: Option<Vec<usize>>,
+            threads: Option<usize>,
+            max_scenarios: Option<u64>,
+            pressure_tolerance_pa: Option<f64>,
+            temperature_tolerance_k: Option<f64>,
+            max_iterations: Option<u32>,
+            max_coupling_iterations: Option<u32>,
+        ) -> PyResult<SupplyCurve> {
+            let batch = batch(&self.0, scenarios, profiles, threads, max_scenarios)?;
+            let mut search = SupplySearch::new(celsius(floor_c), celsius(ceiling_c));
+            if let Some(t) = tolerance_k {
+                search = search.tolerance(KelvinDelta(t));
+            }
+            if let Some(p) = plants {
+                search = search.plants(&p.into_iter().map(PlantId::from_index).collect::<Vec<_>>());
+            }
+            let o = options(
+                pressure_tolerance_pa,
+                temperature_tolerance_k,
+                max_iterations,
+                max_coupling_iterations,
+            );
+            let net = &self.0;
+            py.detach(|| net.lowest_supply(&batch, &search, &o)).map(SupplyCurve).map_err(|e| to_py(py, &e))
         }
 
         /// Solve; `None` keeps the crate's default.
@@ -441,14 +515,9 @@ mod _native {
 
         /// The summary of every scenario as (column, dtype, bytes); NaN and -1 where a scenario
         /// failed or a value does not exist.
-        fn summary<'py>(&self, py: Python<'py>) -> Vec<(&'static str, &'static str, Bound<'py, PyBytes>)> {
+        fn summary<'py>(&self, py: Python<'py>) -> Vec<RawColumn<'py>> {
             let n = self.0.len();
             let s: Vec<Option<&Summary>> = (0..n).map(|k| self.0.summary(k)).collect();
-            let f = |g: &dyn Fn(&Summary) -> Option<f64>| {
-                f64_bytes(py, s.iter().map(|x| x.and_then(g).unwrap_or(f64::NAN)))
-            };
-            let i =
-                |g: &dyn Fn(&Summary) -> Option<usize>| i64_bytes(py, s.iter().map(|x| id(x.and_then(g))));
             let iterations = |g: &dyn Fn(&pipegrid::Scenario) -> u32| {
                 i64_bytes(
                     py,
@@ -457,21 +526,12 @@ mod _native {
                         _ => 0,
                     }),
                 )
+                .into_any()
             };
-            vec![
-                ("plant_heat_kw", "f8", f(&|s| Some(s.plant_heat.kw()))),
-                ("consumer_heat_kw", "f8", f(&|s| Some(s.consumer_heat.kw()))),
-                ("heat_loss_kw", "f8", f(&|s| Some(s.heat_loss.kw()))),
-                ("pump_power_kw", "f8", f(&|s| Some(s.pump_power.kw()))),
-                ("worst_consumer", "i8", i(&|s| s.worst_consumer.map(|(c, _)| c.index()))),
-                ("worst_consumer_dp_bar", "f8", f(&|s| s.worst_consumer.map(|(_, p)| p.bar()))),
-                ("max_velocity_pipe", "i8", i(&|s| s.max_velocity.map(|(p, _)| p.index()))),
-                ("max_velocity_m_per_s", "f8", f(&|s| s.max_velocity.map(|(_, v)| v.0))),
-                ("min_pressure_junction", "i8", i(&|s| s.min_pressure.map(|(j, _)| j.index()))),
-                ("min_pressure_bar", "f8", f(&|s| s.min_pressure.map(|(_, p)| p.bar()))),
-                ("hydraulic_iterations", "i8", iterations(&|sc| sc.hydraulic_iterations)),
-                ("coupling_iterations", "i8", iterations(&|sc| sc.coupling_iterations)),
-            ]
+            let mut columns = summary_columns(py, &s);
+            columns.push(("hydraulic_iterations", "i8", iterations(&|sc| sc.hydraulic_iterations)));
+            columns.push(("coupling_iterations", "i8", iterations(&|sc| sc.coupling_iterations)));
+            columns
         }
 
         /// The names of the kept tables.
@@ -500,6 +560,66 @@ mod _native {
         fn solution(&self, py: Python<'_>, k: usize) -> PyResult<Solution> {
             let b = &self.0;
             py.detach(|| b.solution(k)).map(Solution).map_err(|e| to_py(py, &e))
+        }
+    }
+
+    /// The lowest supply temperature of every scenario.
+    #[pyclass(module = "pipegrid._native", frozen)]
+    struct SupplyCurve(RsSupplyCurve);
+
+    #[pymethods]
+    impl SupplyCurve {
+        fn __len__(&self) -> usize {
+            self.0.len()
+        }
+
+        /// Every scenario's answer as (column, dtype, payload): `supply_c`, `set_by` (text),
+        /// `consumer`, `solves` and the summary at the answer; NaN, -1 and `None` where a
+        /// scenario has no answer.
+        fn table<'py>(&self, py: Python<'py>) -> PyResult<Vec<RawColumn<'py>>> {
+            let points: Vec<_> = self.0.points().iter().map(|p| p.as_ref().ok()).collect();
+            let set_by = points.iter().map(|p| {
+                p.map(|p| match p.set_by {
+                    SetBy::Floor => "floor",
+                    SetBy::Supply(_) => "supply",
+                    SetBy::DifferentialPressure(_) => "dp",
+                })
+            });
+            let consumer = points.iter().map(|p| {
+                id(p.and_then(|p| match p.set_by {
+                    SetBy::Supply(c) | SetBy::DifferentialPressure(c) => Some(c.index()),
+                    _ => None,
+                }))
+            });
+            let mut columns = vec![
+                (
+                    "supply_c",
+                    "f8",
+                    f64_bytes(py, points.iter().map(|p| p.map_or(f64::NAN, |p| p.supply.celsius())))
+                        .into_any(),
+                ),
+                ("set_by", "str", PyList::new(py, set_by)?.into_any()),
+                ("consumer", "i8", i64_bytes(py, consumer).into_any()),
+                (
+                    "solves",
+                    "i8",
+                    i64_bytes(py, points.iter().map(|p| p.map_or(-1, |p| i64::from(p.solves)))).into_any(),
+                ),
+            ];
+            let summaries: Vec<Option<&Summary>> = points.iter().map(|p| p.map(|p| &p.summary)).collect();
+            columns.extend(summary_columns(py, &summaries));
+            Ok(columns)
+        }
+
+        /// The scenarios without an answer, with their exceptions.
+        fn errors(&self, py: Python<'_>) -> Vec<(usize, PyErr)> {
+            (0..self.0.len()).filter_map(|k| self.0.error(k).map(|e| (k, to_py(py, e)))).collect()
+        }
+
+        /// Scenario `k` solved at its answer, with every table.
+        fn solution(&self, py: Python<'_>, k: usize) -> PyResult<Solution> {
+            let c = &self.0;
+            py.detach(|| c.solution(k)).map(Solution).map_err(|e| to_py(py, &e))
         }
     }
 }

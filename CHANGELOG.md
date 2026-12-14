@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.3.0 (2026-12-14)
+
+The lowest supply temperature, and the same bits on every platform.
+
+- **Supply temperature**: `Network::lowest_supply` finds, for every scenario of a batch, the
+  lowest plant supply temperature at which every consumer gets its `min_supply` and
+  `min_dp`, within a tolerance (0.01 K), and what sets it (`SetBy`). `SupplySearch` holds
+  floor, ceiling, tolerance and the plants that move; `SupplyCurve` the answers, errors per
+  scenario and `solution(k)`. Bracketed Illinois regula falsi, warm-started from the hour
+  before: about two solves per hour, a year of Schutterwald hours in 1 s. Python:
+  `net.lowest_supply(...)` returning a `SupplyCurve` of NumPy arrays.
+- **Same bits everywhere**: an own sparse LU (approximate minimum degree, left-looking LU
+  with threshold pivoting) replaces faer, and exponentials, logarithms and powers come from
+  `libm`; Clippy refuses the platform's functions. Digests of whole solves are equal on
+  x86-64 and ARM, Linux, macOS, Windows and wasm32, checked in CI. 19 fewer dependencies,
+  no advisory exceptions.
+- Consumers returning at a fixed temperature converge at low load: their flow takes a
+  Wegstein secant step on the logarithm of the flow instead of oscillating. A supply that
+  cannot exceed the return is reported as infeasible, naming the consumer.
+- `CITATION.cff`.
+
+Breaking:
+
+- `Consumer` gains `min_supply` and `min_dp` (JSON `min_supply_c`, `min_dp_bar`, profile
+  fields of the same names); `Stage` gains `Search`.
+
 ## 0.2.0 (2026-12-09)
 
 Gas networks, time series and the Python package.

@@ -25,7 +25,7 @@ dark_theme = "ayu-dark"
 [extra]
 repository = "https://github.com/hupe1980/pipegrid"
 crate_name = "pipegrid"
-version = "0.2.0"
+version = "0.3.0"
 crates_io = "https://crates.io/crates/pipegrid"
 docs_rs = "https://docs.rs/pipegrid"
 license = "MIT OR Apache-2.0"

@@ -119,7 +119,7 @@ pub(crate) const ATMOSPHERE: f64 = 101_325.0;
 /// (ISO 2533:1975, Standard Atmosphere). Air at sea level weighs 12.0 Pa per metre.
 #[must_use]
 pub fn atmosphere(elevation: Metres) -> Pascals {
-    Pascals(ATMOSPHERE * (1.0 - 0.0065 / 288.15 * elevation.0).powf(5.255_88))
+    Pascals(ATMOSPHERE * crate::math::pow(1.0 - 0.0065 / 288.15 * elevation.0, 5.255_88))
 }
 
 /// Pascals.

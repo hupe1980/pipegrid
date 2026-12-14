@@ -55,7 +55,7 @@ element, scenario by scenario. `NaN` keeps the network's value.
 | Kind | Fields |
 |---|---|
 | `Network` | `ambient_c` |
-| `Consumer` | `heat_kw`, `dt_k`, `return_c`, `mdot_kg_per_s`, `in_service` |
+| `Consumer` | `heat_kw`, `dt_k`, `return_c`, `mdot_kg_per_s`, `min_supply_c`, `min_dp_bar`, `in_service` |
 | `Plant` | `supply_pressure_bar`, `supply_c`, `lift_bar`, `mdot_kg_per_s`, `in_service` |
 | `Feed` | `pressure_bar`, `temperature_c`, `in_service` |
 | `Sink` | `mdot_kg_per_s`, `in_service` |
@@ -71,7 +71,8 @@ once, like the problems of a network.
 
 `keep` chooses the tables to return (default: every kind but junctions and pipes, which can
 be large); memory grows as scenarios × kept rows; `summary(k)` is always there. `year.solution(k)` solves scenario `k` again with
-every table, and `batch.network(&net, k)` gives its network.
+every table, and `batch.network(&net, k)` gives its network. The same profiles drive
+[the lowest supply temperature](@/docs/supply-temperature.md) of every scenario.
 
 ## Python
 
@@ -109,7 +110,7 @@ the error a single solve of that scenario raises; its rows are `NaN`, its summar
 
 Scenarios run in blocks of 64 consecutive scenarios. Within a block each starts from the
 flows and temperatures of the one before and reuses its matrix structure, which makes a
-scenario about 1.45 times as fast as a solve on its own; blocks spread over the cores. Each
+scenario about 1.5 times as fast as a solve on its own; blocks spread over the cores. Each
 block starts cold, so the results do not depend on the number of threads, bit for bit, and
 the first scenario of each block equals its single solve exactly. The others agree with
 their single solves within the tolerances. [Methods](@/docs/methods.md#batches) has the

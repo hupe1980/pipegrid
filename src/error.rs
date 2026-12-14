@@ -119,6 +119,8 @@ pub enum Stage {
     Hydraulic,
     /// The alternation of hydraulics and temperatures.
     Coupling,
+    /// The search of the lowest supply temperature ([`crate::SupplySearch`]).
+    Search,
 }
 
 impl Stage {
@@ -128,6 +130,7 @@ impl Stage {
         match self {
             Stage::Hydraulic => "hydraulic",
             Stage::Coupling => "coupling",
+            Stage::Search => "search",
         }
     }
 }

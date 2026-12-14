@@ -1,0 +1,29 @@
+cff-version: 1.2.0
+message: "If you use pipegrid in research, please cite it as below."
+type: software
+title: "pipegrid: steady-state flow in district-heating and gas networks in pure Rust"
+abstract: >-
+  Pressures, mass flows and temperatures of district-heating and gas networks, radial and
+  meshed: hydraulics by the global gradient algorithm, exact pipe heat losses, low- and
+  medium-pressure gas, time series of a year in seconds and the lowest supply temperature
+  that serves every substation. Bitwise identical results on every platform. A Rust crate
+  and a Python package.
+authors:
+  - family-names: Hübner
+    given-names: Frank
+    alias: hupe1980
+version: 0.3.0
+date-released: 2026-12-14
+license:
+  - MIT
+  - Apache-2.0
+repository-code: "https://github.com/hupe1980/pipegrid"
+url: "https://hupe1980.github.io/pipegrid/"
+keywords:
+  - district heating
+  - gas network
+  - pipe network
+  - hydraulics
+  - heat losses
+  - supply temperature
+  - pandapipes

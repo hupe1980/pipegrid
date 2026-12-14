@@ -38,6 +38,10 @@ demand = 150 + 100 * np.cos(2 * np.pi * hours / 8760)  # kW, every consumer
 year = net.solve_batch({"consumers": {"heat_kw": demand}})  # a year of hours, every core
 year.consumers["dp_bar"].min(axis=0)  # the worst hour of every consumer
 year.summary["heat_loss_kw"].sum() / 1e3  # MWh lost in the year
+
+# The lowest plant supply temperature that serves every consumer's min_supply_c, hour by hour
+curve = net.lowest_supply({"consumers": {"heat_kw": demand}}, floor_c=55, ceiling_c=95)
+curve.supply_c, curve.consumer  # °C per hour, and the consumer that sets it
 ```
 
 ```python

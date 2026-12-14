@@ -34,10 +34,10 @@ pub(crate) fn colebrook(re: f64, rel: f64) -> (f64, f64) {
     // Clamond (2009), eq. (9)–(12), with 2·2.51·3.71 = 18.6242 in place of his 18.574:
     // X1 = K·R·ln(10)/18.6242, X2 = ln(R·ln(10)/5.02).
     let x1 = rel * re * 0.123_634_040_280_605_14;
-    let x2 = re.ln() - 0.779_397_488_455_682;
+    let x2 = crate::math::ln(re) - 0.779_397_488_455_682;
     let mut f = x2 - 0.2;
     for _ in 0..2 {
-        let e = ((x1 + f).ln() + f - x2) / (1.0 + x1 + f);
+        let e = (crate::math::ln(x1 + f) + f - x2) / (1.0 + x1 + f);
         f -= (1.0 + x1 + f + 0.5 * e) * e * (x1 + f) / (1.0 + x1 + f + e * (1.0 + e / 3.0));
     }
     let s_over = 1.151_292_546_497_022_8 / f; // 0.5·ln(10)/F = 1/√λ
@@ -89,7 +89,7 @@ mod tests {
 
     /// Colebrook by bisection on 1/√f: an independent reference.
     fn colebrook_bisect(re: f64, rel: f64) -> f64 {
-        let g = |s: f64| s + 2.0 * (rel / 3.71 + 2.51 * s / re).log10();
+        let g = |s: f64| s + 2.0 * crate::math::ln(rel / 3.71 + 2.51 * s / re) / core::f64::consts::LN_10;
         let (mut lo, mut hi) = (0.5, 50.0);
         for _ in 0..200 {
             let mid = f64::midpoint(lo, hi);

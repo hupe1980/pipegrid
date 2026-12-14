@@ -14,6 +14,8 @@
 //! Against `OpenModelica` and STANET, pipegrid must be no further off than pandapipes: by at
 //! most 1 mbar more in pressure (plus the same hydrostatic allowance), 0.1 K more in pipe
 //! outlet temperature, and in velocity at most twice pandapipes' deviation or 5 mm/s more.
+// Test inputs and references may use the platform's functions; the crate does not.
+#![allow(clippy::disallowed_methods)]
 
 use std::path::Path;
 use std::time::Instant;
@@ -284,4 +286,47 @@ fn schutterwald_year_is_fast() {
     );
     // Measured 1.45×; the margin absorbs timing noise.
     assert!(cold >= 1.3 * warm, "batch {warm:.2} s vs one by one {cold:.2} s");
+}
+
+/// The lowest supply temperature for a year of hours on the Schutterwald heat network: every
+/// consumer needs 60 °C, every fifth (domestic hot water) 65 °C, demand as in the timed year.
+/// Its substations hold their mass flow, so the answer is the same every hour; the search still
+/// brackets and closes it hour by hour.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "timed in release builds: cargo test --release")]
+fn schutterwald_supply_year_is_fast() {
+    use pipegrid::{Batch, Kind, Options, SupplySearch};
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/oracle");
+    let mut net = load(&dir.join("schutterwald_heat_stanet.json")).net;
+    for (i, c) in net.consumers.iter_mut().enumerate() {
+        c.min_supply = Some(pipegrid::units::celsius(if i % 5 == 0 { 65.0 } else { 60.0 }));
+    }
+    let design: Vec<f64> = net.consumers.iter().map(|c| c.demand.0 / 1e3).collect();
+    let ids: Vec<usize> = (0..design.len()).collect();
+    let values: Vec<f64> = (0..8760_u32)
+        .flat_map(|k| {
+            let season = 0.55 + 0.45 * (2.0 * std::f64::consts::PI * f64::from(k / 24) / 365.0).cos();
+            let daily = 1.0 + 0.25 * (2.0 * std::f64::consts::PI * (f64::from(k % 24) - 7.0) / 24.0).cos();
+            design.iter().map(move |d| d * (season * daily).max(0.05))
+        })
+        .collect();
+    let batch = Batch::new(8760).set(Kind::Consumer, "heat_kw", &ids, values);
+    let search = SupplySearch::new(pipegrid::units::celsius(55.0), pipegrid::units::celsius(95.0));
+    let start = Instant::now();
+    let curve = net.lowest_supply(&batch, &search, &Options::default()).unwrap();
+    let s = start.elapsed().as_secs_f64();
+    assert_eq!(curve.failed(), 0, "{:?}", curve.points().iter().find_map(|p| p.as_ref().err()));
+    let solves: u32 = curve.points().iter().map(|p| p.as_ref().map_or(0, |p| p.solves)).sum();
+    let per_hour = f64::from(solves) / 8760.0;
+    let threads = std::thread::available_parallelism().map_or(1, usize::from);
+    let (lo, hi) = curve
+        .points()
+        .iter()
+        .filter_map(|p| p.as_ref().ok())
+        .fold((f64::MAX, f64::MIN), |(a, b), p| (a.min(p.supply.celsius()), b.max(p.supply.celsius())));
+    println!(
+        "lowest supply for a year of hours: {s:.2} s on {threads} threads, {per_hour:.2} solves per hour, {lo:.2}–{hi:.2} °C"
+    );
+    assert!(s < 10.0, "{s:.2} s");
+    assert!(per_hour <= 6.0, "{per_hour:.2} solves per hour");
 }

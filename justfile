@@ -17,6 +17,8 @@ doctor:
     rustup toolchain list | grep -q '^1.85.0' && echo "ok       rust 1.85.0 (MSRV)" || echo "missing  rustup toolchain install 1.85.0"
     rustup toolchain list | grep -q '^nightly' && echo "ok       nightly (docs)" || echo "missing  rustup toolchain install nightly"
     rustup target list --installed | grep -q '^wasm32-unknown-unknown' && echo "ok       wasm32 target" || echo "missing  rustup target add wasm32-unknown-unknown"
+    rustup target list --installed | grep -q '^wasm32-wasip1' && echo "ok       wasm32-wasip1 target" || echo "missing  rustup target add wasm32-wasip1"
+    command -v node >/dev/null && echo "ok       node (runs the WASI tests)" || echo "missing  node"
 
 test:
     cargo test --locked
@@ -33,13 +35,14 @@ lint:
 fmt:
     cargo fmt --all
 
-# The crate builds for WebAssembly.
+# The crate builds for WebAssembly and computes there the pinned digests of tests/portable.rs.
 wasm:
-    cargo build --locked --target wasm32-unknown-unknown
+    cargo build --locked --lib --target wasm32-unknown-unknown
+    CARGO_TARGET_WASM32_WASIP1_RUNNER="node --no-warnings tools/wasi.mjs" cargo test --locked --target wasm32-wasip1 --test portable
 
 # The solve of the 2,559-junction Schutterwald network, timed (release build).
 speed:
-    cargo test --locked --release --test oracle schutterwald_ -- --nocapture
+    cargo test --locked --release --test oracle schutterwald_ -- --nocapture --test-threads=1
 
 # Rewrite the pandapipes fixtures in tests/data/oracle (needs uv; runs outside the crate).
 oracle:

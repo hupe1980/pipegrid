@@ -60,6 +60,7 @@ __all__ = [
     "Report",
     "Solution",
     "Summary",
+    "SupplyCurve",
     "Table",
     "UnsuppliedError",
     "UnsupportedError",
@@ -400,6 +401,70 @@ class BatchSolution:
         return f"BatchSolution({len(self)} scenarios, {self.failed} failed; kept: {kept})"
 
 
+class SupplyCurve:
+    """The answer of :meth:`Network.lowest_supply`: per scenario the lowest supply
+    temperature, what sets it, and the summary of the network at it."""
+
+    def __init__(self, native: _native.SupplyCurve) -> None:
+        self._native = native
+        self._table: Table | None = None
+
+    def __len__(self) -> int:
+        """Number of scenarios."""
+        return len(self._native)
+
+    @property
+    def table(self) -> Table:
+        """One row per scenario: ``supply_c``, ``set_by``, ``consumer``, ``solves`` and the
+        columns of :attr:`BatchSolution.summary` at the answer; ``NaN``, ``-1`` and
+        ``None`` where a scenario has no answer."""
+        if self._table is None:
+            self._table = Table({c: _column(d, data) for c, d, data in self._native.table()})
+        return self._table
+
+    @property
+    def supply_c(self) -> npt.NDArray[np.float64]:
+        """The lowest supply temperature in °C; ``NaN`` where a scenario has none."""
+        return self.table["supply_c"]
+
+    @property
+    def set_by(self) -> npt.NDArray[Any]:
+        """What sets it: ``"supply"`` (a consumer's ``min_supply_c``), ``"dp"`` (its
+        ``min_dp_bar``) or ``"floor"``; ``None`` where a scenario has no answer."""
+        return self.table["set_by"]
+
+    @property
+    def consumer(self) -> npt.NDArray[np.int64]:
+        """The id of the consumer that sets it; ``-1`` at the floor or without an answer."""
+        return self.table["consumer"]
+
+    @property
+    def ok(self) -> npt.NDArray[np.bool_]:
+        """Per scenario: whether it has an answer."""
+        return np.asarray(~np.isnan(self.supply_c))
+
+    @property
+    def failed(self) -> int:
+        """Number of scenarios without an answer."""
+        return int(len(self) - np.count_nonzero(self.ok))
+
+    @property
+    def errors(self) -> dict[int, Error]:
+        """The error of every scenario without an answer, by scenario."""
+        return dict(self._native.errors())
+
+    def solution(self, k: int) -> Solution:
+        """Scenario ``k`` solved at its answer, with every table."""
+        return Solution(self._native.solution(k))
+
+    def to_pandas(self) -> pandas.DataFrame:
+        """:attr:`table` as a pandas DataFrame (needs pandas)."""
+        return self.table.to_pandas()
+
+    def __repr__(self) -> str:
+        return f"SupplyCurve({len(self)} scenarios, {self.failed} without an answer)"
+
+
 def _number(value: Any, kind: str, field: str) -> Any:
     if isinstance(value, bool) or not isinstance(value, int | float | np.integer | np.floating):
         return value
@@ -621,11 +686,15 @@ class Network:
         dt_k: float | None = None,
         return_c: float | None = None,
         mdot_kg_per_s: float | None = None,
+        min_supply_c: float | None = None,
+        min_dp_bar: float | None = None,
         in_service: bool | None = None,
         name: str | None = None,
     ) -> int:
         """Add a consumer drawing ``heat_kw`` from supply (``inlet``) to return (``outlet``),
-        controlled by exactly one of ``dt_k``, ``return_c`` and ``mdot_kg_per_s``."""
+        controlled by exactly one of ``dt_k``, ``return_c`` and ``mdot_kg_per_s``.
+        ``min_supply_c`` and ``min_dp_bar`` are what it needs at its inlet; only
+        :meth:`Network.lowest_supply` reads them."""
         return self._add(
             "consumer",
             inlet=inlet,
@@ -634,6 +703,8 @@ class Network:
             dt_k=dt_k,
             return_c=return_c,
             mdot_kg_per_s=mdot_kg_per_s,
+            min_supply_c=min_supply_c,
+            min_dp_bar=min_dp_bar,
             in_service=in_service,
             name=name,
         )
@@ -657,6 +728,38 @@ class Network:
                 max_coupling_iterations,
             )
         )
+
+    def _profiles(
+        self, profiles: Mapping[str, Mapping[str, Any]] | None, scenarios: int | None
+    ) -> tuple[int, list[tuple[str, str, list[int] | None, bytes]]]:
+        raw: list[tuple[str, str, list[int] | None, bytes]] = []
+        n = scenarios
+        for kind, fields in (profiles or {}).items():
+            fields = dict(fields)
+            ids = fields.pop("id", None)
+            id_list = (
+                None if ids is None else [int(i) for i in np.asarray(ids, dtype=np.int64).ravel()]
+            )
+            width = len(id_list) if id_list is not None else self._native.count(kind)
+            for field, values in fields.items():
+                a = np.asarray(values, dtype=np.float64)
+                where = f"profiles[{kind!r}][{field!r}]"
+                if a.ndim not in (1, 2):
+                    raise ValueError(
+                        f"{where}: shape (scenarios,) or (scenarios, elements), not {a.shape}"
+                    )
+                if n is None:
+                    n = a.shape[0]
+                elif a.shape[0] != n:
+                    raise ValueError(f"{where}: {a.shape[0]} scenarios, not {n}")
+                if a.ndim == 1:
+                    a = np.broadcast_to(a[:, None], (n, width))
+                elif a.shape[1] != width:
+                    raise ValueError(f"{where}: {a.shape[1]} elements, not {width}")
+                raw.append((kind, field, id_list, np.ascontiguousarray(a, dtype="<f8").tobytes()))
+        if n is None:
+            raise ValueError("give profiles or the number of scenarios")
+        return n, raw
 
     def solve_batch(
         self,
@@ -695,38 +798,70 @@ class Network:
             >>> day.feeds["mdot_kg_per_s"].shape
             (24, 1)
         """
-        raw: list[tuple[str, str, list[int] | None, bytes]] = []
-        n = scenarios
-        for kind, fields in (profiles or {}).items():
-            fields = dict(fields)
-            ids = fields.pop("id", None)
-            id_list = (
-                None if ids is None else [int(i) for i in np.asarray(ids, dtype=np.int64).ravel()]
-            )
-            width = len(id_list) if id_list is not None else self._native.count(kind)
-            for field, values in fields.items():
-                a = np.asarray(values, dtype=np.float64)
-                where = f"profiles[{kind!r}][{field!r}]"
-                if a.ndim not in (1, 2):
-                    raise ValueError(
-                        f"{where}: shape (scenarios,) or (scenarios, elements), not {a.shape}"
-                    )
-                if n is None:
-                    n = a.shape[0]
-                elif a.shape[0] != n:
-                    raise ValueError(f"{where}: {a.shape[0]} scenarios, not {n}")
-                if a.ndim == 1:
-                    a = np.broadcast_to(a[:, None], (n, width))
-                elif a.shape[1] != width:
-                    raise ValueError(f"{where}: {a.shape[1]} elements, not {width}")
-                raw.append((kind, field, id_list, np.ascontiguousarray(a, dtype="<f8").tobytes()))
-        if n is None:
-            raise ValueError("give profiles or the number of scenarios")
+        n, raw = self._profiles(profiles, scenarios)
         return BatchSolution(
             self._native.solve_batch(
                 n,
                 raw,
                 None if keep is None else list(keep),
+                threads,
+                max_scenarios,
+                pressure_tolerance_pa,
+                temperature_tolerance_k,
+                max_iterations,
+                max_coupling_iterations,
+            )
+        )
+
+    def lowest_supply(
+        self,
+        profiles: Mapping[str, Mapping[str, Any]] | None = None,
+        *,
+        floor_c: float,
+        ceiling_c: float,
+        tolerance_k: float | None = None,
+        plants: Sequence[int] | None = None,
+        scenarios: int | None = None,
+        threads: int | None = None,
+        max_scenarios: int | None = None,
+        pressure_tolerance_pa: float | None = None,
+        temperature_tolerance_k: float | None = None,
+        max_iterations: int | None = None,
+        max_coupling_iterations: int | None = None,
+    ) -> SupplyCurve:
+        """The lowest plant supply temperature of every scenario that still gives each
+        consumer its ``min_supply_c`` and ``min_dp_bar``, and the consumer that sets it.
+
+        The searched plants (``plants``, default all) move together by one offset between
+        ``floor_c`` and ``ceiling_c``; the answer is within ``tolerance_k`` (0.01 K) above
+        the true one. ``profiles`` and the other arguments are those of
+        :meth:`solve_batch`. A scenario no temperature up to the ceiling serves has an error
+        naming the consumer: see :attr:`SupplyCurve.errors`. Steady state: a lower bound for
+        planning, not a schedule.
+
+            >>> net = Network(ambient_c=10)
+            >>> s, r, a, b = net.junctions(4)
+            >>> net.plant(r, s, supply_pressure_bar=6, lift_bar=2, supply_c=90)
+            0
+            >>> net.pipe(s, a, length_m=2000, inner_diameter_mm=80, heat_loss_w_per_mk=0.4)
+            0
+            >>> net.pipe(b, r, length_m=2000, inner_diameter_mm=80)
+            1
+            >>> net.consumer(a, b, heat_kw=50, return_c=40, min_supply_c=65)
+            0
+            >>> curve = net.lowest_supply(floor_c=50, ceiling_c=110, scenarios=1)
+            >>> curve.set_by[0], int(curve.consumer[0])
+            ('supply', 0)
+        """
+        n, raw = self._profiles(profiles, scenarios)
+        return SupplyCurve(
+            self._native.lowest_supply(
+                n,
+                raw,
+                floor_c,
+                ceiling_c,
+                tolerance_k,
+                None if plants is None else [int(p) for p in plants],
                 threads,
                 max_scenarios,
                 pressure_tolerance_pa,

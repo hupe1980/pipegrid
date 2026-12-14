@@ -1,0 +1,95 @@
++++
+title = "Supply temperature"
+description = "The lowest plant supply temperature that still serves every consumer of a district-heating network, hour by hour over a year, and the consumer that sets it, in Rust and Python."
+weight = 27
++++
+
+How low can the plant go? For every scenario of a [batch](@/docs/time-series.md), pipegrid
+finds the lowest supply temperature at which every consumer gets the supply temperature and
+differential pressure it needs, and names the consumer that sets it. Lower supply
+temperatures mean lower heat losses and room for heat pumps and waste heat; the curve over
+a year shows where and when the network holds them back.
+
+## Rust
+
+```rust
+use pipegrid::prelude::*;
+use pipegrid::{Batch, Kind, SetBy, SupplySearch};
+
+fn main() -> Result<(), Error> {
+    let mut net = Network::new();
+    let s: [_; 3] = net.junctions(); // supply line
+    let r: [_; 3] = net.junctions(); // return line
+    net.add(Plant::with_lift(r[0], s[0], bar(6.0), bar(3.0), celsius(80.0)));
+    for i in 0..2 {
+        let pipe = |a, b| Pipe::new(a, b, m(800.0), mm(100.0)).heat_loss(w_per_mk(0.4));
+        net.add(pipe(s[i], s[i + 1]));
+        net.add(pipe(r[i + 1], r[i]));
+        net.add(
+            Consumer::with_return_temperature(s[i + 1], r[i + 1], kw(200.0), celsius(40.0))
+                .min_supply(celsius(60.0 + 5.0 * i as f64)) // °C it needs at its inlet
+                .min_dp(bar(0.3)), // and the differential pressure
+        );
+    }
+
+    // A day of hours: the demand follows the clock.
+    let demand: Vec<f64> = (0..24)
+        .flat_map(|h| [1.0, 0.8].map(|f| f * (120.0 + 80.0 * (h as f64 / 24.0 * 6.28).cos())))
+        .collect();
+    let day = Batch::new(24).set(Kind::Consumer, "heat_kw", &[0, 1], demand);
+    let search = SupplySearch::new(celsius(55.0), celsius(95.0));
+    let curve = net.lowest_supply(&day, &search, &Options::default())?;
+
+    for (h, point) in curve.points().iter().enumerate() {
+        let point = point.as_ref().map_err(Clone::clone)?;
+        let by = match point.set_by {
+            SetBy::Supply(c) => format!("supply of consumer {}", c.index()),
+            SetBy::DifferentialPressure(c) => format!("dp of consumer {}", c.index()),
+            SetBy::Floor => "the floor".into(),
+        };
+        println!("{h:2}: {:.2} °C, set by {by}", point.supply.celsius());
+    }
+    Ok(())
+}
+```
+
+## Python
+
+```python
+curve = net.lowest_supply(
+    {"consumers": {"heat_kw": demand}},  # (hours, consumers), as in solve_batch
+    floor_c=55,
+    ceiling_c=95,
+)
+curve.supply_c  # °C per hour
+curve.set_by  # "supply", "dp" or "floor"
+curve.consumer  # the consumer that sets it, -1 at the floor
+curve.to_pandas()  # with the summary of the network at each answer
+```
+
+Requirements are consumer fields: `min_supply_c` and `min_dp_bar` in pipegrid JSON and the
+Python builder, `.min_supply()` and `.min_dp()` in Rust. Profiles can set them per hour.
+
+## What the answer means
+
+- **Served.** Every consumer that draws heat gets at least `min_supply_c` at its inlet and
+  `min_dp_bar` across it. Consumers without requirements, without demand or out of service
+  impose nothing; without any requirement the answer is the floor.
+- **Within the tolerance.** The answer serves every consumer and the answer minus the
+  tolerance (0.01 K by default) does not, unless it is the floor. Every point is a converged
+  solve, `curve.solution(k)` returns it.
+- **Plants.** The searched plants (default: all in service) supply the same temperature;
+  `SupplySearch::plants` (Python `plants=`) names them, the others keep their own.
+- **Failures.** A scenario that the ceiling does not serve is an error naming the consumer
+  and its shortfall; it does not stop the others. Bad settings (floor above ceiling, a
+  tolerance below 10⁻⁶ K, unknown plants) are reported at once, before any solve.
+- **Steady state.** Each hour is a steady state: the curve is a lower bound for planning,
+  not a setpoint schedule. The travel time of water and heat stored in pipes are outside
+  the [scope](@/docs/scope.md).
+
+## Speed
+
+A search takes about two solves per hour: each hour starts from the answer of the hour
+before. A year of hours of the 488-junction Schutterwald heat network takes 1 s on 14
+cores, and the results do not depend on the number of threads.
+[Methods](@/docs/methods.md#supply-temperature) has the algorithm.

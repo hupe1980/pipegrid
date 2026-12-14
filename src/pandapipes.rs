@@ -579,6 +579,8 @@ fn build(
             outlet,
             demand: Watts(q),
             control,
+            min_supply: None,
+            min_dp: None,
             in_service: t.flag(r, "in_service") && alive(&live, &[inlet, outlet]),
             name,
         });

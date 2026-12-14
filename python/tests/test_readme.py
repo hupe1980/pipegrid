@@ -8,6 +8,7 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 from conftest import heat_ring
 
@@ -69,6 +70,25 @@ def test_the_time_series_guide_runs() -> None:
     year = namespace["year"]
     assert isinstance(year, pipegrid.BatchSolution)
     assert len(year) == 8760 and year.failed == 0
+
+
+def test_the_supply_temperature_guide_runs() -> None:
+    guide = ROOT / "site" / "content" / "docs" / "supply-temperature.md"
+    net = pipegrid.Network()
+    s, r = net.junctions(3), net.junctions(3)
+    net.plant(r[0], s[0], supply_pressure_bar=6, supply_c=80, lift_bar=3)
+    for i in range(2):
+        net.pipe(s[i], s[i + 1], length_m=800, inner_diameter_mm=100, heat_loss_w_per_mk=0.4)
+        net.pipe(r[i + 1], r[i], length_m=800, inner_diameter_mm=100, heat_loss_w_per_mk=0.4)
+        net.consumer(s[i + 1], r[i + 1], heat_kw=200, return_c=40, min_supply_c=60 + 5 * i)
+    hours = np.arange(24)
+    demand = np.outer(120 + 80 * np.cos(hours / 24 * 6.28), [1.0, 0.8])
+    namespace: dict[str, object] = {"net": net, "demand": demand}
+    for block in _blocks(guide):
+        exec(compile(block, str(guide), "exec"), namespace)
+    curve = namespace["curve"]
+    assert isinstance(curve, pipegrid.SupplyCurve)
+    assert curve.failed == 0 and set(curve.consumer) == {1}
 
 
 def test_the_gas_guide_runs(capsys: pytest.CaptureFixture[str]) -> None:

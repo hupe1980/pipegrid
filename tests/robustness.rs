@@ -1,5 +1,7 @@
 //! Untrusted input: malformed files fail with an error, never a panic; limits hold; results
 //! are deterministic.
+// Test inputs and references may use the platform's functions; the crate does not.
+#![allow(clippy::disallowed_methods)]
 
 use std::path::Path;
 

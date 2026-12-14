@@ -147,7 +147,7 @@ fn consumer_transfer(
 }
 
 /// Whether a consumer draws water at all.
-fn consumer_flows(c: &crate::model::Consumer) -> bool {
+pub(crate) fn consumer_flows(c: &crate::model::Consumer) -> bool {
     c.in_service
         && match c.control {
             ConsumerControl::MassFlow(m) => m.0 > 0.0,
@@ -403,6 +403,16 @@ pub(crate) fn solve(
         .chain(net.sources.iter().filter(|s| s.in_service).filter_map(|s| s.temperature.map(|t| t.0)))
         .fold(f64::NAN, f64::max);
     let t0 = if hottest.is_finite() { hottest } else { ambient };
+    // No water gets hotter than its hottest inflow or surroundings: a consumer returning at
+    // that temperature or above cannot be served at all.
+    let warmest = net.pipes.iter().filter_map(|p| p.ambient.map(|a| a.0)).fold(t0.max(ambient), f64::max);
+    for (i, c) in net.consumers.iter().enumerate() {
+        if let (true, ConsumerControl::ReturnTemperature(tr)) = (consumer_flows(c), c.control) {
+            if warmest - tr.0 <= 1e-3 {
+                return Err(return_too_high(net, i, warmest, tr.0));
+            }
+        }
+    }
     let mut t: Vec<f64> =
         (0..nj).map(|j| if supplied.get(j).copied().unwrap_or(false) { t0 } else { f64::NAN }).collect();
     let mut p = vec![f64::NAN; nj];
@@ -474,6 +484,10 @@ pub(crate) fn solve(
     let mut hydraulic_iterations = 0;
     let mut coupling = 0;
     let mut cflow = vec![0.0; net.consumers.len()];
+    // Per consumer: the fraction of its plain flow update taken, and its last log flow and
+    // update.
+    let mut relax = vec![1.0; net.consumers.len()];
+    let mut turns = vec![(f64::NAN, f64::NAN); net.consumers.len()];
     let mut injection = vec![0.0; nj];
     let mut edges: Vec<Edge> = Vec::with_capacity(active.len());
     loop {
@@ -538,19 +552,43 @@ pub(crate) fn solve(
             };
             edges.push(Edge { from: f, to, c, law });
         }
-        // Consumer flows from the current temperatures.
+        // Consumer flows from the current temperatures. A consumer returning at a fixed
+        // temperature draws more the colder its supply, and its supply cools the more slowly it
+        // draws: at low load the plain update `m ← Q/(h(T_in) − h(T_r))` overshoots. Its flow
+        // takes the secant step of that update on the logarithm of the flow (Wegstein, J.H.
+        // (1958), Accelerating convergence of iterative processes, Comm. ACM 1(6), 9–13),
+        // bounded to a factor of e² per step, else the plain update damped by half at each
+        // turn. An iterate whose supply is not above the return asks for four times the flow.
         let mut s = s_base.clone();
         for (i, c) in net.consumers.iter().enumerate() {
             let m = if consumer_flows(c) {
                 let t_in = at(&t, c.inlet.0);
-                if coupling > 1 {
-                    if let ConsumerControl::ReturnTemperature(tr) = c.control {
-                        if t_in - tr.0 <= 1e-3 {
-                            return Err(return_too_high(net, i, t_in, tr.0));
+                let prev = at(&cflow, i);
+                match c.control {
+                    ConsumerControl::ReturnTemperature(tr) if coupling > 1 && prev > 0.0 => {
+                        let target =
+                            if t_in - tr.0 > 1e-3 { consumer_flow(c, t_in, fluid) } else { 4.0 * prev };
+                        let (x, step) = (crate::math::ln(prev), crate::math::ln(target / prev));
+                        match (relax.get_mut(i), turns.get_mut(i)) {
+                            (Some(w), Some((last_x, last_step))) => {
+                                let slope = (step - *last_step) / (x - *last_x);
+                                let secant = -step / slope;
+                                let next = if secant.is_finite() && secant * step > 0.0 {
+                                    x + secant.clamp(-2.0, 2.0)
+                                } else {
+                                    if step * *last_step < 0.0 {
+                                        *w *= 0.5;
+                                    }
+                                    x + *w * step
+                                };
+                                (*last_x, *last_step) = (x, step);
+                                crate::math::exp(next)
+                            }
+                            _ => target,
                         }
                     }
+                    _ => consumer_flow(c, t_in, fluid),
                 }
-                consumer_flow(c, t_in, fluid)
             } else {
                 0.0
             };
@@ -566,21 +604,28 @@ pub(crate) fn solve(
         // In a gas network a squared-pressure residual ε is a pressure residual ε/(2·p).
         let scale = if gas.is_some() { squared(&pa) } else { 1.0 };
         settings.tolerance = options.pressure_tolerance.0 * scale;
-        let outcome = hydraulic::solve(hsys, &edges, &s, &mut q, &mut p, &settings).map_err(|e| match e {
-            hydraulic::Failure::NotConverged { iterations, residual, worst } => {
-                Error::NotConverged(Box::new(NotConverged {
-                    stage: Stage::Hydraulic,
-                    iterations,
-                    residual: residual / scale,
-                    tolerance: options.pressure_tolerance.0,
-                    unit: "Pa",
-                    worst: active.get(worst).map(|&(_, _, of)| edge_ref(net, of)),
-                }))
+        // A consumer whose supply is not above its return asks for ever more flow: when the
+        // pressures then fail, that consumer is the cause.
+        let outcome = hydraulic::solve(hsys, &edges, &s, &mut q, &mut p, &settings).map_err(|e| {
+            if let Some(cause) = starved(net, &t) {
+                return cause;
             }
-            hydraulic::Failure::Singular => singular(
-                "the pressure equations are singular or diverge",
-                "check for loops of pumps or ideal connections between different fixed pressures",
-            ),
+            match e {
+                hydraulic::Failure::NotConverged { iterations, residual, worst } => {
+                    Error::NotConverged(Box::new(NotConverged {
+                        stage: Stage::Hydraulic,
+                        iterations,
+                        residual: residual / scale,
+                        tolerance: options.pressure_tolerance.0,
+                        unit: "Pa",
+                        worst: active.get(worst).map(|&(_, _, of)| edge_ref(net, of)),
+                    }))
+                }
+                hydraulic::Failure::Singular => singular(
+                    "the pressure equations are singular or diverge",
+                    "check for loops of pumps or ideal connections between different fixed pressures",
+                ),
+            }
         })?;
         hydraulic_iterations += outcome.iterations;
         residuals.extend(outcome.residuals.iter().map(|r| r / scale));
@@ -648,7 +693,7 @@ pub(crate) fn solve(
                     Some(x) if mass > 0.0 => {
                         let cp = fluid.heat_capacity(props(at(&t, up)));
                         let ta = x.ambient.map_or(ambient, |v| v.0);
-                        let a = (-x.heat_loss.0 * x.length.0 / (mass * cp)).exp();
+                        let a = crate::math::exp(-x.heat_loss.0 * x.length.0 / (mass * cp));
                         (a, ta * (1.0 - a))
                     }
                     _ => (1.0, 0.0),
@@ -704,12 +749,32 @@ pub(crate) fn solve(
             }
         }
         t = t_new;
+        // The flows must be the ones the new temperatures call for: a consumer's gap, as the
+        // supply temperature it amounts to (K), counts as a change.
+        for (i, c) in net.consumers.iter().enumerate() {
+            let m = at(&cflow, i);
+            if let (true, ConsumerControl::ReturnTemperature(tr)) = (m > 0.0, c.control) {
+                let t_in = at(&t, c.inlet.0);
+                let gap = if t_in - tr.0 > 1e-3 {
+                    crate::math::ln(consumer_flow(c, t_in, fluid) / m).abs() * (t_in - tr.0)
+                } else {
+                    f64::INFINITY
+                };
+                if gap.is_nan() || gap > change {
+                    change = gap;
+                    worst = c.inlet.0;
+                }
+            }
+        }
         let error = fixed_point_distance(change, changes.last().copied());
         changes.push(change);
         if coupling > 1 && error <= options.temperature_tolerance.0 {
             break;
         }
         if coupling >= options.max_coupling_iterations {
+            if let Some(cause) = starved(net, &t) {
+                return Err(cause);
+            }
             return Err(Error::NotConverged(Box::new(NotConverged {
                 stage: Stage::Coupling,
                 iterations: coupling,
@@ -718,6 +783,16 @@ pub(crate) fn solve(
                 unit: "K",
                 worst: Some(junction_ref(net, worst)),
             })));
+        }
+    }
+
+    // Every consumer returning at a fixed temperature gets a supply above it.
+    for (i, c) in net.consumers.iter().enumerate() {
+        if let (true, ConsumerControl::ReturnTemperature(tr)) = (at(&cflow, i) > 0.0, c.control) {
+            let t_in = at(&t, c.inlet.0);
+            if t_in - tr.0 <= 1e-3 {
+                return Err(return_too_high(net, i, t_in, tr.0));
+            }
         }
     }
 
@@ -815,7 +890,7 @@ pub(crate) fn solve(
                 let t_out = if gas.is_some() {
                     t_in
                 } else if mass > 0.0 {
-                    let k = (-x.heat_loss.0 * x.length.0 / (mass * cp)).exp();
+                    let k = crate::math::exp(-x.heat_loss.0 * x.length.0 / (mass * cp));
                     ta + (t_in - ta) * k
                 } else {
                     at(&t, down)
@@ -1025,6 +1100,17 @@ fn below_vacuum(net: &Network, j: usize, absolute: f64) -> Error {
         message: format!("the absolute pressure would be {:.3} bar, below vacuum", absolute / 1e5),
         fix: "raise the supply pressure or lift, enlarge the pipes or reduce the demand".into(),
     }
+}
+
+/// The first flowing consumer returning at a fixed temperature whose supply is not above it.
+fn starved(net: &Network, t: &[f64]) -> Option<Error> {
+    net.consumers.iter().enumerate().find_map(|(i, c)| match c.control {
+        ConsumerControl::ReturnTemperature(tr) if consumer_flows(c) => {
+            let t_in = at(t, c.inlet.0);
+            (t_in - tr.0 <= 1e-3).then(|| return_too_high(net, i, t_in, tr.0))
+        }
+        _ => None,
+    })
 }
 
 fn return_too_high(net: &Network, i: usize, t_in: f64, t_return: f64) -> Error {

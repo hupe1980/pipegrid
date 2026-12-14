@@ -175,8 +175,8 @@ impl Gas {
         };
         // Smith, Van Ness & Abbott (2005), eq. 3.61–3.66.
         let tr = t / tc;
-        let b0 = 0.083 - 0.422 / tr.powf(1.6);
-        let b1 = 0.139 - 0.172 / tr.powf(4.2);
+        let b0 = 0.083 - 0.422 / crate::math::pow(tr, 1.6);
+        let b1 = 0.139 - 0.172 / crate::math::pow(tr, 4.2);
         R * tc / pc * (b0 + omega * b1)
     }
 }
@@ -434,7 +434,7 @@ impl Fluid {
             Kind::Water => {
                 // Popiel & Wojtkowiak (1998), eq. for ρ(t), t in °C.
                 let t = water_celsius(t.0);
-                999.796_84 + 0.068_317_355 * t - 0.010_740_248 * t * t + 0.000_821_409_05 * t.powf(2.5)
+                999.796_84 + 0.068_317_355 * t - 0.010_740_248 * t * t + 0.000_821_409_05 * t * t * t.sqrt()
                     - 2.303_098_8e-5 * t * t * t
             }
             Kind::Custom { density, .. } => density.at(t.0),
@@ -451,7 +451,7 @@ impl Fluid {
                 1.0 / (557.824_68 + 19.408_782 * t + 0.136_045_9 * t * t - 3.116_083_2e-4 * t * t * t)
             }
             Kind::Custom { viscosity, .. } => viscosity.at(t.0),
-            Kind::Gas(g) => g.viscosity * (t.0 / T0).powf(g.exponent),
+            Kind::Gas(g) => g.viscosity * crate::math::pow(t.0 / T0, g.exponent),
         }
     }
 
@@ -462,9 +462,9 @@ impl Fluid {
             Kind::Water => {
                 // Popiel & Wojtkowiak (1998), eq. for c_p(t), t in °C, kJ/(kg·K).
                 let t = water_celsius(t.0);
-                1e3 * (4.217_435_6 - 0.005_618_162_5 * t + 0.001_299_252_8 * t.powf(1.5)
+                1e3 * (4.217_435_6 - 0.005_618_162_5 * t + 0.001_299_252_8 * t * t.sqrt()
                     - 0.000_115_353_53 * t * t
-                    + 4.149_64e-6 * t.powf(2.5))
+                    + 4.149_64e-6 * t * t * t.sqrt())
             }
             Kind::Custom { heat_capacity, .. } => heat_capacity.at(t.0),
             // Gas networks are isothermal: no heat balance.
@@ -481,9 +481,9 @@ impl Fluid {
                 // Integral of the Popiel & Wojtkowiak (1998) c_p(t); linear beyond the range.
                 let h = |t: f64| {
                     1e3 * (4.217_435_6 * t - 0.005_618_162_5 * t * t / 2.0
-                        + 0.001_299_252_8 * t.powf(2.5) / 2.5
+                        + 0.001_299_252_8 * t * t * t.sqrt() / 2.5
                         - 0.000_115_353_53 * t * t * t / 3.0
-                        + 4.149_64e-6 * t.powf(3.5) / 3.5)
+                        + 4.149_64e-6 * t * t * t * t.sqrt() / 3.5)
                 };
                 let tc = t.0 - ZERO_CELSIUS;
                 let clamped = water_celsius(t.0);

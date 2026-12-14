@@ -256,6 +256,10 @@ struct ConsumerJson {
     return_c: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mdot_kg_per_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    min_supply_c: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    min_dp_bar: Option<f64>,
     #[serde(default = "yes")]
     in_service: bool,
 }
@@ -593,6 +597,8 @@ fn build(file: File, problems: &mut Vec<Problem>) -> Network {
             outlet: JunctionId(c.outlet),
             demand: Watts(c.heat_kw * 1e3),
             control,
+            min_supply: c.min_supply_c.map(c_to_k),
+            min_dp: c.min_dp_bar.map(|p| Pascals(p * PA_PER_BAR)),
             in_service: c.in_service,
             name: c.name,
         });
@@ -761,6 +767,8 @@ fn write(net: &Network) -> File {
                     ConsumerControl::MassFlow(m) => Some(m.0),
                     _ => None,
                 },
+                min_supply_c: x.min_supply.map(c),
+                min_dp_bar: x.min_dp.map(|p| p.0 / PA_PER_BAR),
                 in_service: x.in_service,
             })
             .collect(),

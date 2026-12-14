@@ -1,5 +1,7 @@
 //! Batches against single solves: the same results within the tolerances, the same bits for
 //! any thread count, failures that stay in their scenario.
+// Test inputs and references may use the platform's functions; the crate does not.
+#![allow(clippy::disallowed_methods)]
 
 use pipegrid::prelude::*;
 use pipegrid::{BLOCK, Batch, BatchSolution, Kind, Limits};

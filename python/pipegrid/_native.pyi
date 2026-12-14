@@ -12,6 +12,7 @@ __all__ = [
     "NotConvergedError",
     "ParseError",
     "Solution",
+    "SupplyCurve",
     "UnsuppliedError",
     "UnsupportedError",
     "__version__",
@@ -91,6 +92,21 @@ class Network:
         max_iterations: int | None = None,
         max_coupling_iterations: int | None = None,
     ) -> BatchSolution: ...
+    def lowest_supply(
+        self,
+        scenarios: int,
+        profiles: list[tuple[str, str, list[int] | None, bytes]],
+        floor_c: float,
+        ceiling_c: float,
+        tolerance_k: float | None = None,
+        plants: list[int] | None = None,
+        threads: int | None = None,
+        max_scenarios: int | None = None,
+        pressure_tolerance_pa: float | None = None,
+        temperature_tolerance_k: float | None = None,
+        max_iterations: int | None = None,
+        max_coupling_iterations: int | None = None,
+    ) -> SupplyCurve: ...
     def solve(
         self,
         pressure_tolerance_pa: float | None = None,
@@ -113,4 +129,11 @@ class BatchSolution:
     def summary(self) -> list[tuple[str, str, bytes]]: ...
     def kept(self) -> list[str]: ...
     def table(self, name: str) -> tuple[int, list[tuple[str, bytes]]] | None: ...
+    def solution(self, k: int) -> Solution: ...
+
+@final
+class SupplyCurve:
+    def __len__(self) -> int: ...
+    def table(self) -> list[tuple[str, str, Any]]: ...
+    def errors(self) -> list[tuple[int, Error]]: ...
     def solution(self, k: int) -> Solution: ...

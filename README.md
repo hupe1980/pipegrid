@@ -127,6 +127,10 @@ demand = 150 + 100 * np.cos(2 * np.pi * hours / 8760)  # kW, every consumer
 year = net.solve_batch({"consumers": {"heat_kw": demand}})  # a year of hours, every core
 year.consumers["dp_bar"].min(axis=0)  # the worst hour of every consumer
 year.summary["heat_loss_kw"].sum() / 1e3  # MWh lost in the year
+
+# The lowest plant supply temperature that serves every consumer's min_supply_c, hour by hour
+curve = net.lowest_supply({"consumers": {"heat_kw": demand}}, floor_c=55, ceiling_c=95)
+curve.supply_c, curve.consumer  # °C per hour, and the consumer that sets it
 ```
 
 ```python
@@ -153,10 +157,12 @@ pandapipes network directly. Every failure is a `pipegrid.Error` subclass with t
 | Errors | every problem of a network at once, with the element and a fix; a solve that misses its tolerance is an error, never a best effort |
 | Verified | analytic solutions, NIST compressibilities, and 54 pandapipes example networks (heat, water and gas) with their OpenModelica and STANET reference values ([verification](https://hupe1980.github.io/pipegrid/docs/verification/)) |
 | Time series | a year of hours or quarter-hours in one call: demand, temperature and switching profiles in, scenario × element arrays out, on every core, failures per scenario ([time series](https://hupe1980.github.io/pipegrid/docs/time-series/)) |
+| Supply temperature | the lowest plant supply temperature that gives every consumer its required supply temperature and differential pressure, hour by hour, and the consumer that sets it; a year of hours of the Schutterwald heat network in 1 s ([supply temperature](https://hupe1980.github.io/pipegrid/docs/supply-temperature/)) |
 | Speed | 3 ms for the 2559-junction Schutterwald water network, 0.8 ms for its 488-junction heat network, 4 ms for its gas network, where pandapipes takes 19 ms, 19 ms and 16 ms; a year of quarter-hours of the heat network in 2 s (`just speed`, `just speed-pandapipes`, Apple M4 Pro, 14 cores) |
 
 Pure Rust without `unsafe` and without a C toolchain; typed Python wheels for every
-platform; builds for WebAssembly; every dependency MIT or Apache-2.0. Every method is cited in the
+platform; builds for WebAssembly; the same results bit for bit on every platform; every
+dependency MIT or Apache-2.0. Every method is cited in the
 [documentation](https://hupe1980.github.io/pipegrid/docs/methods/).
 
 ## License

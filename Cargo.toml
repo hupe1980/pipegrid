@@ -14,8 +14,8 @@ categories = ["science", "simulation", "mathematics"]
 include = ["/src", "/examples", "/README.md", "/CHANGELOG.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
 
 [dependencies]
-# Sparse LU (MIT). No default features: no rayon (deterministic, wasm), no rand, no npy.
-faer = { version = "0.24", default-features = false, features = ["std", "sparse-linalg"] }
+# Elementary functions with the same bits on every platform (src/math.rs).
+libm = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
 
@@ -51,4 +51,4 @@ must_use_candidate = "allow"
 members = ["python"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"

@@ -613,6 +613,10 @@ pub struct Consumer {
     pub demand: Watts,
     /// How the flow follows from the demand.
     pub control: ConsumerControl,
+    /// The supply temperature it needs at its inlet, for [`Network::lowest_supply`].
+    pub min_supply: Option<Kelvin>,
+    /// The differential pressure it needs, for [`Network::lowest_supply`].
+    pub min_dp: Option<Pascals>,
     /// In service (default true).
     pub in_service: bool,
     /// An optional name.
@@ -654,7 +658,30 @@ impl Consumer {
     }
 
     fn new(inlet: JunctionId, outlet: JunctionId, demand: Watts, control: ConsumerControl) -> Consumer {
-        Consumer { inlet, outlet, demand, control, in_service: true, name: None }
+        Consumer {
+            inlet,
+            outlet,
+            demand,
+            control,
+            min_supply: None,
+            min_dp: None,
+            in_service: true,
+            name: None,
+        }
+    }
+
+    /// Needing a supply temperature of at least `t` at its inlet.
+    #[must_use]
+    pub fn min_supply(mut self, t: Kelvin) -> Consumer {
+        self.min_supply = Some(t);
+        self
+    }
+
+    /// Needing a differential pressure of at least `dp`.
+    #[must_use]
+    pub fn min_dp(mut self, dp: Pascals) -> Consumer {
+        self.min_dp = Some(dp);
+        self
     }
 
     /// Named.

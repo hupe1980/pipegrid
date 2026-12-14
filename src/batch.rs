@@ -55,7 +55,7 @@ pub struct Batch {
     scenarios: usize,
     profiles: Vec<Profile>,
     keep: Vec<Kind>,
-    threads: Option<usize>,
+    pub(crate) threads: Option<usize>,
     limits: Limits,
 }
 
@@ -134,7 +134,7 @@ impl Batch {
     }
 
     /// Every problem of the profiles at once; the field of every profile.
-    fn check(&self, net: &Network) -> Result<Vec<Field>, Error> {
+    pub(crate) fn check(&self, net: &Network) -> Result<Vec<Field>, Error> {
         self.limits.check_scenarios(self.scenarios)?;
         let mut problems = Vec::new();
         let mut fields = Vec::with_capacity(self.profiles.len());
@@ -205,7 +205,7 @@ impl Batch {
     }
 
     /// Scenario `k` of a checked batch.
-    fn apply(&self, net: &Network, fields: &[Field], k: usize) -> Network {
+    pub(crate) fn apply(&self, net: &Network, fields: &[Field], k: usize) -> Network {
         let mut out = net.clone();
         for (p, &field) in self.profiles.iter().zip(fields) {
             let n = p.ids.len();
@@ -222,13 +222,15 @@ impl Batch {
 
 /// A field a profile can set.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Field {
+pub(crate) enum Field {
     Ambient,
     InService,
     ConsumerHeat,
     ConsumerDrop,
     ConsumerReturn,
     ConsumerMass,
+    ConsumerMinSupply,
+    ConsumerMinDp,
     PlantPressure,
     PlantSupply,
     PlantLift,
@@ -251,6 +253,8 @@ impl Field {
                 ("dt_k", Field::ConsumerDrop),
                 ("return_c", Field::ConsumerReturn),
                 ("mdot_kg_per_s", Field::ConsumerMass),
+                ("min_supply_c", Field::ConsumerMinSupply),
+                ("min_dp_bar", Field::ConsumerMinDp),
                 ("in_service", Field::InService),
             ],
             Kind::Plant => &[
@@ -305,12 +309,19 @@ impl Field {
         match self {
             Field::Ambient => net.ambient = c(v),
             Field::InService => set_in_service(net, kind, id, v > 0.5),
-            Field::ConsumerHeat | Field::ConsumerDrop | Field::ConsumerReturn | Field::ConsumerMass => {
+            Field::ConsumerHeat
+            | Field::ConsumerDrop
+            | Field::ConsumerReturn
+            | Field::ConsumerMass
+            | Field::ConsumerMinSupply
+            | Field::ConsumerMinDp => {
                 if let Some(x) = net.consumers.get_mut(id) {
                     match self {
                         Field::ConsumerHeat => x.demand = Watts(v * 1e3),
                         Field::ConsumerDrop => x.control = ConsumerControl::TemperatureDrop(KelvinDelta(v)),
                         Field::ConsumerReturn => x.control = ConsumerControl::ReturnTemperature(c(v)),
+                        Field::ConsumerMinSupply => x.min_supply = Some(c(v)),
+                        Field::ConsumerMinDp => x.min_dp = Some(Pascals(v * PA_PER_BAR)),
                         _ => x.control = ConsumerControl::MassFlow(KilogramsPerSecond(v)),
                     }
                 }
@@ -569,45 +580,20 @@ impl Network {
                 BatchTable { name: t.name, kind, scenarios: n, rows, columns }
             })
             .collect();
-        let shared = Mutex::new(Shared { outcomes: Vec::new(), tables: &mut tables });
-        if let Ok(mut s) = shared.lock() {
-            s.outcomes.resize_with(n, || None);
-        }
-        let blocks = n.div_ceil(BLOCK);
-        let next = AtomicUsize::new(0);
-        let worker = || {
-            loop {
-                let b = next.fetch_add(1, Ordering::Relaxed);
-                if b >= blocks {
-                    break;
+        let mut outcomes = Vec::with_capacity(n);
+        for block in
+            run_blocks(n, batch.threads, |first, end| self.block(batch, &fields, options, first, end))
+        {
+            for (table, columns) in tables.iter_mut().zip(block.columns) {
+                let offset = block.first * table.rows;
+                for (column, values) in table.columns.iter_mut().zip(columns) {
+                    if let Some(dst) = column.values.get_mut(offset..offset + values.len()) {
+                        dst.copy_from_slice(&values);
+                    }
                 }
-                let block = self.block(batch, &fields, options, b * BLOCK, ((b + 1) * BLOCK).min(n));
-                let mut s = shared.lock().unwrap_or_else(PoisonError::into_inner);
-                store(&mut s, block);
             }
-        };
-        let threads = batch
-            .threads
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, std::num::NonZero::get))
-            .min(blocks);
-        if threads > 1 {
-            std::thread::scope(|scope| {
-                for _ in 1..threads {
-                    // A thread that cannot be started leaves its blocks to the others.
-                    let _ = std::thread::Builder::new().spawn_scoped(scope, worker);
-                }
-                worker();
-            });
-        } else {
-            worker();
+            outcomes.extend(block.outcomes);
         }
-        let Shared { outcomes, .. } = shared.into_inner().unwrap_or_else(PoisonError::into_inner);
-        let outcomes = outcomes
-            .into_iter()
-            .map(|o| {
-                o.unwrap_or_else(|| Err(Error::Unsupported { what: "a scenario that was not run".into() }))
-            })
-            .collect();
         Ok(BatchSolution { network: self.clone(), batch: batch.clone(), options: *options, outcomes, tables })
     }
 
@@ -669,26 +655,42 @@ fn append(columns: &mut [Vec<Vec<f64>>], kinds: &[Kind], solution: &crate::Solut
     }
 }
 
-/// The batch's results while blocks run.
-struct Shared<'a> {
-    outcomes: Vec<Option<Result<Scenario, Error>>>,
-    tables: &'a mut Vec<BatchTable>,
-}
-
-/// Move a block's results into place.
-fn store(shared: &mut Shared<'_>, block: Block) {
-    let Shared { outcomes, tables } = shared;
-    for (i, o) in block.outcomes.into_iter().enumerate() {
-        if let Some(slot) = outcomes.get_mut(block.first + i) {
-            *slot = Some(o);
-        }
-    }
-    for (table, columns) in tables.iter_mut().zip(block.columns) {
-        let offset = block.first * table.rows;
-        for (column, values) in table.columns.iter_mut().zip(columns) {
-            if let Some(dst) = column.values.get_mut(offset..offset + values.len()) {
-                dst.copy_from_slice(&values);
+/// Run `run(first, end)` on fixed blocks of [`BLOCK`] of `n` scenarios over `threads` (default:
+/// every core) and return the blocks' results in order: what a block computes never depends on
+/// the thread count. A thread that cannot be started leaves its blocks to the others.
+pub(crate) fn run_blocks<T: Send>(
+    n: usize,
+    threads: Option<usize>,
+    run: impl Fn(usize, usize) -> T + Sync,
+) -> Vec<T> {
+    let blocks = n.div_ceil(BLOCK);
+    let results: Mutex<Vec<Option<T>>> = Mutex::new((0..blocks).map(|_| None).collect());
+    let next = AtomicUsize::new(0);
+    let worker = || {
+        loop {
+            let b = next.fetch_add(1, Ordering::Relaxed);
+            if b >= blocks {
+                break;
+            }
+            let block = run(b * BLOCK, ((b + 1) * BLOCK).min(n));
+            if let Some(slot) = results.lock().unwrap_or_else(PoisonError::into_inner).get_mut(b) {
+                *slot = Some(block);
             }
         }
+    };
+    let threads = threads
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, std::num::NonZero::get))
+        .min(blocks);
+    if threads > 1 {
+        std::thread::scope(|scope| {
+            for _ in 1..threads {
+                let _ = std::thread::Builder::new().spawn_scoped(scope, worker);
+            }
+            worker();
+        });
+    } else {
+        worker();
     }
+    // Every block ran: the calling thread works until none is left.
+    results.into_inner().unwrap_or_else(PoisonError::into_inner).into_iter().flatten().collect()
 }

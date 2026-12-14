@@ -1,4 +1,6 @@
 //! pipegrid against closed-form solutions.
+// Test inputs and references may use the platform's functions; the crate does not.
+#![allow(clippy::disallowed_methods)]
 
 use std::f64::consts::PI;
 

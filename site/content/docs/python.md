@@ -75,6 +75,10 @@ A `Table` maps column names to arrays; the columns are those of the
 [result tables](@/docs/model.md). `NaN` marks a value that does not exist, such as the
 pressure of an unsupplied junction. `solution.tables()` gives all of them by name.
 
+`net.solve_batch` solves many scenarios at once ([time series](@/docs/time-series.md)) and
+`net.lowest_supply` finds the lowest supply temperature of each
+([supply temperature](@/docs/supply-temperature.md)).
+
 ## Errors
 
 ```python

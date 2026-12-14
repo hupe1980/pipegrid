@@ -64,9 +64,10 @@ one sparse symmetric positive definite system per iteration.
   (1 mPa by default).
 
 Sparse matrices are ordered by approximate minimum degree (Amestoy, Davis & Duff 1996) and
-factorised by left-looking LU (Gilbert & Peierls 1988), the combination KLU uses (Davis &
-Palamadai Natarajan 2010), with the ordering computed once per solve, and once per batch
-while the network's structure stays the same.
+factorised by left-looking LU (Gilbert & Peierls 1988) with threshold partial pivoting that
+prefers the diagonal (Duff, Erisman & Reid 2017, §5.2.3), the combination KLU uses (Davis &
+Palamadai Natarajan 2010). The ordering is computed once per solve, and once per batch while
+the network's structure stays the same.
 
 ## Temperatures
 
@@ -80,6 +81,10 @@ For fixed flows, temperatures follow from one sparse linear system:
   so plant heat equals consumer heat plus pipe losses.
 - **Consumers** draw their heat demand: with a temperature drop or return temperature the
   mass flow follows from the enthalpy difference; with a mass flow the return temperature does.
+  At low load a consumer returning at a fixed temperature draws more the colder its supply,
+  and its supply cools the more slowly it draws; its flow takes the secant step of the
+  coupling update on the logarithm of the flow (Wegstein 1958), so the loop converges where
+  the plain update oscillates.
 - **Stagnant water.** A junction nothing flows into has, in steady state, reached its
   surroundings: it takes the mean ambient temperature of its pipes.
 
@@ -92,6 +97,27 @@ Rossman 2000, ch. 12) when the same branches are active, and reuses the scenario
 matrix structure and ordering when it is built from the same inputs. A warm start that
 fails is retried cold; after a failed scenario the next starts cold. The blocks fix where
 every scenario starts, so the results do not depend on the number of threads, bit for bit.
+
+## Supply temperature
+
+[The lowest supply temperature](@/docs/supply-temperature.md) of a scenario is a root search
+on the plants' supply temperature: first the smallest temperature margin (supply reaching a
+consumer less its requirement), then the smallest pressure margin above that root. Each is
+bracketed and closed by regula falsi with the Illinois modification (Dowell & Jarratt 1971).
+With fixed flows a consumer's supply is affine in the plant temperature (the pipe solution
+above), so the first estimate usually lands within the tolerance. Every estimate is solved
+half a tolerance above, and when it serves, one tolerance below: the answer is a converged
+solve that serves every consumer next to one a tolerance lower that does not. Each scenario
+tries the answer of the one before first; a year of hours takes about two solves per hour.
+
+## Same bits everywhere
+
+Results are equal bit for bit on every platform: x86-64 and ARM, Linux, macOS and Windows,
+and WebAssembly, checked by digests of whole solves in CI. Exponentials, logarithms and
+powers come from `libm` (musl's library, from Sun's fdlibm), not the platform's, whose
+last bits differ between systems (Gladman et al. 2024); square roots and the four operations
+are correctly rounded everywhere (IEEE 754-2019). The linear algebra uses no fused
+multiply-add and no processor-specific code paths.
 
 ## Water
 
@@ -133,6 +159,10 @@ within 0.1 % for methane and 0.4 % for hydrogen from 1 to 31 bar at 0 to 30 °C.
   24(7):747–760. doi:10.1287/mnsc.24.7.747
 - Davis, T.A. & Palamadai Natarajan, E. (2010). Algorithm 907: KLU, a direct sparse solver
   for circuit simulation problems. ACM TOMS 37(3).
+- Dowell, M. & Jarratt, P. (1971). A modified regula falsi method for computing the root of
+  an equation. BIT 11(2):168–174. doi:10.1007/BF01934364
+- Duff, I.S., Erisman, A.M. & Reid, J.K. (2017). Direct Methods for Sparse Matrices, 2nd ed.
+  Oxford University Press. §5.2.3, threshold pivoting.
 - Elhay, S. & Simpson, A.R. (2011). Dealing with zero flows in solving the nonlinear equations
   for water distribution systems. J. Hydraul. Eng. 137(10):1216–1224.
   doi:10.1061/(ASCE)HY.1943-7900.0000411
@@ -142,9 +172,12 @@ within 0.1 % for methane and 0.4 % for hydrogen from 1 to 31 bar at 0 to 30 °C.
 - Frederiksen, S. & Werner, S. (2013). District Heating and Cooling. Studentlitteratur.
 - Gilbert, J.R. & Peierls, T. (1988). Sparse partial pivoting in time proportional to
   arithmetic operations. SIAM J. Sci. Stat. Comput. 9(5):862–874.
+- Gladman, B., Innocente, V., Mather, J. & Zimmermann, P. (2024). Accuracy of mathematical
+  functions in single, double, double extended, and quadruple precision. HAL hal-03141101.
 - Gunn, R.D., Chueh, P.L. & Prausnitz, J.M. (1966). Prediction of thermodynamic properties of
   dense gas mixtures containing one or more of the quantum gases. AIChE Journal
   12(5):937–941. doi:10.1002/aic.690120518
+- IEEE 754-2019. Standard for Floating-Point Arithmetic. §5.4.1.
 - ISO 2533:1975. Standard Atmosphere. International Organization for Standardization.
 - Kreyszig, E. (1978). Introductory Functional Analysis with Applications. Wiley. §5.1,
   Banach fixed point theorem.
@@ -166,3 +199,5 @@ within 0.1 % for methane and 0.4 % for hydrogen from 1 to 31 bar at 0 to 30 °C.
 - Todini, E. & Rossman, L.A. (2013). Unified framework for deriving simultaneous equation
   algorithms for water distribution networks. J. Hydraul. Eng. 139(5):511–526.
   doi:10.1061/(ASCE)HY.1943-7900.0000703
+- Wegstein, J.H. (1958). Accelerating convergence of iterative processes. Comm. ACM
+  1(6):9–13. doi:10.1145/368861.368871
