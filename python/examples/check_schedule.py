@@ -1,7 +1,8 @@
-"""Check one UTC calendar year of supply temperature and pressure lift at plant 0."""
+"""Check one UTC calendar year of supply temperature and pressure lift at a pressure-lift plant."""
 
 import argparse
 import csv
+import json
 import math
 from calendar import isleap
 from datetime import UTC, datetime, timedelta
@@ -9,15 +10,11 @@ from datetime import UTC, datetime, timedelta
 import pipegrid
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("network")
-    parser.add_argument("schedule")
-    args = parser.parse_args()
+def read_schedule(path: str) -> tuple[list[str], list[float], list[float]]:
     hours: list[str] = []
     supply, lift = [], []
     expected = 0
-    with open(args.schedule, encoding="utf-8-sig", newline="") as file:
+    with open(path, encoding="utf-8-sig", newline="") as file:
         reader = csv.reader(file, strict=True)
         if next(reader, None) != ["hour_utc", "supply_c", "lift_bar"]:
             raise ValueError("expected hour_utc,supply_c,lift_bar")
@@ -26,12 +23,20 @@ def main() -> None:
                 raise ValueError(f"row {i + 2}: expected three columns")
             hour, temp, pressure = row
             if i == 0:
+                if not hour[:4].isdecimal() or int(hour[:4]) == 0:
+                    raise ValueError("row 2: expected a UTC calendar year")
                 year = int(hour[:4])
                 start = datetime(year, 1, 1, tzinfo=UTC)
                 expected = 8784 if isleap(year) else 8760
-            if i >= expected or hour != f"{start + timedelta(hours=i):%Y-%m-%dT%H:00Z}":
+            if i >= expected:
+                raise ValueError(f"row {i + 2}: extra hour after December 31")
+            instant = start + timedelta(hours=i)
+            if hour != instant.isoformat(timespec="minutes").replace("+00:00", "Z"):
                 raise ValueError(f"row {i + 2}: expected consecutive UTC hours from January 1")
-            t, p = float(temp), float(pressure)
+            try:
+                t, p = float(temp), float(pressure)
+            except ValueError as exc:
+                raise ValueError(f"row {i + 2}: expected numeric supply_c and lift_bar") from exc
             if not (math.isfinite(t) and math.isfinite(p)):
                 raise ValueError(f"row {i + 2}: settings must be finite")
             hours.append(hour)
@@ -40,8 +45,29 @@ def main() -> None:
     if not hours or len(hours) != expected:
         raise ValueError("expected one complete year of hourly settings")
 
-    net = pipegrid.load(args.network)
-    study = net.check_service({"plants": {"id": [0], "supply_c": supply, "lift_bar": lift}})
+    return hours, supply, lift
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("network")
+    parser.add_argument("schedule")
+    parser.add_argument("--plant", type=int, default=0, help="zero-based plant ID (default 0)")
+    args = parser.parse_args()
+    try:
+        hours, supply, lift = read_schedule(args.schedule)
+        net = pipegrid.load(args.network)
+        plants = json.loads(net.to_json()).get("plants", [])
+        if not 0 <= args.plant < len(plants):
+            raise ValueError(f"no plant with ID {args.plant}")
+        plant = plants[args.plant]
+        if not plant.get("in_service", True) or "lift_bar" not in plant:
+            raise ValueError(f"plant {args.plant} must be an active pressure-lift plant")
+        study = net.check_service(
+            {"plants": {"id": [args.plant], "supply_c": supply, "lift_bar": lift}}
+        )
+    except (ValueError, OSError, csv.Error) as exc:
+        parser.error(str(exc))
     print(study.status)
     for i, hour in enumerate(hours):
         if i in study.errors:
@@ -53,7 +79,8 @@ def main() -> None:
         ):
             if group.valid[i] and group[field][i] < 0:
                 print(hour, metric, "consumer", group["consumer"][i], f"{group[field][i]:g}", unit)
+    return {"met": 0, "violated": 1, "incomplete": 3, "unconstrained": 4}[study.status]
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

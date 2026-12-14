@@ -126,7 +126,8 @@ print(net.solve().junctions["p_bar"][b])  # 2.9525 bar
 ### Check an existing heat schedule
 
 The [annual CSV example](https://hupe1980.github.io/pipegrid/docs/service/#check-a-year-from-csv)
-prints each hour below target, the limiting consumer and its margin.
+checks a pressure-lift plant (`--plant 0` by default). It prints the hours below
+target, limiting consumers and margins. Only a complete check with targets met exits 0.
 
 ```python
 net = pipegrid.load("network.json")  # heat network with a plant and consumers
@@ -163,7 +164,7 @@ if not curve.failed:
 ```
 
 Use a vector for shared demand or a matrix for individual consumers. Pass
-`id` as a vector of non-negative integers. For design alternatives, use
+`id` as a vector of unique non-negative integers. For design alternatives, use
 `net.solve_batch(profiles, independent=True)` or Rust `Batch::new(n).independent()`. Each case then starts and
 replays on its own. Time series reuse previous results by default.
 

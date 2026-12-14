@@ -80,7 +80,7 @@ Use [`net.check_service()`](@/docs/service.md) to check a fixed schedule. Inspec
 `status`, then `errors`, before interpreting the worst temperature or pressure margin.
 Pass a one-dimensional array to share a profile across selected elements without
 allocating repeated columns. For individual inputs use a scenario-by-element
-matrix. Supply `id` as a vector of non-negative integers. The scenario limit is
+matrix. Supply `id` as a vector of unique non-negative integers. The scenario limit is
 checked before packing the values for Rust.
 
 For unordered cases, pass `independent=True` to `solve_batch`, `check_service`

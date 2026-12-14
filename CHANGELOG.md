@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Breaking** — Batch profiles reject duplicate field targets and simultaneous
+  controls for the same element. Use `NaN` to alternate control modes by hour.
+- The annual CSV example accepts `--plant`, checks that the plant is active
+  and lift-controlled, and returns distinct exit codes for unmet targets,
+  input errors, failed hours and missing targets.
+
 - **Breaking** — A lower trial that cannot meet a fixed return setting now
   gives `SetBy::ReturnTemperature` in Rust and `"return"` in Python.
   `SupplyPoint` gains a `service` field. Python `curve.ok` is read-only.

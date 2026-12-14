@@ -923,8 +923,9 @@ class Network:
         ``profiles`` maps a table name (or ``"network"``) to fields and their values per
         scenario: an array of shape ``(scenarios, elements)``, or ``(scenarios,)`` for the
         same value at every element, stored once per step. ``"id"`` selects elements
-        with a vector of non-negative integers (default: all, in order).
-        ``NaN`` keeps the network's value; ``in_service`` and ``open`` take 0 and 1.
+        with a vector of unique non-negative integers (default: all, in order).
+        Set at most one control per element per scenario. ``NaN`` skips a field.
+        ``in_service`` and ``open`` take 0 and 1.
         ``scenarios`` is needed only without profiles. ``keep`` names the tables to return
         (default: all but junctions and pipes). ``threads`` limits workers up to the
         available parallelism. ``independent=True`` starts each case from scratch

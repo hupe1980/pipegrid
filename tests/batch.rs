@@ -407,3 +407,63 @@ fn independent_cases_match_standalone_solves() {
     assert_eq!(many.solution(BLOCK).unwrap_err(), many.error(BLOCK).unwrap().clone());
     assert!(many.solution(cases.len()).is_err());
 }
+
+#[test]
+fn duplicate_field_targets() {
+    let net = ring();
+    let batch = Batch::new(1)
+        .broadcast(Kind::Consumer, "heat_kw", &[2, 0], vec![100.])
+        .set(Kind::Consumer, "heat_kw", &[1, 2], vec![10., 20.])
+        .set(Kind::Pipe, "in_service", &[0], vec![0.5]);
+    let e = batch.network(&net, 0).unwrap_err();
+    assert_eq!(e.problems().len(), 2);
+    assert!(e.problems().iter().any(|p| p.element.index == 2 && p.rule.contains("duplicate")));
+    let empty = Batch::new(0).set(Kind::Consumer, "heat_kw", &[1, 1], vec![]);
+    assert!(net.batch_output_bytes(&empty).is_err());
+}
+
+#[test]
+fn alternate_controls_match_by_element() {
+    let net = ring();
+    let nan = f64::NAN;
+    let base = Batch::new(2).set(Kind::Consumer, "return_c", &[2, 0], vec![45., nan, nan, 45.]).set(
+        Kind::Consumer,
+        "dt_k",
+        &[0, 2],
+        vec![20., nan, nan, 20.],
+    );
+    net.batch_output_bytes(&base).unwrap();
+    let clash = base.broadcast(Kind::Consumer, "mdot_kg_per_s", &[0], vec![nan, 0.2]);
+    let err = net.batch_output_bytes(&clash).unwrap_err();
+    assert_eq!(err.problems().len(), 1);
+    let p = &err.problems()[0];
+    assert_eq!(p.element.index, 0);
+    assert!(p.rule.contains("scenario 1") && p.rule.contains("return_c"));
+    let plants = Batch::new(2).broadcast(Kind::Plant, "lift_bar", &[0], vec![2., nan]).broadcast(
+        Kind::Plant,
+        "mdot_kg_per_s",
+        &[0],
+        vec![1., nan],
+    );
+    assert!(net.batch_output_bytes(&plants).unwrap_err().to_string().contains("lift_bar"));
+}
+
+#[test]
+fn shared_control_overlap_stays_compact() {
+    let mut net = Network::new();
+    let [a, b] = net.junctions();
+    let ids: Vec<_> =
+        (0..4096).map(|_| net.add(Consumer::with_temperature_drop(a, b, kw(10.), k(20.))).index()).collect();
+    let n = 35_040;
+    let mut returns = vec![f64::NAN; n];
+    returns[n - 1] = 45.;
+    let batch = Batch::new(n).broadcast(Kind::Consumer, "dt_k", &ids, vec![20.; n]).broadcast(
+        Kind::Consumer,
+        "return_c",
+        &ids,
+        returns,
+    );
+    let error = net.batch_output_bytes(&batch).unwrap_err();
+    assert_eq!(error.problems().len(), 1);
+    assert!(error.problems()[0].rule.contains("scenario 35039"));
+}

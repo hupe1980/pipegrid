@@ -47,7 +47,7 @@ text = "Separate temperature and differential pressure margins"
 
 [[extra.features]]
 title = "Check a heat schedule"
-text = "Read an hourly CSV. Find every shortfall, the limiting consumer and its margin."
+text = "Choose a plant and check an annual CSV. See which hours fall short and by how much."
 link = "@/docs/service.md"
 
 [[extra.features]]

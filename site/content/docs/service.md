@@ -53,13 +53,13 @@ and `["violated"]` count **consumers per hour**, with −1 on failure. The
 
 ## Check a year from CSV
 
-[Download check_schedule.py](https://raw.githubusercontent.com/hupe1980/pipegrid/v0.4.0/python/examples/check_schedule.py).
-Use a network with a pressure-lift plant at ID 0 and consumer targets
-(`min_supply_c`, `min_dp_bar` or both). The example changes only that plant’s
-supply temperature and pressure lift. Demand comes from the network.
+[Download check_schedule.py](https://raw.githubusercontent.com/hupe1980/pipegrid/main/python/examples/check_schedule.py).
+Select an active pressure-lift plant with `--plant` (default ID 0). The script
+changes only its supply temperature and lift. Demand and consumer targets come
+from the network.
 
 ```sh
-python check_schedule.py network.json schedule.csv
+python check_schedule.py network.json schedule.csv --plant 0
 ```
 
 Start on January 1 at midnight UTC. Provide one row per hour through December 31
@@ -75,6 +75,14 @@ With a 65 °C target at a consumer directly connected to the plant, the first
 hour prints `2025-01-01T00:00Z temperature consumer 0 -3 K`. Each negative
 pressure margin gets a separate line in bar. Failed hours show the error kind.
 A gap, duplicate or nonfinite setting stops the check before solving.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | All hours solved and all applicable targets passed. |
+| 1 | At least one target was missed. All hours solved. |
+| 2 | Invalid input, file error or incompatible plant. |
+| 3 | At least one hour failed. Known shortfalls are still listed. |
+| 4 | All hours solved but no target applied. |
 
 ## Rust
 

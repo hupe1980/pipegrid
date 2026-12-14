@@ -69,10 +69,16 @@ Only two values are stored. `NaN` keeps each element’s own base value.
 | `Valve` | `open`, `loss_coefficient`, `in_service` |
 | `Pump` | `in_service` |
 
-Setting `dt_k`, `return_c` or `mdot_kg_per_s` of a consumer selects that control, and
-`lift_bar` or `mdot_kg_per_s` of a plant likewise. `in_service` and `open` take 0 or 1.
-A wrong field, id, length or flag is reported before anything is solved, all of them at
-once, like the problems of a network.
+## Can I change control modes between hours?
+
+Yes. Set one of `dt_k`, `return_c` or `mdot_kg_per_s` per consumer and hour.
+For plants, choose `lift_bar` or `mdot_kg_per_s`. Use `NaN` for inactive controls.
+If all are `NaN`, the network's control applies.
+
+For example, `dt_k=[20, NaN]` and `return_c=[NaN, 45]` select a 20 K drop
+in hour 0 and a 45 °C return in hour 1. Two settings in the same hour fail
+validation. Each element ID may appear only once per field across profiles.
+Flags (`in_service`, `open`) take 0 or 1. Profile errors are reported before solving.
 
 ## Select columns and budget memory
 

@@ -15,6 +15,7 @@
 //! the thread count, so they are bitwise identical for any number of threads.
 #![deny(clippy::indexing_slicing)]
 
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, PoisonError};
 
@@ -40,7 +41,7 @@ pub struct Profile {
     /// If true, every selected element uses `values[k]` in scenario `k`.
     pub broadcast: bool,
     /// Otherwise scenario-major: `values[k · ids.len() + i]` is element `ids[i]` in scenario `k`.
-    /// `NaN` keeps the network's value; flags are 0 or 1.
+    /// `NaN` skips this assignment. Flags are 0 or 1.
     pub values: Vec<f64>,
 }
 
@@ -82,7 +83,8 @@ impl Batch {
     }
 
     /// Set `field` of the elements `ids` per scenario; `values` is scenario-major
-    /// (`scenarios · ids.len()` values).
+    /// (`scenarios · ids.len()` values). Each element can appear only once per field
+    /// across all profiles. Alternate controls must use disjoint non-NaN scenarios.
     #[must_use]
     pub fn set(mut self, kind: Kind, field: &str, ids: &[usize], values: Vec<f64>) -> Batch {
         self.profiles.push(Profile {
@@ -96,7 +98,7 @@ impl Batch {
     }
 
     /// Apply one value per scenario to all selected elements without expanding a matrix.
-    /// A `NaN` leaves every selected element unchanged.
+    /// A `NaN` skips this assignment. The target rules of [`Self::set`] apply.
     #[must_use]
     pub fn broadcast(mut self, kind: Kind, field: &str, ids: &[usize], values: Vec<f64>) -> Batch {
         self.profiles.push(Profile {
@@ -264,7 +266,63 @@ impl Batch {
                 }
             }
         }
+        self.check_targets(&fields, &mut problems);
         if problems.is_empty() { Ok(fields) } else { Err(Error::Invalid(problems)) }
+    }
+
+    /// One column per field and element. Only competing controls need a row scan.
+    fn check_targets(&self, fields: &[Field], problems: &mut Vec<Problem>) {
+        let mut counts = HashMap::new();
+        for (p, &field) in self.profiles.iter().zip(fields) {
+            *counts.entry((p.kind, field.group())).or_insert(0_usize) += 1;
+        }
+        let mut seen = HashMap::new();
+        let mut shared = HashSet::new();
+        for (n, (p, &field)) in self.profiles.iter().zip(fields).enumerate() {
+            let group = (p.kind, field.group());
+            // The common case is a single profile over all elements in index order.
+            if counts.get(&group) == Some(&1) && p.ids.is_sorted_by(|a, b| a < b) {
+                continue;
+            }
+            if Field::of(p.kind, &p.field).is_none() {
+                continue;
+            }
+            for (col, &id) in p.ids.iter().enumerate() {
+                let key = (p.kind, field, id);
+                if let Some(&(prev, _, first)) = seen.get(&key) {
+                    problems.push(Problem {
+                        element: ElementRef::new(p.kind, id, None),
+                        field: "profile",
+                        rule: format!(
+                            "duplicate {} target at profile {n} position {col}, first at profile {prev} position {first}",
+                            p.field
+                        ),
+                        fix: "give each element only once per field".into(),
+                    });
+                    continue;
+                }
+                seen.insert(key, (n, p, col));
+                for &other in field.controls().iter().filter(|&&other| other != field) {
+                    let Some(&(prev, q, j)) = seen.get(&(p.kind, other, id)) else { continue };
+                    if p.broadcast && q.broadcast && !shared.insert((prev, n)) {
+                        continue;
+                    }
+                    if let Some(k) =
+                        p.column(col).zip(q.column(j)).position(|(a, b)| !a.is_nan() && !b.is_nan())
+                    {
+                        problems.push(Problem {
+                            element: ElementRef::new(p.kind, id, None),
+                            field: "profile",
+                            rule: format!(
+                                "profile {prev} ({}) and profile {n} ({}) both set the control in scenario {k}",
+                                q.field, p.field
+                            ),
+                            fix: "set one control per scenario and use NaN for the others".into(),
+                        });
+                    }
+                }
+            }
+        }
     }
 
     /// Scenario `k` of a checked batch.
@@ -291,8 +349,15 @@ impl Batch {
     }
 }
 
+impl Profile {
+    fn column(&self, col: usize) -> impl Iterator<Item = &f64> {
+        let (start, width) = if self.broadcast { (0, 1) } else { (col, self.ids.len()) };
+        self.values.iter().skip(start).step_by(width)
+    }
+}
+
 /// A field a profile can set.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Field {
     Ambient,
     InService,
@@ -316,6 +381,20 @@ pub(crate) enum Field {
 }
 
 impl Field {
+    fn group(self) -> Field {
+        self.controls().first().copied().unwrap_or(self)
+    }
+
+    const fn controls(self) -> &'static [Field] {
+        match self {
+            Self::ConsumerDrop | Self::ConsumerReturn | Self::ConsumerMass => {
+                &[Self::ConsumerDrop, Self::ConsumerReturn, Self::ConsumerMass]
+            }
+            Self::PlantLift | Self::PlantMass => &[Self::PlantLift, Self::PlantMass],
+            _ => &[],
+        }
+    }
+
     const fn table(kind: Kind) -> &'static [(&'static str, Field)] {
         match kind {
             Kind::Network => &[("ambient_c", Field::Ambient)],
