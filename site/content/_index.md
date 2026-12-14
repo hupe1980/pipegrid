@@ -72,7 +72,7 @@ link = "@/docs/pandapipes.md"
 
 [[extra.features]]
 title = "Use Python and NumPy"
-text = "Read a single hour or a full column in NumPy. Export tables to pandas or Polars."
+text = "Find the worst hour without copying a year of margins. Read it in NumPy, pandas or Polars."
 link = "@/docs/python.md"
 
 [[extra.faq]]

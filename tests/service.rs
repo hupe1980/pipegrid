@@ -85,3 +85,14 @@ fn each_scenario_has_one_outcome() {
     assert_eq!((report.met, report.violated), (1, 3));
     assert_eq!(report.status(), ServiceStatus::Violated);
 }
+
+#[test]
+fn aggregate_existing_service_results() {
+    let service = pair().solve().unwrap().service().unwrap();
+    let report = pipegrid::ServiceReport::from_hours(vec![Ok(service)]);
+    assert_eq!(report.violated, 1);
+    assert_eq!(report.pressure.worst, Some(0));
+    assert_eq!(report.hours[0].as_ref().unwrap(), &service);
+    let empty = pipegrid::ServiceReport::from_hours(Vec::new());
+    assert_eq!(empty.status(), ServiceStatus::Unconstrained);
+}

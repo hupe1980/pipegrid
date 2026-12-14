@@ -28,16 +28,23 @@ study = net.check_service({"plants": {"supply_c": [70, 62]}})
 print(study.status, study.violated)  # violated 1
 if study.failed:
     print(study.errors)  # scenario index to exception
-t = study.temperature
-h = t.worst
+h = study.temperature.worst
 if h is not None:
-    print(h, t["consumer"][h], round(t["margin_k"][h], 2))  # 1 0 -3.0
+    t = study.scenario(h).temperature
+    print(h, t["consumer"][0], round(t["margin_k"][0], 2))  # 1 0 -3.0
 ```
 
 With no arguments, `net.check_service()` checks the current settings once.
 When comparing unordered alternatives, use `net.check_service(profiles, independent=True)`
 or Rust `Batch::independent()` to start each scenario separately.
-Python loads each read-only margin table and the error dictionary on first access.
+Use `solution.service()` on an existing liquid solution to check its targets without solving again.
+
+## How do I inspect one hour?
+
+Python reads `study.temperature.worst` and `study.pressure.worst` without
+copying any columns. Pass the index to `study.scenario(h)` for a one-row
+report, or use `-1` for the last scenario. The row or its error is at index
+zero. Consumer IDs stay unchanged. This works on `curve.service()` too.
 
 ## How many hours fell short?
 
@@ -130,7 +137,8 @@ fn main() -> Result<(), Error> {
 }
 ```
 
-For an existing Rust solution, `solution.service()?` reads its results directly.
+Use `solution.service()?` for a single Rust solution. To combine existing
+results in order, pass them to `ServiceReport::from_hours`.
 Batch assessment keeps only the two checks and counts per scenario or the original error.
 Use a [batch](@/docs/time-series.md) without a table selection.
 

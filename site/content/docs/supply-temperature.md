@@ -67,7 +67,8 @@ curve.consumer  # the consumer that sets it, -1 at the floor
 report = curve.service()
 h = report.temperature.worst
 if not report.failed and h is not None:
-    print(h, report.temperature["consumer"][h], report.temperature["margin_k"][h])
+    t = report.scenario(h).temperature
+    print(h, t["consumer"][0], t["margin_k"][0])
 ```
 
 Requirements are consumer fields: `min_supply_c` and `min_dp_bar` in pipegrid JSON and the

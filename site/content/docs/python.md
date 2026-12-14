@@ -82,6 +82,7 @@ solution.consumers["dp_bar"].min()  # the worst differential pressure
 solution.summary["heat_loss_kw"]
 solution.summary["heat_residual_kw"]  # heat surplus after demand and losses
 solution.report["hydraulic_iterations"]
+solution.service().status  # check targets on this liquid solution
 ```
 
 A `Table` maps column names to arrays; the columns are those of the

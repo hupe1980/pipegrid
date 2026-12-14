@@ -24,7 +24,7 @@ import json
 import math
 import operator
 import os
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, TypedDict, cast
 
@@ -102,8 +102,18 @@ class Table(Mapping[str, "npt.NDArray[Any]"]):
     value that does not exist, such as the pressure of an unsupplied junction.
     """
 
-    def __init__(self, columns: dict[str, npt.NDArray[Any]]) -> None:
-        self._columns = columns
+    def __init__(
+        self, columns: dict[str, npt.NDArray[Any]] | Callable[[], dict[str, npt.NDArray[Any]]]
+    ) -> None:
+        self._data = columns
+
+    @property
+    def _columns(self) -> dict[str, npt.NDArray[Any]]:
+        data = self._data
+        if callable(data):
+            data = data()
+            self._data = data
+        return data
 
     def __getitem__(self, name: str) -> npt.NDArray[Any]:
         return self._columns[name]
@@ -173,6 +183,10 @@ class Solution:
     def __init__(self, native: _native.Solution) -> None:
         self._native = native
         self._tables: dict[str, Table] = {}
+
+    def service(self) -> ServiceReport:
+        """Check consumer targets on this solved liquid network without another solve."""
+        return ServiceReport(self._native.service())
 
     def table(self, name: str) -> Table:
         """The table ``junctions``, ``pipes``, ``valves``, ``pumps``, ``plants``, ``feeds``,
@@ -250,6 +264,15 @@ class Solution:
         )
 
 
+def _scenario_index(k: int, count: int) -> int:
+    k = operator.index(k)
+    if k < 0:
+        k += count
+    if not 0 <= k < count:
+        raise IndexError("scenario out of range")
+    return k
+
+
 class BatchTable(Mapping[str, "npt.NDArray[np.float64]"]):
     """The numeric columns of one table over a batch: read-only arrays of shape
     ``(scenarios, rows)``, ``NaN`` where a scenario failed or a value does not exist.
@@ -307,11 +330,7 @@ class BatchTable(Mapping[str, "npt.NDArray[np.float64]"]):
 
     def scenario(self, k: int) -> Table:
         """Read only scenario ``k`` as a :class:`Table`. Negative indices count from the end."""
-        k = operator.index(k)
-        if k < 0:
-            k += self._scenarios
-        if not 0 <= k < self._scenarios:
-            raise IndexError("scenario out of range")
+        k = _scenario_index(k, self._scenarios)
         if self._source is None:
             return Table({name: column[k] for name, column in self._columns.items()})
         return Table({name: self._read(name, k) for name in self})
@@ -437,10 +456,25 @@ class ServiceMargins(Table):
     """
 
     def __init__(self, native: _native.ServiceReport, pressure: bool) -> None:
-        super().__init__({c: _column(d, v) for c, d, v in native.table(pressure)})
+        super().__init__(lambda: {c: _column(d, v) for c, d, v in native.table(pressure)})
         self.checked, self.violated, self.worst = native.coverage(pressure)
-        self.valid = self["consumer"] >= 0
-        self.valid.flags.writeable = False
+        self._rows = sum(native.counts())
+
+    @property
+    def rows(self) -> int:
+        """Number of scenarios, including failed solves."""
+        return self._rows
+
+    def __repr__(self) -> str:
+        return (
+            f"ServiceMargins({self.rows} scenarios, {self.checked} checked, "
+            f"{self.violated} violated, worst={self.worst})"
+        )
+
+    @cached_property
+    def valid(self) -> npt.NDArray[np.bool_]:
+        """Read-only mask of scenarios with a measured minimum."""
+        return np.frombuffer((self["consumer"] >= 0).tobytes(), dtype=np.bool_)
 
 
 class ServiceReport:
@@ -451,6 +485,10 @@ class ServiceReport:
         self.status = native.status()
         self.met, self.violated, self.failed, self.unconstrained = native.counts()
         self._rows = self.met + self.violated + self.failed + self.unconstrained
+
+    def scenario(self, k: int) -> ServiceReport:
+        """Copy one scenario without replay. Its measurements or error are at index zero."""
+        return ServiceReport(self._native.scenario(_scenario_index(k, len(self))))
 
     @cached_property
     def errors(self) -> dict[int, Error]:

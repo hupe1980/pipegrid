@@ -135,7 +135,11 @@ pub struct ServiceReport {
 }
 
 impl ServiceReport {
-    pub(crate) fn from_hours(hours: Vec<Result<Service, Error>>) -> Self {
+    /// Summarize existing service results in scenario order without solving again.
+    /// Use the results of [`Solution::service`] or entries from [`Self::hours`].
+    /// The first occurrence of a tied minimum wins. An empty study is unconstrained.
+    #[must_use]
+    pub fn from_hours(hours: Vec<Result<Service, Error>>) -> Self {
         let mut temperature = Coverage::default();
         let mut pressure = Coverage::default();
         let (mut min_t, mut min_p) = (f64::INFINITY, f64::INFINITY);

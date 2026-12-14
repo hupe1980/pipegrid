@@ -510,6 +510,11 @@ mod _native {
 
     #[pymethods]
     impl Solution {
+        fn service(&self, py: Python<'_>) -> PyResult<ServiceReport> {
+            let service = py.detach(|| self.0.service()).map_err(|e| to_py(py, &e))?;
+            Ok(ServiceReport(pipegrid::ServiceReport::from_hours(vec![Ok(service)])))
+        }
+
         /// One table as (column, dtype, payload) triples: bytes for numbers and flags, a list
         /// for text.
         fn table<'py>(
@@ -671,6 +676,11 @@ mod _native {
 
     #[pymethods]
     impl ServiceReport {
+        fn scenario(&self, k: usize) -> PyResult<Self> {
+            let hour = self.0.hours.get(k).ok_or_else(|| PyIndexError::new_err("scenario out of range"))?;
+            Ok(Self(pipegrid::ServiceReport::from_hours(vec![hour.clone()])))
+        }
+
         fn status(&self) -> &'static str {
             use pipegrid::ServiceStatus;
             match self.0.status() {

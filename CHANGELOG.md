@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Check a solved liquid network with Python `solution.service()`. Inspect one
+  report row with `study.scenario(k)` without replay. Rust `ServiceReport::from_hours`
+  summarizes existing service results in order.
+- Python reads coverage and worst indices without exporting margin columns.
+  The validity mask stays read-only even if a caller tries to enable writes.
+
 ## 0.6.0 (2026-12-14)
 
 ### Breaking changes

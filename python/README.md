@@ -40,6 +40,7 @@ limiting consumers. Add `--summary` for JSON counts.
 net = pipegrid.load("network.json")  # heat network with a plant and consumers
 plant = net.element("plants", 0)  # input settings, before solving
 solution = net.solve()
+solution.service().status  # check the solved state without another solve
 solution.pipes["dp_bar"]  # one pressure drop per pipe
 solution.consumers["dp_bar"].min()  # NumPy arrays, units in the column names
 solution.summary["heat_loss_kw"]
@@ -57,7 +58,8 @@ print(study.status, study.failed)
 print(study.violated)  # hours below either target, counted once
 h = study.temperature.worst
 if not study.failed and h is not None:
-    print(h, study.temperature["consumer"][h], study.temperature["margin_k"][h])
+    t = study.scenario(h).temperature  # copy just this hour
+    print(h, t["consumer"][0], t["margin_k"][0])
 
 columns = {"consumers": ["dp_bar"]}
 print(net.batch_output_bytes(profiles, columns=columns))
