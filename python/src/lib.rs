@@ -742,6 +742,23 @@ mod _native {
             self.0.len()
         }
 
+        fn service(&self) -> ServiceReport {
+            ServiceReport(self.0.service())
+        }
+
+        fn failed(&self) -> usize {
+            self.0.failed()
+        }
+
+        fn ok<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
+            PyBytes::new_with(py, self.0.len(), |buf| {
+                for (byte, point) in buf.iter_mut().zip(self.0.points()) {
+                    *byte = u8::from(point.is_ok());
+                }
+                Ok(())
+            })
+        }
+
         /// Every scenario's answer as (column, dtype, payload): `supply_c`, `set_by` (text),
         /// `consumer`, `solves` and the summary at the answer; NaN, -1 and `None` where a
         /// scenario has no answer.
@@ -751,12 +768,15 @@ mod _native {
                 p.map(|p| match p.set_by {
                     SetBy::Floor => "floor",
                     SetBy::Supply(_) => "supply",
+                    SetBy::ReturnTemperature(_) => "return",
                     SetBy::DifferentialPressure(_) => "dp",
                 })
             });
             let consumer = points.iter().map(|p| {
                 id(p.and_then(|p| match p.set_by {
-                    SetBy::Supply(c) | SetBy::DifferentialPressure(c) => Some(c.index()),
+                    SetBy::Supply(c) | SetBy::ReturnTemperature(c) | SetBy::DifferentialPressure(c) => {
+                        Some(c.index())
+                    }
                     _ => None,
                 }))
             });

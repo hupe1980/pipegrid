@@ -7,6 +7,7 @@ weight = 26
 A converged network can still leave a building short of heat or differential pressure.
 Use `check_service` to test a proposed schedule **without moving the plants**. To search
 for a common plant temperature, use [lowest supply](@/docs/supply-temperature.md).
+The resulting `curve.service()` reports the same measurements at the chosen settings.
 
 ## Python
 

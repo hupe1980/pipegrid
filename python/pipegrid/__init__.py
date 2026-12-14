@@ -444,7 +444,7 @@ class ServiceMargins(Table):
 
 
 class ServiceReport:
-    """Fixed-schedule assessment. Inspect errors before interpreting either minimum."""
+    """Service at fixed or searched settings. Inspect errors before either minimum."""
 
     def __init__(self, native: _native.ServiceReport) -> None:
         self.status = native.status()
@@ -512,7 +512,8 @@ class SupplyCurve:
     @property
     def set_by(self) -> npt.NDArray[Any]:
         """What sets it: ``"supply"`` (a consumer's ``min_supply_c``), ``"dp"`` (its
-        ``min_dp_bar``) or ``"floor"``; ``None`` where a scenario has no answer."""
+        ``min_dp_bar``), ``"return"`` (fixed return infeasible below) or ``"floor"``.
+        Failed scenarios have ``None``."""
         return self.table["set_by"]
 
     @property
@@ -523,12 +524,16 @@ class SupplyCurve:
     @property
     def ok(self) -> npt.NDArray[np.bool_]:
         """Per scenario: whether it has an answer."""
-        return np.asarray(~np.isnan(self.supply_c))
+        return np.frombuffer(self._native.ok(), dtype="?")
 
     @property
     def failed(self) -> int:
         """Number of scenarios without an answer."""
-        return int(len(self) - np.count_nonzero(self.ok))
+        return self._native.failed()
+
+    def service(self) -> ServiceReport:
+        """Return the margins at the chosen temperatures without replaying the searches."""
+        return ServiceReport(self._native.service())
 
     @property
     def errors(self) -> dict[int, Error]:

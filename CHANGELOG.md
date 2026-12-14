@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Breaking** — A lower trial that cannot meet a fixed return setting now
+  gives `SetBy::ReturnTemperature` in Rust and `"return"` in Python.
+  `SupplyPoint` gains a `service` field. Python `curve.ok` is read-only.
+- `curve.service()` reports temperature and pressure margins at the chosen
+  settings without replay. Python `curve.failed` and `curve.ok` skip table export.
+
 - **Breaking** — A plant with unequal supply and return rates or reverse
   circulation raises an infeasibility error. Use a feed for one-way supply.
 - Liquid summaries expose net boundary heat and a signed heat residual in

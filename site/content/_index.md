@@ -52,7 +52,7 @@ link = "@/docs/service.md"
 
 [[extra.features]]
 title = "Find the lowest supply temperature"
-text = "Search a range of plant settings for each hour and identify the binding consumer target."
+text = "Find the limiting consumer and see the temperature and pressure margins at each hourly setting."
 link = "@/docs/supply-temperature.md"
 
 [[extra.features]]

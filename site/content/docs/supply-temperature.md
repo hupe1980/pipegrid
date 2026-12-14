@@ -43,6 +43,7 @@ fn main() -> Result<(), Error> {
         let point = point.as_ref().map_err(Clone::clone)?;
         let by = match point.set_by {
             SetBy::Supply(c) => format!("supply of consumer {}", c.index()),
+            SetBy::ReturnTemperature(c) => format!("return control of consumer {}", c.index()),
             SetBy::DifferentialPressure(c) => format!("dp of consumer {}", c.index()),
             SetBy::Floor => "the floor".into(),
         };
@@ -61,13 +62,34 @@ curve = net.lowest_supply(
     ceiling_c=95,
 )
 curve.supply_c  # °C per hour
-curve.set_by  # "supply", "dp" or "floor"
+curve.set_by  # "supply", "dp", "return" or "floor"
 curve.consumer  # the consumer that sets it, -1 at the floor
-curve.to_pandas()  # with the summary of the network at each answer
+report = curve.service()
+h = report.temperature.worst
+if not report.failed and h is not None:
+    print(h, report.temperature["consumer"][h], report.temperature["margin_k"][h])
 ```
 
 Requirements are consumer fields: `min_supply_c` and `min_dp_bar` in pipegrid JSON and the
 Python builder, `.min_supply()` and `.min_dp()` in Rust. Profiles can set them per hour.
+
+## Which consumer limits the temperature?
+
+`set_by` describes the trial one tolerance **below** the answer, clamped to
+the floor. The consumer index identifies the station responsible.
+
+| Python | Rust | Meaning |
+|---|---|---|
+| `supply` | `Supply` | The inlet was colder than its minimum. |
+| `dp` | `DifferentialPressure` | Differential pressure fell below the target. |
+| `return` | `ReturnTemperature` | A station could not draw its heat at the fixed return temperature. |
+| `floor` | `Floor` | The floor itself worked. |
+
+For the margins **at** the answer, use `curve.service()` in either language.
+It builds a [service report](@/docs/service.md) from the accepted trials
+without solving again. Rust also exposes `point.service` for one hour.
+The smallest margin at the chosen setting can belong to a different station.
+A failed search keeps its error and has no margins.
 
 ## What the answer means
 
@@ -79,8 +101,8 @@ Python builder, `.min_supply()` and `.min_dp()` in Rust. Profiles can set them p
 - **Within the tolerance.** The answer serves every consumer and the answer minus the
   tolerance (0.01 K by default) does not, unless it is the floor. The lower
   trial is clamped to the floor. Every answer comes from a converged solve.
-  `curve.solution(k)` replays up to 64 searches and returns the original served
-  trial, preserving its warm start.
+  `curve.solution(k)` replays up to 64 time steps or one
+  independent search to return all tables from the served trial.
 - **Plants.** The searched plants (default: all in service) supply the same temperature;
   `SupplySearch::plants` (Python `plants=`) names them, the others keep their own.
 - **Failures.** A scenario that the ceiling does not serve is an error naming the consumer

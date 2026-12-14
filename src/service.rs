@@ -115,7 +115,7 @@ pub enum ServiceStatus {
     Unconstrained,
 }
 
-/// Minimum margins at the specified plant settings, in scenario order.
+/// Minimum margins in scenario order at fixed or searched plant settings.
 #[derive(Debug, Clone)]
 pub struct ServiceReport {
     /// Scenario measurements or the original failure.
@@ -131,6 +131,20 @@ pub struct ServiceReport {
 }
 
 impl ServiceReport {
+    pub(crate) fn from_hours(hours: Vec<Result<Service, Error>>) -> Self {
+        Self {
+            temperature: coverage(&hours, |s| s.temperature.worst.map(|w| w.margin.0)),
+            pressure: coverage(&hours, |s| s.pressure.worst.map(|w| w.margin.0)),
+            failed: hours.iter().filter(|h| h.is_err()).count(),
+            unconstrained: hours
+                .iter()
+                .filter_map(|h| h.as_ref().ok())
+                .filter(|s| s.temperature.checked == 0 && s.pressure.checked == 0)
+                .count(),
+            hours,
+        }
+    }
+
     /// Whether the study is complete and the checked targets are met.
     #[must_use]
     pub fn status(&self) -> ServiceStatus {
@@ -184,17 +198,7 @@ impl crate::Network {
         }
         let fields = batch.check(self)?;
         let hours = self.map_batch(batch, &fields, options, |_, s| s.service())?;
-        Ok(ServiceReport {
-            temperature: coverage(&hours, |s| s.temperature.worst.map(|w| w.margin.0)),
-            pressure: coverage(&hours, |s| s.pressure.worst.map(|w| w.margin.0)),
-            failed: hours.iter().filter(|h| h.is_err()).count(),
-            unconstrained: hours
-                .iter()
-                .filter_map(|h| h.as_ref().ok())
-                .filter(|s| s.temperature.checked == 0 && s.pressure.checked == 0)
-                .count(),
-            hours,
-        })
+        Ok(ServiceReport::from_hours(hours))
     }
 }
 

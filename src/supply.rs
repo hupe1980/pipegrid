@@ -25,9 +25,9 @@ use crate::batch::Batch;
 use crate::error::{ElementRef, Error, Kind, NotConverged, Problem, Stage};
 use crate::model::{ConsumerId, Network, PlantId};
 use crate::results::{Solution, Summary};
-use crate::service::eligible;
+use crate::service::{Service, ServiceReport, eligible};
 use crate::solve::{Options, Start, solve};
-use crate::units::{Kelvin, KelvinDelta, PA_PER_BAR, ZERO_CELSIUS};
+use crate::units::{Kelvin, KelvinDelta, ZERO_CELSIUS};
 
 /// The most solves one scenario's search may take before it ends in an error.
 pub const MAX_SOLVES: u32 = 64;
@@ -171,6 +171,8 @@ pub enum SetBy {
     Floor,
     /// This consumer's required supply temperature.
     Supply(ConsumerId),
+    /// The lower trial could not operate this consumer at its fixed return temperature.
+    ReturnTemperature(ConsumerId),
     /// This consumer's minimum differential pressure.
     DifferentialPressure(ConsumerId),
 }
@@ -180,12 +182,14 @@ pub enum SetBy {
 pub struct SupplyPoint {
     /// The lowest supply temperature that serves every consumer, within the tolerance.
     pub supply: Kelvin,
-    /// What sets it: one tolerance lower, this requirement fails (or the floor).
+    /// The floor or the cause of failure one tolerance lower, clamped to the floor.
     pub set_by: SetBy,
     /// The solves the search took.
     pub solves: u32,
     /// The planner's summary at `supply`.
     pub summary: Summary,
+    /// Consumer checks at the accepted temperature. The lower trial determines [`Self::set_by`].
+    pub service: Service,
 }
 
 /// The lowest supply temperature of every scenario, or the error that says why there is none.
@@ -240,6 +244,14 @@ impl SupplyCurve {
     #[must_use]
     pub fn error(&self, k: usize) -> Option<&Error> {
         self.point(k).and_then(|p| p.as_ref().err())
+    }
+
+    /// Service at the accepted temperatures, preserving failed scenarios without replay.
+    #[must_use]
+    pub fn service(&self) -> ServiceReport {
+        ServiceReport::from_hours(
+            self.points.iter().map(|p| p.as_ref().map(|p| p.service).map_err(Clone::clone)).collect(),
+        )
     }
 
     /// The search's settings.
@@ -342,11 +354,8 @@ struct Trial {
     /// requirement, `NaN` when the trial gave no value.
     margin_t: f64,
     margin_p: f64,
-    /// The consumer with the largest shortfall of each kind, and what it got.
-    short_t: Option<(usize, f64)>,
-    short_p: Option<(usize, f64)>,
-    /// Only a converged trial can provide the summary of an answer.
-    summary: Result<Summary, Error>,
+    /// Summary and checks from the same solve, or the return-control failure.
+    outcome: Result<(Summary, Service), Error>,
 }
 
 impl Trial {
@@ -455,14 +464,7 @@ impl<'a> Hour<'a> {
                     {
                         return Err(e);
                     }
-                    return Ok(Trial {
-                        t,
-                        margin_t: f64::NAN,
-                        margin_p: f64::NAN,
-                        short_t: Some((element.index, f64::NAN)),
-                        short_p: None,
-                        summary: Err(e),
-                    });
+                    return Ok(Trial { t, margin_t: f64::NAN, margin_p: f64::NAN, outcome: Err(e) });
                 }
             };
         let service = solution.service()?;
@@ -472,9 +474,7 @@ impl<'a> Hour<'a> {
             t,
             margin_t: temp.map_or(f64::INFINITY, |w| w.margin.0),
             margin_p: dp.map_or(f64::INFINITY, |w| w.margin.0),
-            short_t: temp.filter(|w| w.margin.0 < 0.).map(|w| (w.consumer.index(), w.actual.0)),
-            short_p: dp.filter(|w| w.margin.0 < 0.).map(|w| (w.consumer.index(), w.actual.0)),
-            summary: Ok(solution.summary),
+            outcome: Ok((solution.summary, service)),
         };
         if let Some((wanted, slot)) = &mut self.capture {
             if wanted.0.to_bits() == t.to_bits() && trial.served() {
@@ -485,20 +485,28 @@ impl<'a> Hour<'a> {
     }
 
     /// What a trial that does not serve says: its temperature shortfall first.
-    fn set_by(lo: &Trial) -> SetBy {
-        match (lo.short_t, lo.short_p) {
-            (Some((i, _)), _) => SetBy::Supply(ConsumerId(i)),
-            (None, Some((i, _))) => SetBy::DifferentialPressure(ConsumerId(i)),
-            (None, None) => SetBy::Floor,
+    fn set_by(&self, lo: &Trial) -> Result<SetBy, Error> {
+        match &lo.outcome {
+            Err(Error::Infeasible { element, .. }) => Ok(SetBy::ReturnTemperature(ConsumerId(element.index))),
+            Err(e) => Err(e.clone()),
+            Ok((_, checks)) => {
+                if let Some(w) = checks.temperature.worst.filter(|w| w.margin.0 < 0.) {
+                    Ok(SetBy::Supply(w.consumer))
+                } else if let Some(w) = checks.pressure.worst.filter(|w| w.margin.0 < 0.) {
+                    Ok(SetBy::DifferentialPressure(w.consumer))
+                } else {
+                    Err(self.unresolved())
+                }
+            }
         }
     }
 
     fn point(&self, hi: &Trial, set_by: SetBy) -> Result<SupplyPoint, Error> {
-        let summary = hi.summary.clone()?;
+        let (summary, service) = hi.outcome.clone()?;
         if !hi.served() {
             return Err(self.unresolved());
         }
-        Ok(SupplyPoint { supply: Kelvin(hi.t), set_by, solves: self.solves, summary })
+        Ok(SupplyPoint { supply: Kelvin(hi.t), set_by, solves: self.solves, summary, service })
     }
 
     /// The scenario's answer.
@@ -532,7 +540,7 @@ impl<'a> Hour<'a> {
             if at.served() {
                 let below = self.trial(h - tol)?;
                 if !below.served() {
-                    return self.point(&at, Hour::set_by(&below));
+                    return self.point(&at, self.set_by(&below)?);
                 }
                 served = Some(below);
             } else {
@@ -564,7 +572,7 @@ impl<'a> Hour<'a> {
             } else {
                 let below = self.trial((lowest - tol).max(floor))?;
                 if !below.served() {
-                    return self.point(&at, Hour::set_by(&below));
+                    return self.point(&at, self.set_by(&below)?);
                 }
                 // Served below the highest requirement (heat from the surroundings): from
                 // the floor.
@@ -591,7 +599,7 @@ impl<'a> Hour<'a> {
         if lo.served() {
             return Err(self.unresolved());
         }
-        self.point(&hi, Hour::set_by(&lo))
+        self.point(&hi, self.set_by(&lo)?)
     }
 
     /// The boundary between `lo` (whose `margin` is negative or unknown) and `hi` (non-negative)
@@ -655,31 +663,31 @@ impl<'a> Hour<'a> {
     /// The error of a scenario not served at the ceiling: the largest temperature shortfall,
     /// else the largest pressure shortfall.
     fn unserved(&self, ceil: &Trial) -> Error {
-        if let Err(e) = &ceil.summary {
-            return e.clone();
-        }
+        let checks = match &ceil.outcome {
+            Err(e) => return e.clone(),
+            Ok((_, checks)) => checks,
+        };
         let c = ceil.t - ZERO_CELSIUS;
-        let need = |i: usize| self.net.consumers.get(i);
-        if let Some((i, got)) = ceil.short_t {
-            let req = need(i).and_then(|n| n.min_supply.map(|v| v.0)).unwrap_or(f64::NAN);
+        if let Some(w) = checks.temperature.worst.filter(|w| w.margin.0 < 0.) {
             return Error::Infeasible {
-                element: self.consumer(i),
+                element: self.consumer(w.consumer.index()),
                 message: format!(
                     "at the ceiling of {c:.2} °C the supply reaching it is {:.2} °C, below its requirement of {:.2} °C",
-                    got - ZERO_CELSIUS,
-                    req - ZERO_CELSIUS
+                    w.actual.celsius(),
+                    w.required.celsius()
                 ),
                 fix: "raise the ceiling, insulate the pipes to it, or lower its requirement".into(),
             };
         }
-        let (i, got) = ceil.short_p.unwrap_or((0, f64::NAN));
-        let req = need(i).and_then(|n| n.min_dp.map(|v| v.0)).unwrap_or(f64::NAN);
+        let Some(w) = checks.pressure.worst.filter(|w| w.margin.0 < 0.) else {
+            return self.unresolved();
+        };
         Error::Infeasible {
-            element: self.consumer(i),
+            element: self.consumer(w.consumer.index()),
             message: format!(
                 "at the ceiling of {c:.2} °C its differential pressure is {:.3} bar, below its requirement of {:.3} bar",
-                got / PA_PER_BAR,
-                req / PA_PER_BAR
+                w.actual.bar(),
+                w.required.bar()
             ),
             fix: "raise the plant's lift, enlarge the pipes to it, or lower its requirement".into(),
         }

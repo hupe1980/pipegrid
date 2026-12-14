@@ -67,6 +67,8 @@ if not year.failed:
 curve = net.lowest_supply(profiles, floor_c=55, ceiling_c=95)
 if not curve.failed:
     print(curve.supply_c.max())  # peak required supply in °C
+    margins = curve.service()  # at the chosen temperatures, without another solve
+    print(margins.pressure.worst)  # hour with least pressure to spare, or None
 ```
 
 Use a vector for shared demand or a matrix for individual consumers. Pass

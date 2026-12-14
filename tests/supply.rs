@@ -70,6 +70,7 @@ fn check_closed(net: &Network, batch: &Batch, curve: &SupplyCurve) {
         assert_eq!(curve.solution(k).unwrap().summary(), &point.summary, "hour {k}");
         match point.set_by {
             SetBy::Floor => assert_eq!(point.supply, curve.search().floor, "hour {k}"),
+            SetBy::ReturnTemperature(_) => assert!(at(point.supply.0 - tol).is_none()),
             SetBy::Supply(c) => {
                 let below = at(point.supply.0 - tol);
                 let need = scenario.consumers[c.index()].min_supply.unwrap().0;
@@ -393,5 +394,41 @@ fn independent_search_has_no_previous_hint() {
         let single = run(&cases.network(&net, k).unwrap(), &Batch::new(1), &search());
         assert_eq!(curve.point(k), single.point(0));
         assert_eq!(curve.solution(k).unwrap().summary(), single.solution(0).unwrap().summary());
+    }
+}
+
+#[test]
+fn return_limit_is_not_a_temperature_target() {
+    let mut net = Network::new();
+    let [s, r] = net.junctions();
+    net.add(Plant::with_lift(r, s, bar(6.), bar(3.), celsius(80.)));
+    let home = net.add(Consumer::with_return_temperature(s, r, kw(1.), celsius(55.)).min_dp(bar(1.)));
+    let curve = run(&net, &Batch::new(1), &search());
+    let point = curve.point(0).unwrap().as_ref().unwrap();
+    assert_eq!(point.set_by, SetBy::ReturnTemperature(home));
+    assert_eq!(point.service.temperature.checked, 0);
+    assert_eq!(point.service.pressure.worst.unwrap().margin, bar(2.));
+    assert_eq!(point.service, curve.solution(0).unwrap().service().unwrap());
+}
+
+#[test]
+fn service_matches_accepted_replay() {
+    let mut net = line([55., 60., 65.]);
+    net.consumers[0].min_dp = Some(bar(1.));
+    assert_eq!(
+        run(&net, &Batch::new(0), &search()).service().status(),
+        pipegrid::ServiceStatus::Unconstrained
+    );
+    for batch in [hours(66), hours(66).independent()] {
+        let curve = run(&net, &batch, &search());
+        let report = curve.service();
+        assert_eq!(report.status(), pipegrid::ServiceStatus::Met);
+        assert_eq!(report.pressure.checked, 66);
+        assert_eq!(report.temperature.checked, 66);
+        for k in [0, 1, 63, 64, 65] {
+            let at = curve.solution(k).unwrap().service().unwrap();
+            assert_eq!(report.hours[k].as_ref().unwrap(), &at);
+            assert_eq!(curve.point(k).unwrap().as_ref().unwrap().service, at);
+        }
     }
 }
