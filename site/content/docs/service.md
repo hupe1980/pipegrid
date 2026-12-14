@@ -85,13 +85,6 @@ The optional final column `heat_factor` scales base demand for **all** consumers
 including those served by other plants. Supply a finite nonnegative value every
 hour or omit the column to keep base loads. Consumer targets come from the network.
 
-Add `--summary` for one JSON object with the same exit code. For example,
-a year with two distinct shortfall hours and one failed solve gives
-
-```json
-{"status":"incomplete","met":8757,"violated":2,"failed":1,"unconstrained":0}
-```
-
 Start on January 1 at midnight UTC. Provide one row per hour through December 31
 at 23:00 UTC, including February 29 in leap years. The first rows look like this.
 
@@ -113,6 +106,29 @@ A gap, duplicate or nonfinite setting stops the check before solving.
 | 2 | Invalid input, file error or incompatible plant. |
 | 3 | At least one hour failed. Known shortfalls are still listed. |
 | 4 | All hours solved but no target applied. |
+
+## Which hours set the lowest margins?
+
+Add `--summary` to print one JSON object with the same exit code.
+Each metric reports the first hour with the smallest measured margin,
+even when it passes. A missing measurement group is `null`.
+Failed solves count toward `failed` and cannot set a minimum.
+
+For example, one temperature shortfall and no pressure targets give
+
+```json
+{
+  "status": "violated",
+  "met": 8759, "violated": 1, "failed": 0, "unconstrained": 0,
+  "worst_temperature": {
+    "hour_utc": "2025-01-01T00:00Z", "consumer": 0,
+    "actual_c": 62, "required_c": 65, "margin_k": -3
+  },
+  "worst_pressure": null
+}
+```
+
+Pressure readings use `actual_bar`, `required_bar` and `margin_bar`.
 
 ## Rust
 

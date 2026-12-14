@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Include `worst_temperature` and `worst_pressure` in the annual checker’s
+  `--summary` JSON with the limiting consumer and UTC hour.
 - Scale consumer demand with `heat_factor` in Rust and Python batch profiles
   or the optional final column of the annual schedule CSV.
 

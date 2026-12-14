@@ -47,7 +47,7 @@ text = "Separate temperature and differential pressure margins"
 
 [[extra.features]]
 title = "Check a heat schedule"
-text = "Count hours below target, identify limiting consumers or export a JSON summary from an annual CSV."
+text = "Check an annual CSV and export the worst temperature and pressure margins, hours and consumers as JSON."
 link = "@/docs/service.md"
 
 [[extra.features]]

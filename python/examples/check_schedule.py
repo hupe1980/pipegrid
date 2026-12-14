@@ -64,7 +64,7 @@ def main() -> int:
     parser.add_argument("network")
     parser.add_argument("schedule", nargs="?")
     parser.add_argument(
-        "--summary", action="store_true", help="print one JSON record with hourly counts"
+        "--summary", action="store_true", help="print JSON counts and the lowest measured margins"
     )
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--plant", type=int, default=0, help="zero-based plant ID (default 0)")
@@ -101,12 +101,36 @@ def main() -> int:
                     "violated": study.violated,
                     "failed": study.failed,
                     "unconstrained": study.unconstrained,
-                }
+                    "worst_temperature": worst_reading(hours, study, pressure=False),
+                    "worst_pressure": worst_reading(hours, study, pressure=True),
+                },
+                allow_nan=False,
             )
         )
     else:
         print_details(hours, study)
     return {"met": 0, "violated": 1, "incomplete": 3, "unconstrained": 4}[study.status]
+
+
+def worst_reading(
+    hours: list[str], study: pipegrid.ServiceReport, *, pressure: bool
+) -> dict[str, str | int | float] | None:
+    """Read only the limiting hour for this metric."""
+    index = (study.pressure if pressure else study.temperature).worst
+    if index is None:
+        return None
+    hour = study.scenario(index)
+    group = hour.pressure if pressure else hour.temperature
+    fields = (
+        ("actual_bar", "required_bar", "margin_bar")
+        if pressure
+        else ("actual_c", "required_c", "margin_k")
+    )
+    return {
+        "hour_utc": hours[index],
+        "consumer": int(group["consumer"][0]),
+        **{field: float(group[field][0]) for field in fields},
+    }
 
 
 def print_details(hours: list[str], study: pipegrid.ServiceReport) -> None:

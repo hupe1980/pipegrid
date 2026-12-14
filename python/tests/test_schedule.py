@@ -30,12 +30,13 @@ def run(
     targets: bool = True,
     summary: bool = False,
     factors: bool = False,
+    pressure_target: bool = True,
 ) -> int:
     net = pipegrid.Network()
     s, r = net.junctions(2)
     net.plant(r, s, supply_pressure_bar=6, lift_bar=2, supply_c=70)
     net.consumer(s, r, heat_kw=100, dt_k=20, min_supply_c=65 if targets else None)
-    net.consumer(s, r, heat_kw=100, dt_k=20, min_dp_bar=1 if targets else None)
+    net.consumer(s, r, heat_kw=100, dt_k=20, min_dp_bar=1 if targets and pressure_target else None)
     x, y = net.junctions(2)
     net.plant(y, x, supply_pressure_bar=6, lift_bar=2, supply_c=70, in_service=False)
     net.plant(y, x, supply_pressure_bar=6, mdot_kg_per_s=1, supply_c=70, in_service=plant == 2)
@@ -158,6 +159,20 @@ def test_summary(
         "violated": 1,
         "failed": failed,
         "unconstrained": 0,
+        "worst_temperature": {
+            "hour_utc": f"{year}-01-01T00:00Z",
+            "consumer": 0,
+            "actual_c": pytest.approx(62, abs=1e-10),
+            "required_c": 65,
+            "margin_k": pytest.approx(-3, abs=1e-10),
+        },
+        "worst_pressure": {
+            "hour_utc": f"{year}-01-01T00:00Z",
+            "consumer": 1,
+            "actual_bar": 0.5,
+            "required_bar": 1,
+            "margin_bar": -0.5,
+        },
     }
     assert run(tmp_path, rows[:-1], monkeypatch, summary=True) == 2
     assert not capsys.readouterr().out
@@ -174,8 +189,47 @@ def test_demand_schedule(
     report = json.loads(capsys.readouterr().out)
     assert report["met"] == len(rows) - 2
     assert report["unconstrained"] == report["violated"] == 1
+    assert report["worst_temperature"]["hour_utc"] == f"{year}-12-31T23:00Z"
+    assert report["worst_pressure"]["hour_utc"] == f"{year}-01-01T01:00Z"
     for bad in ("-1", "nan", "inf", "", "abc"):
         bad_row = f"{year}-01-01T00:00Z,70,2,{bad}\n"
         assert run(tmp_path, [bad_row], monkeypatch, factors=True) == 2
         output = capsys.readouterr()
         assert "row 2" in output.err and "heat_factor" in output.err and not output.out
+
+
+def test_summary_transfers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rows = schedule(2024)
+    rows[-1] = rows[-1].replace(",70,2", ",70,1")
+    original = pipegrid.ServiceReport.scenario
+    reads: list[tuple[pipegrid.ServiceReport, int]] = []
+
+    def read(report: pipegrid.ServiceReport, k: int) -> pipegrid.ServiceReport:
+        reads.append((report, k))
+        return original(report, k)
+
+    monkeypatch.setattr(pipegrid.ServiceReport, "scenario", read)
+    assert run(tmp_path, rows, monkeypatch, summary=True) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert sorted(k for _, k in reads) == [0, 8783]
+    for annual, _ in reads:
+        assert callable(annual.temperature._data) and callable(annual.pressure._data)
+    assert report["worst_pressure"]["margin_bar"] == 0
+    assert report["worst_pressure"]["hour_utc"] == "2024-12-31T23:00Z"
+    assert report["worst_temperature"]["margin_k"] == 5
+
+
+def test_summary_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    rows = schedule(2025)
+    assert run(tmp_path, rows, monkeypatch, summary=True, targets=False) == 4
+    report = json.loads(capsys.readouterr().out)
+    assert report["worst_temperature"] is report["worst_pressure"] is None
+    rows[0] = rows[0].replace(",70,", ",999,")
+    assert run(tmp_path, rows, monkeypatch, summary=True, pressure_target=False) == 3
+    report = json.loads(capsys.readouterr().out)
+    assert report["failed"] == 1 and report["worst_pressure"] is None
+    assert report["worst_temperature"]["hour_utc"] == "2025-01-01T01:00Z"
