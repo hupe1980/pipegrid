@@ -299,6 +299,14 @@ impl Network {
         if self.fluid.gas_properties().is_some() {
             return Err(Error::Unsupported { what: "a supply temperature in a gas network".into() });
         }
+        if batch.time_step.is_some() {
+            return Err(Error::Unsupported {
+                what:
+                    "a lowest supply temperature with a time step: each hour's answer would depend on every \
+                       earlier one; check a schedule with check_service instead"
+                        .into(),
+            });
+        }
         let fields = batch.check(self)?;
         search.check(self)?;
         let points = crate::batch::run_blocks(batch, |first, end| {
@@ -444,8 +452,8 @@ impl<'a> Hour<'a> {
         }
         let warm = self.start.take();
         let had = warm.is_some();
-        let result = match solve(&self.net, self.options, warm) {
-            Err(_) if had => solve(&self.net, self.options, None),
+        let result = match solve(&self.net, self.options, warm, None) {
+            Err(_) if had => solve(&self.net, self.options, None, None),
             r => r,
         };
         let solution =

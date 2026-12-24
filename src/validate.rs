@@ -4,6 +4,8 @@
 //! Out-of-service elements are checked too: switching one on must not reveal a hidden error.
 
 use crate::error::{ElementRef, Error, Kind, Problem};
+use crate::fluid::Gas;
+use crate::gerg::Component;
 use crate::model::{ConsumerControl, JunctionId, Network, PlantControl};
 
 struct Check<'a> {
@@ -126,23 +128,35 @@ pub(crate) fn validate(net: &Network) -> Result<(), Error> {
     } else if !(net.ambient.0.is_finite() && net.ambient.0 > 0.0) {
         c.push(&network, "ambient_c", "must be above absolute zero", "give the soil temperature in °C");
     }
-    if let Some(g) = net.fluid.gas_properties() {
-        c.positive(&fluid, "molar_mass_g_per_mol", g.molar_mass);
-        c.positive(&fluid, "viscosity_pa_s", g.viscosity);
-        if let crate::fluid::Compressibility::Virial {
-            critical_temperature,
-            critical_pressure,
-            acentric_factor,
-        } = g.compressibility
-        {
-            c.positive(&fluid, "critical_temperature_k", critical_temperature);
-            c.positive(&fluid, "critical_pressure_bar", critical_pressure);
-            c.finite(&fluid, "acentric_factor", acentric_factor);
-        }
-        if let crate::fluid::Compressibility::Linear { z0, slope } = g.compressibility {
+    match net.fluid.gas_properties() {
+        Some(&Gas::Linear { molar_mass, viscosity, z0, slope }) => {
+            c.positive(&fluid, "molar_mass_g_per_mol", molar_mass);
+            c.positive(&fluid, "viscosity_pa_s", viscosity);
             c.positive(&fluid, "compressibility_linear_bar", z0);
             c.finite(&fluid, "compressibility_linear_bar", slope);
         }
+        Some(Gas::Mixture(x)) => {
+            for (component, x) in Component::ALL.iter().zip(x) {
+                if !(x.is_finite() && *x >= 0.0) {
+                    c.push(
+                        &fluid,
+                        "composition",
+                        &format!("has the fraction {x} for {}", component.name()),
+                        "give mole fractions from 0 to 1",
+                    );
+                }
+            }
+            let sum: f64 = x.iter().sum();
+            if (sum - 1.0).abs() > 1e-3 {
+                c.push(
+                    &fluid,
+                    "composition",
+                    &format!("adds up to {sum}, not to 1"),
+                    "give every component as a mole fraction, 0.2 for 20 %",
+                );
+            }
+        }
+        None => {}
     }
     // Elements a gas network does not have: every one is a problem.
     let not_gas = |c: &mut Check<'_>, e: &ElementRef| {
@@ -174,6 +188,7 @@ pub(crate) fn validate(net: &Network) -> Result<(), Error> {
         c.positive(&e, "inner_diameter_mm", x.diameter.0);
         c.non_negative(&e, "roughness_mm", x.roughness.0);
         c.non_negative(&e, "heat_loss_w_per_mk", x.heat_loss.0);
+        c.non_negative(&e, "wall_capacity_j_per_mk", x.wall_capacity.0);
         c.non_negative(&e, "loss_coefficient", x.loss_coefficient);
         if gas && x.heat_loss.0 != 0.0 {
             c.push(
@@ -334,6 +349,9 @@ pub(crate) fn validate(net: &Network) -> Result<(), Error> {
         }
         if let Some(t) = x.min_supply {
             c.temperature(&e, "min_supply_c", t.0);
+        }
+        if let Some(m) = x.max_flow {
+            c.positive(&e, "max_mdot_kg_per_s", m.0);
         }
         if let Some(p) = x.min_dp {
             c.non_negative(&e, "min_dp_bar", p.0);

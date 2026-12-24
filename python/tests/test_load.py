@@ -1,4 +1,4 @@
-"""Loading networks (US4, SR-001, SR-002)."""
+"""Loading networks."""
 
 from __future__ import annotations
 

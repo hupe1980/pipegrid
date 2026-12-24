@@ -115,8 +115,14 @@ pub struct Summary {
     pub plant_heat: Watts,
     /// Heat drawn by all consumers.
     pub consumer_heat: Watts,
+    /// Demand that consumers did not get over a time step because their supply was too cold; 0
+    /// in a steady state.
+    pub unmet_heat: Watts,
     /// Heat lost by all pipes.
     pub heat_loss: Watts,
+    /// Rate at which the water and walls of all pipes gain heat over a time step
+    /// ([`crate::Batch::time_step`]); 0 in a steady state.
+    pub stored_heat: Watts,
     /// Net enthalpy rate entering with feeds and sources, less withdrawals (liquid only).
     /// Specific enthalpy is relative to 0 °C. See [`Self::heat_residual`].
     pub boundary_heat: Option<Watts>,
@@ -131,15 +137,16 @@ pub struct Summary {
 }
 
 impl Summary {
-    /// Heat surplus in a steady liquid network, or `None` for isothermal gas.
+    /// Heat surplus in a liquid network, or `None` for isothermal gas.
     ///
-    /// Plant heat plus net boundary enthalpy minus consumer demand and pipe losses.
+    /// Plant heat plus net boundary enthalpy minus consumer demand, pipe losses and stored heat.
     /// This thermal model excludes pump work and kinetic and potential energy changes
     /// (Yan 2022, *Introduction to Engineering Thermodynamics*, §§5.2.2–3).
     #[must_use]
     pub fn heat_residual(&self) -> Option<Watts> {
-        self.boundary_heat
-            .map(|net| Watts(self.plant_heat.0 + net.0 - self.consumer_heat.0 - self.heat_loss.0))
+        self.boundary_heat.map(|net| {
+            Watts(self.plant_heat.0 + net.0 - self.consumer_heat.0 - self.heat_loss.0 - self.stored_heat.0)
+        })
     }
 }
 

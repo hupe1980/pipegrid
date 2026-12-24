@@ -4,14 +4,15 @@
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](https://github.com/hupe1980/pipegrid#license)
 
 **Simulate district heating and gas networks in Python.** The
-[Rust solver](https://crates.io/crates/pipegrid) computes steady-state pressures,
-flows and temperatures and returns read-only NumPy arrays.
+[Rust solver](https://crates.io/crates/pipegrid) computes pressures, flows and
+temperatures in radial or meshed networks, with transport delays, calibration from sensors, and
+natural gas and hydrogen blends. Results are read-only NumPy arrays.
 
 ## Status
 
-Pre-1.0. Each scenario is a steady state. The model omits heat storage and
-transport delays. [Verification](https://hupe1980.github.io/pipegrid/docs/verification/)
-covers all 50 junction temperatures in the steady DESTEST case.
+Pre-1.0: interfaces may change between minor versions. Results are
+[verified](https://hupe1980.github.io/pipegrid/docs/verification/) against pandapipes, DESTEST,
+NIST data and an independent GERG-2008.
 
 ## Install
 
@@ -81,14 +82,35 @@ if not curve.failed:
 `net.solve_batch(profiles, independent=True)`. Each case then starts and
 replays on its own. Time series reuse previous results by default.
 
-### Methane distribution
+### Transport delays and calibration
 
 ```python
-gas = pipegrid.Network(fluid="methane")  # or "hydrogen", or your own gas
+net = pipegrid.Network()
+plant, home = net.junctions(2)
+net.feed(plant, pressure_bar=6, temperature_c=70)
+old = net.pipe(plant, home, length_m=1000, inner_diameter_mm=100, heat_loss_w_per_mk=0.3)
+net.sink(home, mdot_kg_per_s=2)
+
+# 80 °C from the second five-minute step on; it arrives after about an hour.
+schedule = {"feeds": {"temperature_c": [70] + 23 * [80]}}
+run = net.solve_batch(schedule, time_step_s=300, keep=["junctions"])
+readings = run.junctions["t_c"][:, home]  # or your sensor's
+
+sensor = pipegrid.Sensor("junctions", "t_c", home, readings, sigma=0.1)
+fit = net.calibrate(
+    schedule, sensors=[sensor], groups={"old": ("heat_loss", [old])}, time_step_s=300
+)
+print(fit.factors["old"])  # the factor on the heat loss and its standard error
+```
+
+### Natural gas and hydrogen
+
+```python
+gas = pipegrid.Network(fluid={"composition": {"methane": 0.8, "hydrogen": 0.2}})
 a, b = gas.junctions(2)
-gas.feed(a, pressure_bar=0.05)
-gas.pipe(a, b, length_m=300, inner_diameter_mm=100)
-gas.sink(b, mdot_kg_per_s=0.01)
+gas.feed(a, pressure_bar=70)
+gas.pipe(a, b, length_m=20_000, inner_diameter_mm=500)
+gas.sink(b, mdot_kg_per_s=50)
 gas.solve().pipes["vdot_norm_m3_per_h"]  # normal volume flow
 ```
 
@@ -97,7 +119,10 @@ Solver errors inherit from `pipegrid.Error`. For batches, inspect `year.errors` 
 
 [Python guide](https://hupe1980.github.io/pipegrid/docs/python/) ·
 [Service margins](https://hupe1980.github.io/pipegrid/docs/service/) ·
-[Time series](https://hupe1980.github.io/pipegrid/docs/time-series/)
+[Time series](https://hupe1980.github.io/pipegrid/docs/time-series/) ·
+[Transport delays](https://hupe1980.github.io/pipegrid/docs/transport-delays/) ·
+[Calibration](https://hupe1980.github.io/pipegrid/docs/calibration/) ·
+[Gas networks](https://hupe1980.github.io/pipegrid/docs/gas/)
 
 ## License
 

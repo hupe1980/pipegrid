@@ -1,12 +1,12 @@
 +++
 title = "Time series and batch solves"
 description = "Scale heat demand with one hourly profile, compare independent design cases and estimate result memory for Rust and Python batch solves."
-weight = 25
+weight = 22
 +++
 
 Use `solve_batch` for hourly loads, design cases or outages. Each scenario is a
-steady state. The model omits transport delay and heat storage between hours.
-Select result columns to limit memory or [check service](@/docs/service.md)
+steady state unless you set a time step, which adds
+[transport delays](@/docs/transport-delays.md). Select result columns to limit memory or [check service](@/docs/service.md)
 to find the worst margins without keeping full tables.
 
 ## Rust

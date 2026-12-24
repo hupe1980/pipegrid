@@ -42,7 +42,8 @@ use crate::model::{
     PumpCurve, Sink, Source, Valve,
 };
 use crate::units::{
-    Kelvin, KelvinDelta, KilogramsPerSecond, Metres, PA_PER_BAR, Pascals, Watts, WattsPerMetreKelvin,
+    JoulesPerMetreKelvin, Kelvin, KelvinDelta, KilogramsPerSecond, Metres, PA_PER_BAR, Pascals, Watts,
+    WattsPerMetreKelvin,
 };
 
 const FORMAT: &str = "pandapipes";
@@ -423,6 +424,7 @@ fn build(
             } else {
                 0.0
             }),
+            wall_capacity: JoulesPerMetreKelvin(0.0),
             ambient: (ta.is_finite() && !gas).then_some(Kelvin(ta)),
             loss_coefficient: zero_if_nan(t.num(r, "loss_coefficient")),
             in_service: t.flag(r, "in_service") && alive(&live, &[from, to]),
@@ -581,6 +583,7 @@ fn build(
             control,
             min_supply: None,
             min_dp: None,
+            max_flow: None,
             in_service: t.flag(r, "in_service") && alive(&live, &[inlet, outlet]),
             name,
         });

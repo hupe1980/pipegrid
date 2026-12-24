@@ -55,3 +55,10 @@ class ReferenceTests(unittest.TestCase):
         ):
             destest.report(offline=False)
         self.assertEqual(output.getvalue(), "")
+
+    def test_dynamic_needs_the_pinned_files(self):
+        with (
+            patch("urllib.request.urlopen", return_value=io.BytesIO(b"changed")),
+            self.assertRaisesRegex(ValueError, "SHA-256.*heat_profile"),
+        ):
+            destest.dynamic()

@@ -15,8 +15,8 @@ use core::ops::{Index, IndexMut};
 
 use crate::fluid::Fluid;
 use crate::units::{
-    CubicMetresPerSecond, Kelvin, KelvinDelta, KilogramsPerSecond, Metres, Pascals, Watts,
-    WattsPerMetreKelvin, celsius, mm,
+    CubicMetresPerSecond, JoulesPerMetreKelvin, Kelvin, KelvinDelta, KilogramsPerSecond, Metres, Pascals,
+    Watts, WattsPerMetreKelvin, celsius, mm,
 };
 
 macro_rules! id {
@@ -119,6 +119,9 @@ pub struct Pipe {
     pub roughness: Metres,
     /// Heat loss per metre and kelvin to the surroundings, U′ (≥ 0; default 0, adiabatic).
     pub heat_loss: WattsPerMetreKelvin,
+    /// Heat capacity of the wall per metre (≥ 0; default 0). In a time series it delays
+    /// temperature fronts; a steady state does not depend on it.
+    pub wall_capacity: JoulesPerMetreKelvin,
     /// Temperature of the surroundings (default: the network's ambient temperature).
     pub ambient: Option<Kelvin>,
     /// Sum of minor-loss coefficients ζ of fittings along the pipe (≥ 0; default 0).
@@ -141,6 +144,7 @@ impl Pipe {
             diameter,
             roughness: mm(0.1),
             heat_loss: WattsPerMetreKelvin(0.0),
+            wall_capacity: JoulesPerMetreKelvin(0.0),
             ambient: None,
             loss_coefficient: 0.0,
             in_service: true,
@@ -159,6 +163,13 @@ impl Pipe {
     #[must_use]
     pub fn heat_loss(mut self, heat_loss: WattsPerMetreKelvin) -> Pipe {
         self.heat_loss = heat_loss;
+        self
+    }
+
+    /// With the heat capacity of its wall per metre: steel holds about 3.9 MJ/(m³·K).
+    #[must_use]
+    pub fn wall_capacity(mut self, wall_capacity: JoulesPerMetreKelvin) -> Pipe {
+        self.wall_capacity = wall_capacity;
         self
     }
 
@@ -618,6 +629,10 @@ pub struct Consumer {
     pub min_supply: Option<Kelvin>,
     /// The differential pressure it needs, for [`Network::lowest_supply`] and [`Network::check_service`].
     pub min_dp: Option<Pascals>,
+    /// The most it can draw, its valve fully open (> 0; default none). A steady state that needs
+    /// more is an error. Over a time step ([`crate::Batch::time_step`]) it goes short instead:
+    /// with cold supply after a standstill it draws this flow until warm water arrives.
+    pub max_flow: Option<KilogramsPerSecond>,
     /// In service (default true).
     pub in_service: bool,
     /// An optional name.
@@ -666,6 +681,7 @@ impl Consumer {
             control,
             min_supply: None,
             min_dp: None,
+            max_flow: None,
             in_service: true,
             name: None,
         }
@@ -682,6 +698,13 @@ impl Consumer {
     #[must_use]
     pub fn min_dp(mut self, dp: Pascals) -> Consumer {
         self.min_dp = Some(dp);
+        self
+    }
+
+    /// With the most it can draw.
+    #[must_use]
+    pub fn max_flow(mut self, mass_flow: KilogramsPerSecond) -> Consumer {
+        self.max_flow = Some(mass_flow);
         self
     }
 

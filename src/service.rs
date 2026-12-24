@@ -215,7 +215,7 @@ impl crate::Network {
             });
         }
         let fields = batch.check(self)?;
-        let hours = self.map_batch(batch, &fields, options, |_, s| s.service())?;
+        let (hours, _) = self.map_batch(batch, &fields, options, |_, s| s.service())?;
         Ok(ServiceReport::from_hours(hours))
     }
 }

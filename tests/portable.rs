@@ -4,7 +4,7 @@
 //! platforms is a bug.
 
 use pipegrid::prelude::*;
-use pipegrid::{Batch, Kind, SupplySearch};
+use pipegrid::{Batch, Component, Kind, SupplySearch};
 
 /// FNV-1a over the bits of every value (Fowler, Noll & Vo 1991).
 fn digest(values: impl IntoIterator<Item = f64>) -> u64 {
@@ -47,14 +47,31 @@ fn values(s: &Solution) -> Vec<f64> {
 #[test]
 fn heat_network() {
     let net = pandapipes(include_str!("data/oracle/schutterwald_heat_stanet.json"));
-    check("schutterwald heat", &values(&net.solve().unwrap()), 0x0e11_2c45_d4bf_ca97);
+    check("schutterwald heat", &values(&net.solve().unwrap()), 0x5f88_0fbd_c241_8e57);
 }
 
-/// The Schutterwald gas network: real-gas compressibility (powers), the atmosphere by height.
+/// The Schutterwald gas network: linear compressibility, the atmosphere by height.
 #[test]
 fn gas_network() {
     let net = pandapipes(include_str!("data/oracle/schutterwald_gas.json"));
-    check("schutterwald gas", &values(&net.solve().unwrap()), 0x5149_345c_e5ac_957d);
+    check("schutterwald gas", &values(&net.solve().unwrap()), 0x296d_47a3_dd17_3bae);
+}
+
+/// Natural gas with hydrogen at 70 bar: the GERG equation's powers, exponentials and root.
+#[test]
+fn gas_mixture() {
+    let parts = [
+        (Component::Methane, 0.76),
+        (Component::Ethane, 0.03),
+        (Component::Nitrogen, 0.01),
+        (Component::Hydrogen, 0.2),
+    ];
+    let mut net = Network::with_fluid(Fluid::mixture("blend", &parts));
+    let [a, b] = net.junctions();
+    net.add(Feed::gas(a, bar(70.0)));
+    net.add(Pipe::new(a, b, m(2000.0), mm(100.0)));
+    net.add(Sink::new(b, kg_per_s(2.5)));
+    check("gas mixture", &values(&net.solve().unwrap()), 0x215b_3d8a_e5f6_1427);
 }
 
 /// A day of the lowest supply temperature on the Schutterwald heat network, every consumer
@@ -74,7 +91,22 @@ fn supply_search() {
         .lowest_supply(&batch, &SupplySearch::new(celsius(55.0), celsius(95.0)), &Options::default())
         .unwrap();
     let supply: Vec<f64> = (0..24).map(|k| curve.supply(k).unwrap().0).collect();
-    check("supply search", &supply, 0xfc8c_61ac_99e1_2065);
+    check("supply search", &supply, 0x5758_1c0e_aff3_7475);
+}
+
+/// Six hours of transport delays in the Schutterwald heat network after a colder plant and a
+/// change of flow: parcels split, merge and cool.
+#[test]
+fn transport_delays() {
+    let net = pandapipes(include_str!("data/oracle/schutterwald_heat_stanet.json"));
+    let factors = (0..24).map(|k| 1.0 - 0.02 * f64::from(k)).collect();
+    let supply = (0..24).map(|k| if k < 4 { 85.0 } else { 75.0 }).collect();
+    let batch = Batch::new(24)
+        .broadcast(Kind::Plant, "supply_c", &[0], supply)
+        .broadcast(Kind::Consumer, "heat_factor", &(0..net.consumers.len()).collect::<Vec<_>>(), factors)
+        .time_step(std::time::Duration::from_secs(900));
+    let run = net.solve_batch(&batch, &Options::default()).unwrap();
+    check("transport delays", &values(&run.solution(23).unwrap()), 0x6a4c_262f_7db5_bc2a);
 }
 
 #[test]

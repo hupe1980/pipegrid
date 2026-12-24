@@ -1,6 +1,6 @@
-"""Reproduce DESTEST Network_0. Data stay outside both packages.
+"""Reproduce DESTEST Network_0 and, with `--dynamic`, Network_1. Data stay outside both packages.
 
-IBPSA Project 1 (2022), DESTEST, network exercise 0, §§4–8, tables 4–7.
+IBPSA Project 1 (2022), DESTEST, network exercises 0 and 1, §§4–8, tables 4–7.
 https://docs.google.com/document/d/1DJnhsGFzkdIKSy9IZ3BrnCXD3Ko-4JHfkC39-XdT9r8/edit
 """
 
@@ -11,6 +11,7 @@ import math
 import sys
 import urllib.request
 
+import numpy as np
 import pipegrid
 
 REV = "ac1488189439b341df09dbfa13b47d1ef73e6650"
@@ -24,6 +25,12 @@ MODELS = {
     "TRNSYS_TUD_2021": "d3cf2482ed9a0dc8bca8067f79ff2a94e8573cbae522be9423756f47f3db3448",
     "TRNSYS_TUD_2022": "06407c795cb28b4900a977f3ac127ba8d0773ae1a61e814e39575146d07cc754",
 }
+# Network_1: a week of the heat demand of one home every 600 s, and the one submission with its
+# 70 °C supply (Modelica Buildings, plug-flow pipes).
+DYNAMIC = "Modelica_Buildings_AAU_Alessandro_Network_1.csv"
+DYNAMIC_SHA256 = "ac8777d92e96b884d42d9d09ae2d521bca87f832fed11b6e28104dec2cac59aa"
+HEAT = "input_data/heat_profile_1_building_SFH_Network_1.csv"
+HEAT_SHA256 = "e10a66ec2050e6de7107d3a48d445d30203fc892bc6344746a6d2d1e4a931b08"
 NODES = ("i", "h", "g", "f", "e", "1")
 
 
@@ -93,8 +100,11 @@ def check_temperatures(actual):
     return worst
 
 
-def solve():
-    """Use the CE0 table 6 geometry and §5 fixed load and temperature drop."""
+def network(heat_kw, wall=False):
+    """The CE0 table 6 geometry with equal homes at the §5 temperature drop of 30 K.
+
+    `wall` adds the heat capacity of the PE-X pipes: 938 kg/m³ and 2300 J/(kg K).
+    """
     net = pipegrid.Network(
         ambient_c=10,
         fluid={
@@ -116,6 +126,9 @@ def solve():
                 inner_diameter_mm=bore,
                 roughness_mm=0.007,
                 heat_loss_w_per_mk=conductance(bore, outer, insulation),
+                wall_capacity_j_per_mk=math.pi / 4e6 * (outer**2 - bore**2) * 938 * 2300
+                if wall
+                else None,
             )
 
     for a, b, c, d in ("abcd", "efgh"):
@@ -126,8 +139,13 @@ def solve():
     for i, branch in enumerate("eaaebbffggcchhdd", 1):
         key = str(i)
         pair(branch, key, 12, 20.4, 25, 34)
-        net.consumer(s[key], r[key], heat_kw=19.3473, dt_k=30)
+        net.consumer(s[key], r[key], heat_kw=heat_kw, dt_k=30)
+    return net, s, r
 
+
+def solve():
+    """Network_0: the §5 fixed load."""
+    net, s, r = network(19.3473)
     out = net.solve()
     p = out.junctions["p_bar"] * 1e5
     t = out.junctions["t_c"]
@@ -154,18 +172,69 @@ def solve():
     return worst, [mass, *dp, *(t[line[n]] for line in (s, r) for n in NODES), heat]
 
 
+def download(url, sha256, limit):
+    with urllib.request.urlopen(url, timeout=30) as f:
+        data = f.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError(f"{url} exceeds {limit} bytes")
+    if hashlib.sha256(data).hexdigest() != sha256:
+        raise ValueError(f"SHA-256 mismatch for {url}")
+    return list(csv.reader(data.decode("utf-8-sig").splitlines()))[1:]
+
+
+def dynamic():
+    """Network_1: deviations from the plug-flow submission over a week in 300 s steps.
+
+    Counted after the first day where water has flowed for an hour. Without demand the
+    submission leaks 0.4 g/s and holds the return at 28 °C, which this network does not.
+    """
+    heat = [
+        float(row[1])
+        for row in download(
+            f"{BASE.removesuffix('/Results')}/{HEAT}", HEAT_SHA256, 2**20
+        )[:1009]
+    ]
+    rows = [
+        list(map(float, r))
+        for r in download(f"{BASE}/{DYNAMIC}", DYNAMIC_SHA256, 2**17)
+    ]
+    # The published demand is linear between its samples.
+    load = np.interp(np.arange(2017) / 2, np.arange(1009), heat).clip(0) / 1e3
+    net, s, r = network(1.0, wall=True)
+    run = net.solve_batch(
+        {"consumers": {"heat_kw": load}},
+        columns={"junctions": ["t_c"]},
+        time_step_s=300,
+    )
+    if run.failed:
+        raise ValueError(f"failed steps: {run.errors}")
+    t = run.junctions["t_c"]
+    picked = [
+        i
+        for i in range(97, len(rows))
+        if min(row[4] for row in rows[i - 4 : i + 1]) > 0.005
+    ]
+    if len(picked) < 300:
+        raise ValueError(f"only {len(picked)} samples under load")
+    places = {"home supply": s["1"], "home return": r["1"], "plant return": r["i"]}
+    worst = 0.0
+    for column, (place, junction) in enumerate(places.items(), 1):
+        errors = [abs(t[min(3 * i, 2016), junction] - rows[i][column]) for i in picked]
+        mean = sum(errors) / len(errors)
+        worst = max(worst, mean)
+        print(
+            f"{place}: mean {mean:.3f} K, largest {max(errors):.2f} K, {len(errors)} samples"
+        )
+    if not worst <= 0.1:
+        raise ValueError(f"mean deviation {worst:.3f} K exceeds 0.1 K")
+
+
 def reference(name):
     """Network_0 result schema from parameters_DESTEST_Network_0.txt, final sample."""
-    with urllib.request.urlopen(f"{BASE}/{name}_Network_0.csv", timeout=30) as f:
-        data = f.read(65537)
-    if len(data) > 65536:
-        raise ValueError(f"{name} exceeds 65536 bytes")
-    if hashlib.sha256(data).hexdigest() != MODELS[name]:
-        raise ValueError(f"SHA-256 mismatch for {name} at {REV}")
-    rows = list(csv.reader(data.decode("utf-8-sig").splitlines()))
+    rows = download(f"{BASE}/{name}_Network_0.csv", MODELS[name], 65536)
     values = list(map(float, rows[-1]))
     if (
-        len(rows) != 11
+        len(rows) != 10
         or len(values) != 19
         or values[0] != 9
         or not all(map(math.isfinite, values))
@@ -207,4 +276,11 @@ if __name__ == "__main__":
     parser.add_argument(
         "--offline", action="store_true", help="check the analytic case only"
     )
-    report(offline=parser.parse_args().offline)
+    parser.add_argument(
+        "--dynamic", action="store_true", help="compare Network_1 over a week instead"
+    )
+    args = parser.parse_args()
+    if args.dynamic:
+        dynamic()
+    else:
+        report(offline=args.offline)

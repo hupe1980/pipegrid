@@ -48,6 +48,12 @@ speed:
 # Rewrite the pandapipes fixtures in tests/data/oracle (needs uv; runs outside the crate).
 oracle:
     uv run --project oracle python oracle/generate.py
+    uv run --project oracle python oracle/transient.py
+
+# Rewrite tests/data/gerg.csv with the aga8 crate, an independent GERG-2008.
+oracle-gerg:
+    CARGO_TARGET_DIR=target/gerg cargo run -q --locked --manifest-path oracle/gerg/Cargo.toml > target/gerg.csv
+    mv target/gerg.csv tests/data/gerg.csv
 
 # pandapipes on the networks `just speed` times (needs uv).
 speed-pandapipes:
@@ -68,6 +74,10 @@ destest-offline:
 # Compare Network_0 with the published submissions (run just python first).
 destest:
     "${PIPEGRID_VENV:-target/python}/bin/python" oracle/destest.py
+
+# Compare a week of Network_1 with the published plug-flow submission (run just python first).
+destest-dynamic:
+    "${PIPEGRID_VENV:-target/python}/bin/python" oracle/destest.py --dynamic
 
 # The documentation site (site/).
 site:

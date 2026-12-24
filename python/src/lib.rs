@@ -9,10 +9,12 @@
 use pipegrid::prelude::{KelvinDelta, Pascals};
 use pipegrid::units::celsius;
 use pipegrid::{
-    Batch, BatchSolution as RsBatchSolution, ElementRef, Error as RsError, Kind, Limits,
-    Network as RsNetwork, Options, PlantId, SetBy, Solution as RsSolution, Summary,
+    Batch, BatchSolution as RsBatchSolution, ElementRef, Error as RsError, Group, Kind, Limits,
+    Network as RsNetwork, Options, PlantId, Quantity, Score, Sensor, SetBy, Solution as RsSolution, Summary,
     SupplyCurve as RsSupplyCurve, SupplySearch, Values,
 };
+use std::time::Duration;
+
 use pyo3::exceptions::{PyIndexError, PyKeyError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
@@ -55,6 +57,13 @@ pyo3::create_exception!(
     "Parts of the network carry demand but have no feed or plant."
 );
 pyo3::create_exception!(pipegrid, InfeasibleError, Error, "The network cannot work as specified.");
+
+pyo3::create_exception!(
+    pipegrid,
+    InterruptedSeriesError,
+    Error,
+    "An earlier step of a series with a time step failed; `step` names it."
+);
 
 fn kind(name: &str) -> PyResult<Kind> {
     Ok(match name {
@@ -135,6 +144,7 @@ fn attributes(py: Python<'_>, value: &Bound<'_, PyAny>, e: &RsError) -> PyResult
             value.setattr("junctions", junctions.iter().map(|j| j.index).collect::<Vec<_>>())?;
             value.setattr("demand_kg_per_s", *demand_kg_per_s)?;
         }
+        RsError::Interrupted { step } => value.setattr("step", *step)?,
         RsError::Infeasible { element: at, fix, .. } => {
             value.setattr("element", element(py, at)?)?;
             value.setattr("fix", fix)?;
@@ -156,6 +166,7 @@ fn to_py(py: Python<'_>, e: &RsError) -> PyErr {
         RsError::NotConverged(_) => NotConvergedError::new_err(message),
         RsError::Unsupplied { .. } => UnsuppliedError::new_err(message),
         RsError::Infeasible { .. } => InfeasibleError::new_err(message),
+        RsError::Interrupted { .. } => InterruptedSeriesError::new_err(message),
         _ => Error::new_err(message),
     };
     match attributes(py, err.value(py).as_any(), e) {
@@ -203,18 +214,14 @@ fn batch(
     profiles: Vec<RawProfile<'_>>,
     threads: Option<usize>,
     independent: bool,
+    time_step_s: Option<f64>,
     max_scenarios: Option<u64>,
 ) -> PyResult<Batch> {
     let mut batch = Batch::new(scenarios);
     for (kind_name, field, ids, shared, bytes) in profiles {
         let k = profile_kind(&kind_name)?;
         let ids = ids.unwrap_or_else(|| (0..net.count(k)).collect());
-        let bytes = bytes.as_bytes();
-        if bytes.len() % 8 != 0 {
-            return Err(PyValueError::new_err("profile values must be float64 bytes"));
-        }
-        let values =
-            bytes.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap_or([0; 8]))).collect();
+        let values = floats(&bytes, "profile values")?;
         batch = if shared {
             batch.broadcast(k, &field, &ids, values)
         } else {
@@ -224,6 +231,11 @@ fn batch(
     if independent {
         batch = batch.independent();
     }
+    if let Some(s) = time_step_s {
+        let step = Duration::try_from_secs_f64(s)
+            .map_err(|_| PyValueError::new_err("time_step_s must be a positive number of seconds"))?;
+        batch = batch.time_step(step);
+    }
     if let Some(n) = threads {
         batch = batch.threads(n);
     }
@@ -231,6 +243,33 @@ fn batch(
         batch = batch.limits(Limits { scenarios: n, ..Limits::default() });
     }
     Ok(batch)
+}
+
+/// Little-endian f64 values.
+fn floats(bytes: &Bound<'_, PyBytes>, what: &str) -> PyResult<Vec<f64>> {
+    let bytes = bytes.as_bytes();
+    if bytes.len() % 8 != 0 {
+        return Err(PyValueError::new_err(format!("{what} must be float64 bytes")));
+    }
+    Ok(bytes.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap_or([0; 8]))).collect())
+}
+
+/// A sensor as it crosses: (table, column, element id, readings, sigma).
+type RawSensor<'a> = (String, String, usize, Bound<'a, PyBytes>, f64);
+
+fn read_sensors(raw: Vec<RawSensor<'_>>) -> PyResult<Vec<Sensor>> {
+    raw.into_iter()
+        .map(|(table, column, id, readings, sigma)| {
+            Ok(Sensor::new(table_kind(&table)?, &column, id, floats(&readings, "readings")?, sigma))
+        })
+        .collect()
+}
+
+/// A score as it crosses: readings, bias, mae, rmse, the worst scenario and its error.
+type RawScore = (usize, f64, f64, f64, usize, f64);
+
+fn raw_score(s: &Score) -> RawScore {
+    (s.readings, s.bias, s.mae, s.rmse, s.worst.0, s.worst.1)
 }
 
 type Selection = Vec<(String, String)>;
@@ -272,6 +311,8 @@ fn summary_columns<'py>(py: Python<'py>, summaries: &[Option<&Summary>]) -> Vec<
         ("plant_heat_kw", "f8", f(&|s| Some(s.plant_heat.kw()))),
         ("consumer_heat_kw", "f8", f(&|s| Some(s.consumer_heat.kw()))),
         ("heat_loss_kw", "f8", f(&|s| Some(s.heat_loss.kw()))),
+        ("stored_heat_kw", "f8", f(&|s| Some(s.stored_heat.kw()))),
+        ("unmet_heat_kw", "f8", f(&|s| Some(s.unmet_heat.kw()))),
         ("boundary_heat_kw", "f8", f(&|s| s.boundary_heat.map(pipegrid::units::Watts::kw))),
         ("heat_residual_kw", "f8", f(&|s| s.heat_residual().map(pipegrid::units::Watts::kw))),
         ("pump_power_kw", "f8", f(&|s| Some(s.pump_power.kw()))),
@@ -305,6 +346,7 @@ mod _native {
         m.add("NotConvergedError", py.get_type::<NotConvergedError>())?;
         m.add("UnsuppliedError", py.get_type::<UnsuppliedError>())?;
         m.add("InfeasibleError", py.get_type::<InfeasibleError>())?;
+        m.add("InterruptedSeriesError", py.get_type::<InterruptedSeriesError>())?;
         let d = Limits::default();
         m.add("MAX_BYTES", d.bytes)?;
         m.add("MAX_ELEMENTS", d.elements)
@@ -387,11 +429,15 @@ mod _native {
             columns: Option<Selection>,
             max_scenarios: Option<u64>,
         ) -> PyResult<u64> {
-            let b = output(batch(&self.0, scenarios, profiles, None, false, max_scenarios)?, keep, columns)?;
+            let b = output(
+                batch(&self.0, scenarios, profiles, None, false, None, max_scenarios)?,
+                keep,
+                columns,
+            )?;
             py.detach(|| self.0.batch_output_bytes(&b)).map_err(|e| to_py(py, &e))
         }
 
-        #[pyo3(signature=(scenarios,profiles,threads=None,independent=false,max_scenarios=None,pressure_tolerance_pa=None,temperature_tolerance_k=None,max_iterations=None,max_coupling_iterations=None))]
+        #[pyo3(signature=(scenarios,profiles,threads=None,independent=false,time_step_s=None,max_scenarios=None,pressure_tolerance_pa=None,temperature_tolerance_k=None,max_iterations=None,max_coupling_iterations=None))]
         #[allow(clippy::too_many_arguments)]
         fn check_service(
             &self,
@@ -400,13 +446,14 @@ mod _native {
             profiles: Vec<RawProfile<'_>>,
             threads: Option<usize>,
             independent: bool,
+            time_step_s: Option<f64>,
             max_scenarios: Option<u64>,
             pressure_tolerance_pa: Option<f64>,
             temperature_tolerance_k: Option<f64>,
             max_iterations: Option<u32>,
             max_coupling_iterations: Option<u32>,
         ) -> PyResult<ServiceReport> {
-            let b = batch(&self.0, scenarios, profiles, threads, independent, max_scenarios)?;
+            let b = batch(&self.0, scenarios, profiles, threads, independent, time_step_s, max_scenarios)?;
             let o = options(
                 pressure_tolerance_pa,
                 temperature_tolerance_k,
@@ -418,7 +465,7 @@ mod _native {
 
         /// Solve `scenarios` variants of the network. A profile is (kind, field, ids or `None`
         /// for every element, shared flag, scenario-major little-endian f64 values).
-        #[pyo3(signature = (scenarios, profiles, keep=None, columns=None, max_output_bytes=None, threads=None, independent=false, max_scenarios=None, pressure_tolerance_pa=None, temperature_tolerance_k=None, max_iterations=None, max_coupling_iterations=None))]
+        #[pyo3(signature = (scenarios, profiles, keep=None, columns=None, max_output_bytes=None, threads=None, independent=false, time_step_s=None, max_scenarios=None, pressure_tolerance_pa=None, temperature_tolerance_k=None, max_iterations=None, max_coupling_iterations=None))]
         #[allow(clippy::too_many_arguments)]
         fn solve_batch(
             &self,
@@ -430,6 +477,7 @@ mod _native {
             max_output_bytes: Option<u64>,
             threads: Option<usize>,
             independent: bool,
+            time_step_s: Option<f64>,
             max_scenarios: Option<u64>,
             pressure_tolerance_pa: Option<f64>,
             temperature_tolerance_k: Option<f64>,
@@ -437,7 +485,7 @@ mod _native {
             max_coupling_iterations: Option<u32>,
         ) -> PyResult<BatchSolution> {
             let mut batch = output(
-                batch(&self.0, scenarios, profiles, threads, independent, max_scenarios)?,
+                batch(&self.0, scenarios, profiles, threads, independent, time_step_s, max_scenarios)?,
                 keep,
                 columns,
             )?;
@@ -452,6 +500,88 @@ mod _native {
             );
             let net = &self.0;
             py.detach(|| net.solve_batch(&batch, &o)).map(BatchSolution).map_err(|e| to_py(py, &e))
+        }
+
+        /// The error of a schedule per sensor.
+        #[pyo3(signature = (scenarios, profiles, sensors, threads=None, time_step_s=None, max_scenarios=None, pressure_tolerance_pa=None, temperature_tolerance_k=None, max_iterations=None, max_coupling_iterations=None))]
+        #[allow(clippy::too_many_arguments)]
+        fn score(
+            &self,
+            py: Python<'_>,
+            scenarios: usize,
+            profiles: Vec<RawProfile<'_>>,
+            sensors: Vec<RawSensor<'_>>,
+            threads: Option<usize>,
+            time_step_s: Option<f64>,
+            max_scenarios: Option<u64>,
+            pressure_tolerance_pa: Option<f64>,
+            temperature_tolerance_k: Option<f64>,
+            max_iterations: Option<u32>,
+            max_coupling_iterations: Option<u32>,
+        ) -> PyResult<Vec<RawScore>> {
+            let b = batch(&self.0, scenarios, profiles, threads, false, time_step_s, max_scenarios)?;
+            let sensors = read_sensors(sensors)?;
+            let o = options(
+                pressure_tolerance_pa,
+                temperature_tolerance_k,
+                max_iterations,
+                max_coupling_iterations,
+            );
+            let scores = py.detach(|| self.0.score(&b, &sensors, &o)).map_err(|e| to_py(py, &e))?;
+            Ok(scores.iter().map(raw_score).collect())
+        }
+
+        /// Fit one factor per group: the corrected network, (value, standard error) per group,
+        /// the scores, the misfit and the iterations.
+        #[pyo3(signature = (scenarios, profiles, sensors, groups, threads=None, time_step_s=None, max_scenarios=None, pressure_tolerance_pa=None, temperature_tolerance_k=None, max_iterations=None, max_coupling_iterations=None))]
+        #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+        fn calibrate(
+            &self,
+            py: Python<'_>,
+            scenarios: usize,
+            profiles: Vec<RawProfile<'_>>,
+            sensors: Vec<RawSensor<'_>>,
+            groups: Vec<(String, String, Vec<usize>)>,
+            threads: Option<usize>,
+            time_step_s: Option<f64>,
+            max_scenarios: Option<u64>,
+            pressure_tolerance_pa: Option<f64>,
+            temperature_tolerance_k: Option<f64>,
+            max_iterations: Option<u32>,
+            max_coupling_iterations: Option<u32>,
+        ) -> PyResult<(Network, Vec<(f64, f64)>, Vec<RawScore>, f64, u32)> {
+            let b = batch(&self.0, scenarios, profiles, threads, false, time_step_s, max_scenarios)?;
+            let sensors = read_sensors(sensors)?;
+            let groups = groups
+                .into_iter()
+                .map(|(name, quantity, ids)| {
+                    let quantity = match quantity.as_str() {
+                        "heat_loss" => Quantity::HeatLoss,
+                        "roughness" => Quantity::Roughness,
+                        "demand" => Quantity::Demand,
+                        other => {
+                            return Err(PyValueError::new_err(format!(
+                                "group {name:?}: {other:?} is not heat_loss, roughness or demand"
+                            )));
+                        }
+                    };
+                    Ok(Group { name, quantity, ids })
+                })
+                .collect::<PyResult<Vec<_>>>()?;
+            let o = options(
+                pressure_tolerance_pa,
+                temperature_tolerance_k,
+                max_iterations,
+                max_coupling_iterations,
+            );
+            let c = py.detach(|| self.0.calibrate(&b, &sensors, &groups, &o)).map_err(|e| to_py(py, &e))?;
+            Ok((
+                Network(c.network),
+                c.factors.iter().map(|f| (f.value, f.std_error)).collect(),
+                c.scores.iter().map(raw_score).collect(),
+                c.misfit,
+                c.iterations,
+            ))
         }
 
         /// The lowest supply temperature of every scenario between `floor_c` and `ceiling_c`.
@@ -474,7 +604,7 @@ mod _native {
             max_iterations: Option<u32>,
             max_coupling_iterations: Option<u32>,
         ) -> PyResult<SupplyCurve> {
-            let batch = batch(&self.0, scenarios, profiles, threads, independent, max_scenarios)?;
+            let batch = batch(&self.0, scenarios, profiles, threads, independent, None, max_scenarios)?;
             let mut search = SupplySearch::new(celsius(floor_c), celsius(ceiling_c));
             if let Some(t) = tolerance_k {
                 search = search.tolerance(KelvinDelta(t));
@@ -566,6 +696,8 @@ mod _native {
             d.set_item("plant_heat_kw", s.plant_heat.kw())?;
             d.set_item("consumer_heat_kw", s.consumer_heat.kw())?;
             d.set_item("heat_loss_kw", s.heat_loss.kw())?;
+            d.set_item("stored_heat_kw", s.stored_heat.kw())?;
+            d.set_item("unmet_heat_kw", s.unmet_heat.kw())?;
             d.set_item("boundary_heat_kw", s.boundary_heat.map(pipegrid::units::Watts::kw))?;
             d.set_item("heat_residual_kw", s.heat_residual().map(pipegrid::units::Watts::kw))?;
             d.set_item("pump_power_kw", s.pump_power.kw())?;

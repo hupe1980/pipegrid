@@ -25,9 +25,10 @@
 
 pub(crate) mod hydraulic;
 pub(crate) mod thermal;
+pub(crate) mod transport;
 
 use crate::error::{ElementRef, Error, Kind, NotConverged, Stage};
-use crate::model::{ConsumerControl, ConsumerId, JunctionId, Network, PipeId, PlantControl};
+use crate::model::{ConsumerControl, ConsumerId, JunctionId, Network, Pipe, PipeId, PlantControl};
 use crate::results::{
     ConsumerResult, FeedResult, JunctionResult, PipeResult, PlantResult, PumpResult, Report, Solution,
     Summary, ValveResult,
@@ -37,6 +38,7 @@ use crate::units::{
 };
 use hydraulic::{Edge, Law};
 use thermal::Transfer;
+use transport::{Move, Water};
 
 /// Standard gravity, m/s².
 const G: f64 = 9.806_65;
@@ -87,7 +89,7 @@ impl Network {
     /// As [`Network::solve`].
     pub fn solve_with(&self, options: &Options) -> Result<Solution, Error> {
         crate::validate::validate(self)?;
-        solve(self, options, None).map(|(solution, _)| solution)
+        solve(self, options, None, None).map(|(solution, _)| solution)
     }
 }
 
@@ -146,6 +148,39 @@ fn consumer_transfer(
     }
 }
 
+/// A consumer during a time step, when the water reaching it may have cooled for hours: it
+/// draws no more than its maximum flow and cools nothing below its surroundings (`floor`).
+/// Returns the flow it wants at `t_in`, infinite when nothing limits it.
+fn step_flow(c: &crate::model::Consumer, t_in: f64, floor: f64, fluid: &crate::fluid::Fluid) -> f64 {
+    let limit = c.max_flow.map_or(f64::INFINITY, |m| m.0);
+    let wanted = match c.control {
+        // The flow for the full drop, taken where the drop fits.
+        ConsumerControl::TemperatureDrop(dt) => consumer_flow(c, t_in.max(floor + dt.0), fluid),
+        ConsumerControl::ReturnTemperature(tr) if t_in - tr.0 <= 1e-3 => f64::INFINITY,
+        _ => consumer_flow(c, t_in, fluid),
+    };
+    wanted.min(limit)
+}
+
+/// [`consumer_transfer`] during a time step.
+fn step_transfer(
+    c: &crate::model::Consumer,
+    mass: f64,
+    t_in: f64,
+    floor: f64,
+    fluid: &crate::fluid::Fluid,
+) -> (f64, f64) {
+    let coldest = match c.control {
+        ConsumerControl::ReturnTemperature(tr) => tr.0,
+        _ => floor,
+    };
+    if t_in <= coldest {
+        return (1.0, 0.0);
+    }
+    let (a, b) = consumer_transfer(c, mass, t_in, fluid);
+    if a * t_in + b < coldest { (0.0, coldest) } else { (a, b) }
+}
+
 /// Whether a consumer draws water at all.
 fn consumer_flows(c: &crate::model::Consumer) -> bool {
     c.in_service
@@ -194,6 +229,19 @@ pub(crate) struct Start {
     systems: Option<Box<Systems>>,
 }
 
+impl Start {
+    /// A copy without the linear systems, which a solve rebuilds with the same bits.
+    pub(crate) fn light(&self) -> Start {
+        Start {
+            branches: self.branches.clone(),
+            q: self.q.clone(),
+            t: self.t.clone(),
+            pa: self.pa.clone(),
+            systems: None,
+        }
+    }
+}
+
 /// The linear systems and what they were built from.
 struct Systems {
     key: SystemsKey,
@@ -210,17 +258,60 @@ struct SystemsKey {
     couplings: Vec<(usize, usize)>,
 }
 
-/// Solve a validated network, from `start` when it fits the network.
+/// What pipe `x` does at `flow` kg/s when water of `t_up` kelvin enters.
+fn pipe_move(net: &Network, x: &Pipe, flow: f64, t_up: Kelvin) -> Move {
+    Move {
+        flow,
+        ambient: x.ambient.map_or(net.ambient.0, |v| v.0),
+        loss: x.heat_loss.0 * x.length.0 / net.fluid.heat_capacity(t_up),
+    }
+}
+
+/// The water in the pipes of a steady `solution`, for steps of `dt` seconds. A pipe keeps this
+/// mass for the whole series; its wall counts as water of the same heat capacity.
+pub(crate) fn fill(solution: &Solution, dt: f64) -> Water {
+    let net = &solution.network;
+    let range = net.fluid.range();
+    let props = |t: f64| Kelvin(range.map_or(t, |(lo, hi)| t.clamp(lo.0, hi.0)));
+    let largest = solution.pipes.iter().flatten().fold(0.0_f64, |m, r| m.max(r.mass_flow.0.abs()));
+    Water::steady(
+        dt,
+        net.pipes.iter().zip(&solution.pipes).map(|(x, r)| {
+            let ta = x.ambient.map_or(net.ambient.0, |v| v.0);
+            let (flow, t_in, t_out) = match r {
+                Some(r) if r.mass_flow.0.abs() > NOISE * largest => {
+                    (r.mass_flow.0, r.inlet_temperature.0, r.outlet_temperature.0)
+                }
+                _ => (0.0, ta, ta),
+            };
+            let mean = props(f64::midpoint(t_in, t_out));
+            let per_metre = net.fluid.density(mean) * area(x.diameter.0)
+                + x.wall_capacity.0 / net.fluid.heat_capacity(mean);
+            (per_metre * x.length.0, pipe_move(net, x, flow, props(t_in)), t_in)
+        }),
+    )
+}
+
+/// Flows below this share of the largest one are round-off.
+const NOISE: f64 = 1e-12;
+
+/// Solve a validated network, from `start` when it fits the network. With `water` the result is
+/// the mean over one time step, and the water has moved on when the solve succeeds.
 #[allow(clippy::too_many_lines)]
 pub(crate) fn solve(
     net: &Network,
     options: &Options,
     mut start: Option<Start>,
+    water: Option<&mut Water>,
 ) -> Result<(Solution, Start), Error> {
     let nj = net.junctions.len();
     let fluid = &net.fluid;
     let ambient = net.ambient.0;
-    let gas = fluid.gas_properties().copied();
+    // A gas network has the ground's temperature throughout.
+    let gas = fluid.gas_at(net.ambient);
+    let stepping = water.is_some();
+    // A consumer that may go short for a while instead of failing the step.
+    let limited = |c: &crate::model::Consumer| stepping && c.max_flow.is_some();
 
     // Fixed pressures and fixed injections (sinks, sources, mass-flow plants).
     let mut fixed: Vec<Option<f64>> = vec![None; nj];
@@ -413,11 +504,19 @@ pub(crate) fn solve(
     let warmest = net.pipes.iter().filter_map(|p| p.ambient.map(|a| a.0)).fold(t0.max(ambient), f64::max);
     for (i, c) in net.consumers.iter().enumerate() {
         if let (true, ConsumerControl::ReturnTemperature(tr)) = (consumer_flows(c), c.control) {
-            if warmest - tr.0 <= 1e-3 {
-                return Err(return_too_high(net, i, warmest, tr.0));
+            if warmest - tr.0 <= 1e-3 && !limited(c) {
+                return Err(return_too_high(net, i, warmest, tr.0, stepping));
             }
         }
     }
+    // Over a time step: each consumer's flow and outlet as its cold supply allows.
+    let floor = ambient;
+    let wants = |c: &crate::model::Consumer, t_in: f64| {
+        if stepping { step_flow(c, t_in, floor, fluid) } else { consumer_flow(c, t_in, fluid) }
+    };
+    let passes = |c: &crate::model::Consumer, m: f64, t_in: f64| {
+        if stepping { step_transfer(c, m, t_in, floor, fluid) } else { consumer_transfer(c, m, t_in, fluid) }
+    };
     let mut t: Vec<f64> =
         (0..nj).map(|j| if supplied.get(j).copied().unwrap_or(false) { t0 } else { f64::NAN }).collect();
     let mut p = vec![f64::NAN; nj];
@@ -472,8 +571,13 @@ pub(crate) fn solve(
             _ => None,
         } {
             let ta = x.ambient.map_or(ambient, |v| v.0);
-            for j in [f, to] {
-                add(&mut stagnant, j, ta);
+            for (j, to_end) in [(f, false), (to, true)] {
+                // Over a time step a still junction has the temperature of the water beside it.
+                let beside = match (&water, of) {
+                    (Some(w), Of::Pipe(i)) => w.end(i, to_end),
+                    _ => None,
+                };
+                add(&mut stagnant, j, beside.unwrap_or(ta));
                 add(&mut pipes_at, j, 1.0);
             }
         }
@@ -506,25 +610,17 @@ pub(crate) fn solve(
             // The density in the law and the elevation term: ρ and ρ·g·Δz for a liquid, less
             // the atmosphere's difference between the ends (the solve is in gauge pressure);
             // ρ* = M/(2·Z·R·T) and 2·p_m·ρ_m·g·Δz for a gas (in absolute pressure).
-            let (rho, c) = if let Some(g) = &gas {
+            let (rho, c, mu) = if let Some(g) = &gas {
                 let pm = mean_pressure(at(&pa, f), at(&pa, to));
-                let z = fluid.compressibility(Pascals(pm), tm);
+                let z = g.compressibility(pm);
                 if !(z.is_finite() && z > 0.0) {
-                    return Err(Error::Infeasible {
-                        element: edge_ref(net, of),
-                        message: format!(
-                            "the compressibility factor of the {} would be {z:.4} at its mean pressure {:.3} bar",
-                            fluid.name(),
-                            pm / 1e5
-                        ),
-                        fix: "check the gas's compressibility and the feed pressures".into(),
-                    });
+                    return Err(no_gas(fluid, edge_ref(net, of), pm, z));
                 }
-                let rho_m = pm * g.molar_mass / (z * crate::fluid::R * tm.0);
-                (g.molar_mass / (2.0 * z * crate::fluid::R * tm.0), 2.0 * pm * rho_m * G * dz)
+                let rho_m = g.density(pm, z);
+                (rho_m / (2.0 * pm), 2.0 * pm * rho_m * G * dz, g.viscosity(pm, z))
             } else {
                 let rho = fluid.density(tm);
-                (rho, rho * G * dz + at(&atm, to) - at(&atm, f))
+                (rho, rho * G * dz + at(&atm, to) - at(&atm, f), fluid.viscosity(tm))
             };
             let law = match of {
                 Of::Pipe(i) => {
@@ -533,7 +629,6 @@ pub(crate) fn solve(
                         (x.diameter.0, x.length.0, x.roughness.0, x.loss_coefficient)
                     });
                     let a = area(d);
-                    let mu = fluid.viscosity(tm);
                     Law::Pipe {
                         c1: mu * l / (2.0 * rho * d * d * a),
                         kappa: 4.0 / (core::f64::consts::PI * d * mu),
@@ -572,7 +667,7 @@ pub(crate) fn solve(
                 match c.control {
                     ConsumerControl::ReturnTemperature(tr) if coupling > 1 && prev > 0.0 => {
                         let target =
-                            if t_in - tr.0 > 1e-3 { consumer_flow(c, t_in, fluid) } else { 4.0 * prev };
+                            if t_in - tr.0 > 1e-3 || limited(c) { wants(c, t_in) } else { 4.0 * prev };
                         let (x, step) = (crate::math::ln(prev), crate::math::ln(target / prev));
                         match (relax.get_mut(i), turns.get_mut(i)) {
                             (Some(w), Some((last_x, last_step))) => {
@@ -592,11 +687,12 @@ pub(crate) fn solve(
                             _ => target,
                         }
                     }
-                    _ => consumer_flow(c, t_in, fluid),
+                    _ => wants(c, t_in),
                 }
             } else {
                 0.0
             };
+            let m = if limited(c) { m.min(c.max_flow.map_or(m, |x| x.0)) } else { m };
             if let Some(slot) = cflow.get_mut(i) {
                 *slot = m;
             }
@@ -612,7 +708,7 @@ pub(crate) fn solve(
         // A consumer whose supply is not above its return asks for ever more flow: when the
         // pressures then fail, that consumer is the cause.
         let outcome = hydraulic::solve(hsys, &edges, &s, &mut q, &mut p, &settings).map_err(|e| {
-            if let Some(cause) = starved(net, &t) {
+            if let Some(cause) = starved(net, &t, stepping) {
                 return cause;
             }
             match e {
@@ -688,7 +784,7 @@ pub(crate) fn solve(
         // Temperatures.
         // Flows at round-off level carry nothing (a dead end's flow is zero up to its sign).
         let mut transfers = Vec::with_capacity(active.len() + net.consumers.len());
-        let noise = 1e-12 * q.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+        let noise = NOISE * q.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
         for (b, &(f, to, of)) in active.iter().enumerate() {
             let qb = at(&q, b);
             let (up, down) = if qb >= 0.0 { (f, to) } else { (to, f) };
@@ -696,10 +792,13 @@ pub(crate) fn solve(
             let (a, bb) = match of {
                 Of::Pipe(i) => match net.pipes.get(i) {
                     Some(x) if mass > 0.0 => {
-                        let cp = fluid.heat_capacity(props(at(&t, up)));
-                        let ta = x.ambient.map_or(ambient, |v| v.0);
-                        let a = crate::math::exp(-x.heat_loss.0 * x.length.0 / (mass * cp));
-                        (a, ta * (1.0 - a))
+                        let mv = pipe_move(net, x, qb, props(at(&t, up)));
+                        if let Some(w) = &water {
+                            w.transfer(i, mv)
+                        } else {
+                            let a = crate::math::exp(-mv.loss / mass);
+                            (a, mv.ambient * (1.0 - a))
+                        }
                     }
                     _ => (1.0, 0.0),
                 },
@@ -710,7 +809,7 @@ pub(crate) fn solve(
         for (i, c) in net.consumers.iter().enumerate() {
             let m = at(&cflow, i);
             if m > 0.0 {
-                let (a, b) = consumer_transfer(c, m, at(&t, c.inlet.0), fluid);
+                let (a, b) = passes(c, m, at(&t, c.inlet.0));
                 transfers.push(Transfer { up: c.inlet.0, down: c.outlet.0, mass: m, a, b });
             }
         }
@@ -760,8 +859,10 @@ pub(crate) fn solve(
             let m = at(&cflow, i);
             if let (true, ConsumerControl::ReturnTemperature(tr)) = (m > 0.0, c.control) {
                 let t_in = at(&t, c.inlet.0);
-                let gap = if t_in - tr.0 > 1e-3 {
-                    crate::math::ln(consumer_flow(c, t_in, fluid) / m).abs() * (t_in - tr.0)
+                let gap = if limited(c) {
+                    crate::math::ln(wants(c, t_in) / m).abs() * (t_in - tr.0).max(1.0)
+                } else if t_in - tr.0 > 1e-3 {
+                    crate::math::ln(wants(c, t_in) / m).abs() * (t_in - tr.0)
                 } else {
                     f64::INFINITY
                 };
@@ -781,7 +882,7 @@ pub(crate) fn solve(
             break;
         }
         if coupling >= options.max_coupling_iterations {
-            if let Some(cause) = starved(net, &t) {
+            if let Some(cause) = starved(net, &t, stepping) {
                 return Err(cause);
             }
             return Err(Error::NotConverged(Box::new(NotConverged {
@@ -799,9 +900,21 @@ pub(crate) fn solve(
     for (i, c) in net.consumers.iter().enumerate() {
         if let (true, ConsumerControl::ReturnTemperature(tr)) = (at(&cflow, i) > 0.0, c.control) {
             let t_in = at(&t, c.inlet.0);
-            if t_in - tr.0 <= 1e-3 {
-                return Err(return_too_high(net, i, t_in, tr.0));
+            if t_in - tr.0 <= 1e-3 && !limited(c) {
+                return Err(return_too_high(net, i, t_in, tr.0, stepping));
             }
+        }
+        // A steady state cannot go short.
+        if let Some(limit) = c.max_flow.filter(|x| !stepping && at(&cflow, i) > x.0 * (1.0 + 1e-9)) {
+            return Err(Error::Infeasible {
+                element: ElementRef::new(Kind::Consumer, i, c.name.as_deref()),
+                message: format!(
+                    "it needs {:.4} kg/s, more than its maximum flow of {} kg/s",
+                    at(&cflow, i),
+                    limit.0
+                ),
+                fix: "raise the supply temperature or the maximum flow, or lower the heat demand".into(),
+            });
         }
     }
 
@@ -821,7 +934,7 @@ pub(crate) fn solve(
                         lim.0 / 1e5,
                         fluid.name()
                     ),
-                    fix: "lower the feed pressures, or describe the gas as an ideal gas".into(),
+                    fix: "lower the feed pressures".into(),
                 });
             }
             *pj = a - at(&atm, j);
@@ -875,32 +988,52 @@ pub(crate) fn solve(
     let mut pumps = vec![None; net.pumps.len()];
     let mut summary = Summary::default();
     let rho_n = fluid.normal_density();
+    let noise = NOISE * q.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+    // Over a time step: per pipe its move and the temperature entering it.
+    let mut moves: Vec<(Move, f64)> = if water.is_some() {
+        net.pipes
+            .iter()
+            .map(|x| {
+                let ta = x.ambient.map_or(ambient, |v| v.0);
+                (pipe_move(net, x, 0.0, props(ta)), ta)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     for (b, &(f, to, of)) in active.iter().enumerate() {
         let qb = at(&q, b);
         let (up, down) = if qb >= 0.0 { (f, to) } else { (to, f) };
         let tm = props(f64::midpoint(at(&t, f), at(&t, to)));
-        // A gas's density at the mean pressure.
-        let rho = if gas.is_some() {
-            fluid.gas_density(Pascals(mean_pressure(at(&pa, f), at(&pa, to))), tm)
+        // A gas's density and viscosity at the mean pressure.
+        let (rho, mu) = if let Some(g) = &gas {
+            let pm = mean_pressure(at(&pa, f), at(&pa, to));
+            let z = g.compressibility(pm);
+            (g.density(pm, z), g.viscosity(pm, z))
         } else {
-            fluid.density(tm)
+            (fluid.density(tm), fluid.viscosity(tm))
         };
         let dp = at(&p, f) - at(&p, to);
         match of {
             Of::Pipe(i) => {
                 let Some(x) = net.pipes.get(i) else { continue };
                 let a = area(x.diameter.0);
-                let mu = fluid.viscosity(tm);
                 let re = 4.0 * qb.abs() / (core::f64::consts::PI * x.diameter.0 * mu);
                 let t_in = at(&t, up);
-                let cp = fluid.heat_capacity(Kelvin(t_in));
-                let ta = x.ambient.map_or(ambient, |v| v.0);
-                let mass = qb.abs();
+                let mass = if water.is_some() && qb.abs() <= noise { 0.0 } else { qb.abs() };
                 let t_out = if gas.is_some() {
                     t_in
                 } else if mass > 0.0 {
-                    let k = crate::math::exp(-x.heat_loss.0 * x.length.0 / (mass * cp));
-                    ta + (t_in - ta) * k
+                    let mv = pipe_move(net, x, qb, Kelvin(t_in));
+                    if let Some(w) = &water {
+                        if let Some(slot) = moves.get_mut(i) {
+                            *slot = (mv, t_in);
+                        }
+                        let (a, b) = w.transfer(i, mv);
+                        a * t_in + b
+                    } else {
+                        mv.ambient + (t_in - mv.ambient) * crate::math::exp(-mv.loss / mass)
+                    }
                 } else {
                     at(&t, down)
                 };
@@ -924,7 +1057,7 @@ pub(crate) fn solve(
                         heat_loss: Watts(heat_loss),
                         reynolds: re,
                         friction_factor: crate::friction::factor(re, x.roughness.0 / x.diameter.0),
-                        normal_volume_flow: gas.map(|_| CubicMetresPerSecond(qb / rho_n)),
+                        normal_volume_flow: gas.as_ref().map(|_| CubicMetresPerSecond(qb / rho_n)),
                     });
                 }
             }
@@ -1040,7 +1173,7 @@ pub(crate) fn solve(
                 }
                 FeedResult {
                     mass_flow: KilogramsPerSecond(m),
-                    normal_volume_flow: gas.map(|_| CubicMetresPerSecond(m / rho_n)),
+                    normal_volume_flow: gas.as_ref().map(|_| CubicMetresPerSecond(m / rho_n)),
                 }
             })
         })
@@ -1055,7 +1188,7 @@ pub(crate) fn solve(
         }
         let m = at(&cflow, i);
         let t_in = at(&t, c.inlet.0);
-        let (a, b) = consumer_transfer(c, m, t_in, fluid);
+        let (a, b) = passes(c, m, t_in);
         let t_out = if m > 0.0 { a * t_in + b } else { t_in };
         let heat =
             if m > 0.0 { m * (fluid.enthalpy(Kelvin(t_in)) - fluid.enthalpy(Kelvin(t_out))) } else { 0.0 };
@@ -1075,6 +1208,10 @@ pub(crate) fn solve(
         }
         let dp = at(&p, c.inlet.0) - at(&p, c.outlet.0);
         summary.consumer_heat.0 += heat;
+        // Round-off aside, only a time step leaves a demand unmet.
+        if stepping && consumer_flows(c) && c.demand.0 - heat > 1e-6 * c.demand.0 {
+            summary.unmet_heat.0 += c.demand.0 - heat;
+        }
         if m > 0.0 && summary.worst_consumer.is_none_or(|(_, w)| dp < w.0) {
             summary.worst_consumer = Some((ConsumerId(i), Pascals(dp)));
         }
@@ -1098,6 +1235,18 @@ pub(crate) fn solve(
 
     if summary.heat_residual().is_some_and(|r| !r.0.is_finite()) {
         return Err(singular("the heat balance is not finite", "check mass flows and fluid properties"));
+    }
+    // The water moves on. A pipe loses what enters it, less what leaves it and what stays.
+    if let Some(w) = water {
+        let h = |t: f64| fluid.enthalpy(props(t));
+        for (i, &(mv, t_in)) in moves.iter().enumerate() {
+            let stored = w.advance(i, mv, t_in, &h) / w.dt();
+            summary.stored_heat.0 += stored;
+            summary.heat_loss.0 -= stored;
+            if let Some(r) = pipes.get_mut(i).and_then(Option::as_mut) {
+                r.heat_loss.0 -= stored;
+            }
+        }
     }
     let end = Start { branches, q, t, pa, systems: Some(systems) };
     Ok((
@@ -1151,6 +1300,26 @@ fn mean_pressure(a: f64, b: f64) -> f64 {
 }
 
 /// A junction whose absolute pressure `absolute` (Pa) is at or below vacuum.
+/// The mean pressure `p` of an element at which the gas has no compressibility factor.
+fn no_gas(fluid: &crate::fluid::Fluid, element: ElementRef, p: f64, z: f64) -> Error {
+    let bar = p / 1e5;
+    if fluid.max_pressure().is_some() {
+        return Error::Infeasible {
+            element,
+            message: format!("the {} would condense at its mean pressure of {bar:.3} bar", fluid.name()),
+            fix: "lower the feed pressures or check the composition".into(),
+        };
+    }
+    Error::Infeasible {
+        element,
+        message: format!(
+            "the compressibility factor of the {} would be {z:.4} at its mean pressure {bar:.3} bar",
+            fluid.name()
+        ),
+        fix: "check the gas's compressibility and the feed pressures".into(),
+    }
+}
+
 fn below_vacuum(net: &Network, j: usize, absolute: f64) -> Error {
     Error::Infeasible {
         element: junction_ref(net, j),
@@ -1160,17 +1329,19 @@ fn below_vacuum(net: &Network, j: usize, absolute: f64) -> Error {
 }
 
 /// The first flowing consumer returning at a fixed temperature whose supply is not above it.
-fn starved(net: &Network, t: &[f64]) -> Option<Error> {
+fn starved(net: &Network, t: &[f64], stepping: bool) -> Option<Error> {
     net.consumers.iter().enumerate().find_map(|(i, c)| match c.control {
-        ConsumerControl::ReturnTemperature(tr) if consumer_flows(c) => {
+        ConsumerControl::ReturnTemperature(tr)
+            if consumer_flows(c) && !(stepping && c.max_flow.is_some()) =>
+        {
             let t_in = at(t, c.inlet.0);
-            (t_in - tr.0 <= 1e-3).then(|| return_too_high(net, i, t_in, tr.0))
+            (t_in - tr.0 <= 1e-3).then(|| return_too_high(net, i, t_in, tr.0, stepping))
         }
         _ => None,
     })
 }
 
-fn return_too_high(net: &Network, i: usize, t_in: f64, t_return: f64) -> Error {
+fn return_too_high(net: &Network, i: usize, t_in: f64, t_return: f64, stepping: bool) -> Error {
     let c = net.consumers.get(i);
     Error::Infeasible {
         element: ElementRef::new(Kind::Consumer, i, c.and_then(|c| c.name.as_deref())),
@@ -1179,7 +1350,11 @@ fn return_too_high(net: &Network, i: usize, t_in: f64, t_return: f64) -> Error {
             t_in - 273.15,
             t_return - 273.15
         ),
-        fix: "raise the supply temperature, insulate the pipes to it, or lower its return temperature".into(),
+        fix: if stepping {
+            "give it a maximum flow, which it draws until warm water arrives".into()
+        } else {
+            "raise the supply temperature, insulate the pipes to it, or lower its return temperature".into()
+        },
     }
 }
 

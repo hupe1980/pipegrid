@@ -1,4 +1,4 @@
-"""The Python examples of the READMEs and the Python guide run (FR-010)."""
+"""The Python examples of the READMEs and the Python guide run."""
 
 from __future__ import annotations
 
@@ -103,7 +103,9 @@ def test_the_gas_guide_runs(capsys: pytest.CaptureFixture[str]) -> None:
     for block in _blocks(guide):
         exec(compile(block, str(guide), "exec"), namespace)
     assert isinstance(namespace["solution"], pipegrid.Solution)
-    assert "[" in capsys.readouterr().out
+    # The numbers the guide quotes.
+    out = capsys.readouterr().out
+    assert "(4.6, 3.82)" in out and "(5.58, 4.83)" in out
 
 
 def test_service_guide_runs() -> None:
@@ -116,3 +118,27 @@ def test_service_guide_runs() -> None:
     assert study.status == "violated"
     assert study.temperature.worst == 1
     assert study.temperature["margin_k"][1] == pytest.approx(-3, abs=1e-10)
+
+
+def test_the_transport_guide_runs() -> None:
+    guide = ROOT / "site" / "content" / "docs" / "transport-delays.md"
+    namespace: dict[str, object] = {}
+    for block in _blocks(guide):
+        exec(compile(block, str(guide), "exec"), namespace)
+    run = namespace["run"]
+    assert isinstance(run, pipegrid.BatchSolution)
+    inlet = run.consumers["t_in_c"][:, 0]
+    # "The front arrives about 1.6 hours later" than step 4.
+    assert (int(np.argmax(inlet > inlet[0] + 1)) - 4) / 6 == pytest.approx(1.6, abs=0.15)
+
+
+def test_the_calibration_guide_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    guide = ROOT / "site" / "content" / "docs" / "calibration.md"
+    monkeypatch.chdir(tmp_path)
+    namespace: dict[str, object] = {}
+    for block in _blocks(guide):
+        exec(compile(block, str(guide), "exec"), namespace)
+    fit = namespace["fit"]
+    assert isinstance(fit, pipegrid.Calibration)
+    assert fit.factors["street"].value == pytest.approx(1.6, abs=0.02)
+    assert (tmp_path / "calibrated.json").exists()

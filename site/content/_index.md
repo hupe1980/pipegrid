@@ -31,9 +31,9 @@ value = "54 networks"
 text = "Heat, water and gas examples from pandapipes"
 
 [[extra.stats]]
-label = "Heat comparison"
-value = "6 submissions"
-text = "Steady-state results from DESTEST Network_0"
+label = "Transport delays"
+value = "0.05 K"
+text = "Mean deviation from the DESTEST plug-flow week"
 
 [[extra.stats]]
 label = "Time series"
@@ -41,9 +41,9 @@ value = "35,040 steps"
 text = "A year of quarter-hours in the Schutterwald test"
 
 [[extra.stats]]
-label = "Service targets"
-value = "K and bar"
-text = "Separate temperature and differential pressure margins"
+label = "Gas mixtures"
+value = "350 bar"
+text = "GERG-2008 for 18 components, hydrogen included"
 
 [[extra.features]]
 title = "Check a heat schedule"
@@ -61,8 +61,18 @@ text = "Scale consumer loads with one hourly profile, estimate memory and inspec
 link = "@/docs/time-series.md"
 
 [[extra.features]]
-title = "Model gas distribution"
-text = "Calculate gauge pressure, velocity and normal volume flow for methane, hydrogen or a custom gas."
+title = "Follow the heat through the pipes"
+text = "See when a change at the plant reaches each building, with heat loss, pipe walls and stored heat."
+link = "@/docs/transport-delays.md"
+
+[[extra.features]]
+title = "Calibrate from a few sensors"
+text = "Fit heat loss, roughness and demand to your readings, with a standard error for every factor."
+link = "@/docs/calibration.md"
+
+[[extra.features]]
+title = "Blend hydrogen into natural gas"
+text = "Calculate pressure, velocity and normal volume flow from a gas analysis, up to 350 bar."
 link = "@/docs/gas.md"
 
 [[extra.features]]
@@ -77,7 +87,7 @@ link = "@/docs/python.md"
 
 [[extra.faq]]
 q = "What does pipegrid calculate?"
-a = "It solves steady-state flow in radial and meshed pipe networks. Heat results include supply and return temperatures, pipe losses, heat balance and differential pressure at consumers."
+a = "Pressures, flows and temperatures in radial and meshed district heating and gas networks, as steady states or as a series with transport delays. Heat results include pipe losses, heat balance and differential pressure at consumers."
 
 [[extra.faq]]
 q = "How do I check an existing plant schedule?"
@@ -92,16 +102,16 @@ q = "How is the minimum supply temperature calculated?"
 a = "lowest_supply searches between two temperatures with a default tolerance of 0.01 K. It assumes that increasing supply preserves service."
 
 [[extra.faq]]
-q = "Can I inspect a single hour without running the solver again?"
-a = "Yes. In Python, year.summary_at(k) reads one stored batch summary. For a supply search, curve.point(k) gives the answer and curve.service(k) gives the margins."
-
-[[extra.faq]]
 q = "Which gases does pipegrid support?"
-a = "Choose methane, hydrogen or a custom gas. Flow is isothermal. The virial model supports pressures up to 30 bar absolute."
+a = "Natural gas, hydrogen and any blend of 18 components by mole fraction, up to 350 bar absolute with the GERG-2008 equation of state. Flow is isothermal at ground temperature."
 
 [[extra.faq]]
-q = "Does a time series model heat transport delays?"
-a = "No. Each hour is a separate steady state. A warm start speeds up the calculation without modelling travel time or heat storage."
+q = "Can pipegrid simulate transport delays in district heating?"
+a = "Yes. Give a batch a time step and temperature fronts travel with the water, cooling on the way. Without a time step each scenario is a separate steady state."
+
+[[extra.faq]]
+q = "How do I calibrate a district heating model with measurements?"
+a = "Pass sensor readings and groups of pipes or consumers to calibrate. It fits one factor per group for heat loss, roughness or demand and reports its standard error. An error names a group that the sensors cannot tell from the others."
 
 [[extra.faq]]
 q = "What happens if the solver cannot converge?"

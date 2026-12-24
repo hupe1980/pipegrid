@@ -36,14 +36,14 @@ method returns the new element's id, its row in the result table.
 |---|---|---|
 | `junction()` | | `elevation_m`, `name` |
 | `junctions(n)` | | `elevation_m` |
-| `pipe(from_, to)` | `length_m`, `inner_diameter_mm` | `roughness_mm`, `heat_loss_w_per_mk`, `ambient_c`, `loss_coefficient` |
+| `pipe(from_, to)` | `length_m`, `inner_diameter_mm` | `roughness_mm`, `heat_loss_w_per_mk`, `ambient_c`, `loss_coefficient`, `wall_capacity_j_per_mk` |
 | `valve(from_, to)` | `diameter_mm` | `loss_coefficient`, `open` |
 | `pump(from_, to)` | `lift_bar=(a0, a1, a2)`, `V` in m³/h | |
 | `plant(inlet, outlet)` | `supply_pressure_bar`, `supply_c`, one of `lift_bar`, `mdot_kg_per_s` | |
 | `feed(junction)` | `pressure_bar`, `temperature_c` | |
 | `sink(junction)` | `mdot_kg_per_s` | |
 | `source(junction)` | `mdot_kg_per_s` | `temperature_c` |
-| `consumer(inlet, outlet)` | `heat_kw`, one of `dt_k`, `return_c`, `mdot_kg_per_s` | `min_supply_c`, `min_dp_bar` |
+| `consumer(inlet, outlet)` | `heat_kw`, one of `dt_k`, `return_c`, `mdot_kg_per_s` | `min_supply_c`, `min_dp_bar`, `max_mdot_kg_per_s` |
 
 All elements take `name`. All except junctions take `in_service`. `solve()` takes `pressure_tolerance_pa`,
 `temperature_tolerance_k`, `max_iterations` and `max_coupling_iterations`.
@@ -106,7 +106,9 @@ retained numeric bytes and pass the same selection to `solve_batch`.
 
 `net.solve_batch` solves many scenarios at once ([time series](@/docs/time-series.md)) and
 `net.lowest_supply` finds the lowest supply temperature of each
-([supply temperature](@/docs/supply-temperature.md)).
+([supply temperature](@/docs/supply-temperature.md)). `time_step_s` adds
+[transport delays](@/docs/transport-delays.md) and `net.calibrate` fits the network to
+[sensors](@/docs/calibration.md).
 
 For liquids, [check the heat balance](@/docs/methods.md#how-do-i-check-the-heat-balance)
 with `boundary_heat_kw` and `heat_residual_kw`. Both are `None` for gas and
@@ -141,7 +143,8 @@ except pipegrid.NotConvergedError as e:
 
 Every failure is a subclass of `pipegrid.Error` (itself a `ValueError`): `ParseError`,
 `LimitError`, `UnsupportedError`, `InvalidNetworkError`, `UnsuppliedError` (with
-`junctions`), `InfeasibleError` (with `element` and `fix`) and `NotConvergedError`. The
+`junctions`), `InfeasibleError` (with `element` and `fix`), `NotConvergedError` and
+`InterruptedSeriesError` (with `step`). The
 message is the crate's, with control characters escaped.
 
 Parsing and solving release the GIL, so other threads keep running.

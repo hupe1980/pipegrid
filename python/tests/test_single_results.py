@@ -107,4 +107,4 @@ def test_annual_transfer(net: pipegrid.Network) -> None:
     del batch, curve
     assert summary.rows == point.rows == service.met == 1
     assert point["set_by"][0] == "floor"
-    assert sum(a.nbytes for a in summary.values()) == 112
+    assert sum(a.nbytes for a in summary.values()) == 128

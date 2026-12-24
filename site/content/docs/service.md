@@ -1,7 +1,7 @@
 +++
 title = "Check a district heating schedule"
 description = "Find the hours and consumers below supply temperature or differential pressure targets. Check an annual CSV and export the lowest margins as JSON."
-weight = 26
+weight = 24
 +++
 
 A converged network can still leave a building short of heat or differential pressure.
@@ -37,6 +37,7 @@ if h is not None:
 With no arguments, `net.check_service()` checks the current settings once.
 When comparing unordered alternatives, use `net.check_service(profiles, independent=True)`
 or Rust `Batch::independent()` to start each scenario separately.
+Pass `time_step_s` to check temperatures with [transport delays](@/docs/transport-delays.md).
 Use `solution.service()` on an existing liquid solution to check its targets without solving again.
 
 ## How do I inspect one hour?
@@ -68,11 +69,11 @@ and `["violated"]` count **consumers per hour**, with −1 on failure. The
 
 ## Check a year from CSV
 
-Download [check_schedule.py](https://raw.githubusercontent.com/hupe1980/pipegrid/v0.8.0/python/examples/check_schedule.py)
+Download [check_schedule.py](https://raw.githubusercontent.com/hupe1980/pipegrid/v0.9.0/python/examples/check_schedule.py)
 and install the matching Python package.
 
 ```sh
-python -m pip install pipegrid==0.8.0
+python -m pip install pipegrid==0.9.0
 python check_schedule.py network.json --list-plants
 python check_schedule.py network.json schedule.csv --plant 0
 python check_schedule.py network.json schedule.csv --plant 0 --summary

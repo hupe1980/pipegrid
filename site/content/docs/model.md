@@ -46,9 +46,9 @@ water.
 capacity depending on temperature. `Fluid::constant(ρ, μ, c_p)` and `Fluid::custom` take
 other liquids; each property is constant, linear in temperature or a table.
 
-`Fluid::methane()` and `Fluid::hydrogen()` are real gases; `Fluid::ideal_gas`,
-`Fluid::real_gas` (from critical constants) and `Fluid::linear_gas` (pandapipes' model) take
-other gases.
+`Fluid::mixture` takes a gas analysis in mole fractions; `Fluid::methane()` and
+`Fluid::hydrogen()` are the pure gases. `Fluid::ideal_gas` and `Fluid::linear_gas`
+(pandapipes' model) take other gases. See [Gas networks](@/docs/gas.md).
 
 ## Units
 
@@ -82,15 +82,17 @@ In JSON and in the result tables the unit is part of the field name: `pressure_b
 - Unknown fields are refused, so a misspelt field is an error, not a silent default.
 - `fluid` is `"water"`, `"methane"`, `"hydrogen"`, a liquid object with
   `density_kg_per_m3`, `viscosity_pa_s` and `heat_capacity_j_per_kgk`, each a number,
-  `{"linear_k": [value at 0 K, change per K]}` or `{"table_c": [[°C, value], …]}`, or a gas
-  object with `molar_mass_g_per_mol` and `viscosity_pa_s`, plus either
-  `critical_temperature_k`, `critical_pressure_bar` and `acentric_factor` (real gas) or
-  `compressibility_linear_bar: [z0, slope]`, or neither (ideal gas).
+  `{"linear_k": [value at 0 K, change per K]}` or `{"table_c": [[°C, value], …]}`, a gas
+  analysis such as `{"composition": {"methane": 0.8, "hydrogen": 0.2}}`, or a gas object with
+  `molar_mass_g_per_mol` and `viscosity_pa_s` and optionally
+  `compressibility_linear_bar: [z0, slope]`.
 - A feed's `temperature_c` is required for a liquid and left out for a gas.
 - A pump's `lift_bar` is `[a0, a1, a2]`: lift in bar for a volume flow `V` in m³/h,
   `a0 + a1·V + a2·V²`.
 - A plant has exactly one of `lift_bar` and `mdot_kg_per_s`; a consumer exactly one of
   `dt_k`, `return_c` and `mdot_kg_per_s`. A source's `temperature_c` is optional.
+- A pipe's `wall_capacity_j_per_mk` and a consumer's `max_mdot_kg_per_s` are optional and
+  explained with [transport delays](@/docs/transport-delays.md).
 - A consumer's `min_supply_c` and `min_dp_bar` are optional. Both the
   [supply temperature search](@/docs/supply-temperature.md) and the
   [fixed schedule check](@/docs/service.md) use them.

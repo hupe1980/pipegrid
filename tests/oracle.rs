@@ -22,7 +22,7 @@ mod common;
 use std::path::Path;
 use std::time::Instant;
 
-use pipegrid::{JunctionId, Network, PipeId};
+use pipegrid::{Component, Fluid, JunctionId, Network, PipeId};
 use serde_json::Value;
 
 struct Case {
@@ -237,6 +237,37 @@ fn schutterwald_is_fast() {
     }
 }
 
+/// A six-component natural gas costs less than twice the linear compressibility model.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "timed in release builds: cargo test --release")]
+fn schutterwald_gas_mixture_is_fast() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/oracle");
+    let linear = load(&dir.join("schutterwald_gas.json")).net;
+    let mut mixture = linear.clone();
+    mixture.fluid = Fluid::mixture(
+        "natural gas",
+        &[
+            (Component::Methane, 0.76),
+            (Component::Ethane, 0.03),
+            (Component::Propane, 0.005),
+            (Component::Nitrogen, 0.003),
+            (Component::CarbonDioxide, 0.002),
+            (Component::Hydrogen, 0.2),
+        ],
+    );
+    // The best of 20 runs each, alternating.
+    let mut best = [f64::INFINITY; 2];
+    for _ in 0..20 {
+        for (net, best) in [&linear, &mixture].into_iter().zip(&mut best) {
+            let start = Instant::now();
+            let _ = net.solve().unwrap();
+            *best = best.min(start.elapsed().as_secs_f64() * 1e3);
+        }
+    }
+    println!("linear {:.2} ms, mixture {:.2} ms", best[0], best[1]);
+    assert!(best[1] < 2.0 * best[0], "{best:?} ms");
+}
+
 /// The coupling converges geometrically to its tolerance, not by chance at a floating-point
 /// noise floor: near-stagnant mesh pipes in Schutterwald carry flows resolved only to about
 /// 10⁻⁸ kg/s.
@@ -426,4 +457,32 @@ fn variable_service_year() {
     println!(
         "two-station changing year: search {elapsed:?}, {trials} trials, fixed service {service_time:?}"
     );
+}
+
+/// Transport delays over a year of hours on the 488-junction heat network.
+#[test]
+#[cfg_attr(debug_assertions, ignore = "timed in release builds")]
+fn schutterwald_transport_year() {
+    use pipegrid::prelude::*;
+    use pipegrid::{Batch, Kind};
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/oracle");
+    let net = load(&dir.join("schutterwald_heat_stanet.json")).net;
+    let hours = 0..8760_u32;
+    let season = |h: u32| (std::f64::consts::TAU * f64::from(h) / 8760.).cos();
+    let load = hours.clone().map(|h| 0.6 + 0.3 * season(h) + if h % 24 < 6 { -0.1 } else { 0.05 }).collect();
+    let supply = hours.map(|h| 80. + 5. * season(h) - if h % 24 < 6 { 8. } else { 0. }).collect();
+    let batch = Batch::new(8760)
+        .broadcast(Kind::Plant, "supply_c", &[0], supply)
+        .broadcast(Kind::Consumer, "heat_factor", &(0..net.consumers.len()).collect::<Vec<_>>(), load)
+        .columns(&[(Kind::Plant, "t_in_c")])
+        .time_step(std::time::Duration::from_secs(3600));
+    let start = Instant::now();
+    let run = net.solve_batch(&batch, &Options::default()).unwrap();
+    let elapsed = start.elapsed();
+    println!("schutterwald, a year of transport delays: {elapsed:.2?}");
+    assert_eq!(run.failed(), 0);
+    let start = Instant::now();
+    run.solution(8759).unwrap();
+    println!("replay of the last hour: {:.2?}", start.elapsed());
+    assert!(elapsed.as_secs_f64() < 10.0, "{elapsed:?}");
 }

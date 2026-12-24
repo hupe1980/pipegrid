@@ -1,17 +1,17 @@
 cff-version: 1.2.0
 message: "If you use pipegrid in research, please cite it as below."
 type: software
-title: "pipegrid: steady-state flow in district-heating and gas networks in pure Rust"
+title: "pipegrid: simulation of district heating and gas networks"
 abstract: >-
-  Steady-state hydraulic and thermal simulation of district heating and gas
-  distribution networks in Rust and Python. Outputs include pressures, flows,
-  heat losses, service margins and supply temperature estimates.
+  Hydraulic and thermal simulation of district heating and gas networks in
+  Rust and Python: pressures, flows, heat losses, transport delays, service
+  margins, calibration from sensors, and natural gas and hydrogen blends.
 authors:
   - family-names: Hübner
     given-names: Frank
     alias: hupe1980
-version: 0.8.0
-date-released: 2026-12-14
+version: 0.9.0
+date-released: 2026-12-24
 license:
   - MIT
   - Apache-2.0
@@ -23,5 +23,8 @@ keywords:
   - pipe network
   - hydraulics
   - heat losses
+  - transport delay
+  - calibration
+  - hydrogen
   - supply temperature
   - pandapipes

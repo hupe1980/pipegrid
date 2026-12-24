@@ -12,6 +12,11 @@ pub(crate) fn exp(x: f64) -> f64 {
     libm::exp(x)
 }
 
+/// `exp(x) − 1`, accurate for small `x`.
+pub(crate) fn exp_m1(x: f64) -> f64 {
+    libm::expm1(x)
+}
+
 /// Natural logarithm.
 pub(crate) fn ln(x: f64) -> f64 {
     libm::log(x)
@@ -20,6 +25,11 @@ pub(crate) fn ln(x: f64) -> f64 {
 /// `x` to the power `y`.
 pub(crate) fn pow(x: f64, y: f64) -> f64 {
     libm::pow(x, y)
+}
+
+/// Cube root.
+pub(crate) fn cbrt(x: f64) -> f64 {
+    libm::cbrt(x)
 }
 
 #[cfg(test)]

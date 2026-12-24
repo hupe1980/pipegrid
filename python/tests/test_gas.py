@@ -45,17 +45,32 @@ def test_hydrogen_flows_faster_for_the_same_energy() -> None:
 
 
 def test_custom_gases() -> None:
-    ideal = {"molar_mass_g_per_mol": 18.1, "viscosity_pa_s": 1.08e-5}
-    real = {
-        **ideal,
-        "critical_temperature_k": 198,
-        "critical_pressure_bar": 46.3,
-        "acentric_factor": 0.02,
-    }
+    ideal = {"molar_mass_g_per_mol": 17.36, "viscosity_pa_s": 1.08e-5}
+    analysis = {"composition": {"methane": 0.9, "ethane": 0.06, "nitrogen": 0.04}}
     p_ideal = _street(ideal).solve().junctions["p_bar"]
-    p_real = _street(real).solve().junctions["p_bar"]
-    # A real gas at these pressures is denser than an ideal one: it loses less pressure.
-    assert np.all(p_real >= p_ideal - 1e-12)
+    p_real = _street(analysis).solve().junctions["p_bar"]
+    assert p_real == pytest.approx(p_ideal, abs=1e-4)
+
+
+def test_hydrogen_in_natural_gas_at_transmission_pressure() -> None:
+    def pipe(composition: dict[str, float]) -> pipegrid.Solution:
+        net = pipegrid.Network(fluid={"composition": composition})
+        a, b = net.junctions(2)
+        net.feed(a, pressure_bar=70)
+        net.pipe(a, b, length_m=20_000, inner_diameter_mm=500)
+        net.sink(b, mdot_kg_per_s=60)
+        return net.solve()
+
+    natural = pipe({"methane": 0.96, "ethane": 0.03, "nitrogen": 0.01})
+    blend = pipe({"methane": 0.768, "ethane": 0.024, "nitrogen": 0.008, "hydrogen": 0.2})
+    assert blend.pipes["v_m_per_s"][0] > natural.pipes["v_m_per_s"][0]
+
+
+def test_a_bad_analysis_is_refused() -> None:
+    with pytest.raises(pipegrid.InvalidNetworkError, match="adds up to 100"):
+        _street({"composition": {"methane": 80, "hydrogen": 20}}).solve()
+    with pytest.raises(pipegrid.Error, match="xenon"):
+        _street({"composition": {"xenon": 1}})
 
 
 def test_heat_elements_are_refused() -> None:

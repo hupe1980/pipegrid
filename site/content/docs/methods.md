@@ -1,6 +1,6 @@
 +++
 title = "Solver methods"
-description = "How pipegrid computes pressure, flow, heat losses and temperature, with sources for the equations."
+description = "How pipegrid computes pressure, flow, temperature, transport delays and gas properties, with sources for the equations."
 weight = 30
 +++
 
@@ -157,18 +157,41 @@ mean pressure is `p_m = ⅔(p₁ + p₂ − p₁p₂/(p₁ + p₂))`, the weight
 squared pressure is 2·p_min times the pressure tolerance, so that every pressure is resolved
 to it.
 
-The compressibility of a real gas is the virial equation truncated after the second
-coefficient, `Z = 1 + B·p/(RT)`, with B from Abbott's correlation
-`B·p_c/(R·T_c) = 0.083 − 0.422/T_r^1.6 + ω·(0.139 − 0.172/T_r^4.2)` (Smith, Van Ness &
-Abbott 2005, §3.7), valid to 30 bar. Hydrogen uses the quantum-corrected effective critical
-constants of Gunn, Chueh & Prausnitz (1966). Against the NIST reference equations, Z is
-within 0.1 % for methane and 0.4 % for hydrogen from 1 to 31 bar at 0 to 30 °C. See
-[Gas networks](@/docs/gas.md).
+The compressibility and density of a mixture follow GERG-2008 (Kunz & Wagner 2012; Kunz et al.
+2007, eq. 7.1–7.10): `Z = 1 + δ·∂αʳ/∂δ` with the reduced residual Helmholtz energy αʳ of the
+pure components and their departure functions. The density at a pressure is the lowest root,
+found by Newton's method from the virial estimate. Where the pressure stops rising with
+density before the root, the gas would condense, which is an error. The mixture's viscosity is
+Wilke's rule (1950) for the dilute gases plus the density term of Jossi, Stiel & Thodos (1962).
+See [Gas networks](@/docs/gas.md).
+
+## Transport delays
+
+With a [time step](@/docs/transport-delays.md), each pipe holds the water it contains as parcels
+in order (plug flow; Benonysson 1991; van der Heijde et al. 2017). A step pushes in as much as
+the flow delivers and takes the same mass out at the other end, whichever way it flows. A
+parcel cools exponentially towards the surroundings by the time it spends in the pipe, and its
+temperature profile stays an exponential of position, so a pipe has no numerical diffusion.
+The mean temperature leaving in a step is affine in the temperature entering, as in the steady
+state, and the same sparse system solves all junctions. A pipe wall at the water's temperature
+counts as extra water. A pipe holds at most 128 parcels; beyond that the most similar
+neighbours merge, conserving heat.
+
+## Calibration
+
+[`calibrate`](@/docs/calibration.md) minimises the squared residuals, each divided by its
+sensor's sigma, over the logarithms of the factors by the Levenberg–Marquardt method (Marquardt
+1963) with central differences. Standard errors come from `(JᵀJ)⁻¹` (Bard 1974, ch. 7) and are
+widened by the misfit where it exceeds 1. A group whose effect the others reproduce, or whose
+standard error reaches its own size, is an error.
 
 ## Sources
 
 - Amestoy, P.R., Davis, T.A. & Duff, I.S. (1996). An approximate minimum degree ordering
   algorithm. SIAM J. Matrix Anal. Appl. 17(4):886–905.
+- Bard, Y. (1974). Nonlinear Parameter Estimation. Academic Press. Ch. 7.
+- Benonysson, A. (1991). Dynamic Modelling and Operational Optimization of District Heating
+  Systems. PhD thesis, Technical University of Denmark.
 - Clamond, D. (2009). Efficient resolution of the Colebrook equation. Ind. Eng. Chem. Res.
   48(7):3665–3671. doi:10.1021/ie801626g
 - Colebrook, C.F. (1939). Turbulent flow in pipes, with particular reference to the
@@ -194,15 +217,22 @@ within 0.1 % for methane and 0.4 % for hydrogen from 1 to 31 bar at 0 to 30 °C.
   arithmetic operations. SIAM J. Sci. Stat. Comput. 9(5):862–874.
 - Gladman, B., Innocente, V., Mather, J. & Zimmermann, P. (2024). Accuracy of mathematical
   functions in single, double, double extended, and quadruple precision. HAL hal-03141101.
-- Gunn, R.D., Chueh, P.L. & Prausnitz, J.M. (1966). Prediction of thermodynamic properties of
-  dense gas mixtures containing one or more of the quantum gases. AIChE Journal
-  12(5):937–941. doi:10.1002/aic.690120518
 - IEEE 754-2019. Standard for Floating-Point Arithmetic. §5.4.1.
 - ISO 2533:1975. Standard Atmosphere. International Organization for Standardization.
+- Jossi, J.A., Stiel, L.I. & Thodos, G. (1962). The viscosity of pure substances in the dense
+  gaseous and liquid phases. AIChE Journal 8(1):59–63. doi:10.1002/aic.690080116
 - Kreyszig, E. (1978). Introductory Functional Analysis with Applications. Wiley. §5.1,
   Banach fixed point theorem.
+- Kunz, O. & Wagner, W. (2012). The GERG-2008 wide-range equation of state for natural gases and
+  other mixtures. J. Chem. Eng. Data 57(11):3032–3091. doi:10.1021/je300655b
+- Kunz, O., Klimeck, R., Wagner, W. & Jaeschke, M. (2007). The GERG-2004 Wide-Range Equation of
+  State for Natural Gases and Other Mixtures. GERG TM15, VDI Verlag.
+- Lemmon, E.W. & Span, R. (2006). Short fundamental equations of state for 20 industrial
+  fluids. J. Chem. Eng. Data 51(3):785–850. doi:10.1021/je050186n
 - Lemmon, E.W., McLinden, M.O. & Friend, D.G. Thermophysical Properties of Fluid Systems.
   NIST Chemistry WebBook, NIST Standard Reference Database 69.
+- Marquardt, D.W. (1963). An algorithm for least-squares estimation of nonlinear parameters.
+  J. SIAM 11(2):431–441. doi:10.1137/0111030
 - Menon, E.S. (2005). Gas Pipeline Hydraulics. CRC Press. Ch. 2.
 - Osiadacz, A.J. (1987). Simulation and Analysis of Gas Networks. Spon. Ch. 2.
 - Popiel, C.O. & Wojtkowiak, J. (1998). Simple formulas for thermophysical properties of
@@ -212,12 +242,15 @@ within 0.1 % for methane and 0.4 % for hydrogen from 1 to 31 bar at 0 to 30 °C.
   Protection Agency. Ch. 12, analysis algorithms.
 - Schiller, L. (1922). Untersuchungen über laminare und turbulente Strömung.
   Forschungsarbeiten auf dem Gebiete des Ingenieurwesens 248. VDI-Verlag.
-- Smith, J.M., Van Ness, H.C. & Abbott, M.M. (2005). Introduction to Chemical Engineering
-  Thermodynamics, 7th ed. McGraw-Hill. §3.7, generalized correlations for gases.
 - Todini, E. & Pilati, S. (1988). A gradient algorithm for the analysis of pipe networks. In
   Coulbeck & Orr (eds.), Computer Applications in Water Supply, Vol. 1, pp. 1–20.
 - Todini, E. & Rossman, L.A. (2013). Unified framework for deriving simultaneous equation
   algorithms for water distribution networks. J. Hydraul. Eng. 139(5):511–526.
   doi:10.1061/(ASCE)HY.1943-7900.0000703
+- van der Heijde, B., Fuchs, M., Ribas Tugores, C., et al. (2017). Dynamic equation-based
+  thermo-hydraulic pipe model for district heating and cooling systems. Energy Conversion and
+  Management 151:158–169. doi:10.1016/j.enconman.2017.08.072
 - Wegstein, J.H. (1958). Accelerating convergence of iterative processes. Comm. ACM
   1(6):9–13. doi:10.1145/368861.368871
+- Wilke, C.R. (1950). A viscosity equation for gas mixtures. J. Chem. Phys. 18(4):517–519.
+  doi:10.1063/1.1747673

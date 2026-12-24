@@ -7,7 +7,7 @@
 const R: f64 = 8.314_462_618;
 use pipegrid::prelude::*;
 use pipegrid::units::atmosphere;
-use pipegrid::{Batch, Kind};
+use pipegrid::{Batch, Component, Kind};
 
 const G: f64 = 9.806_65;
 
@@ -29,7 +29,7 @@ fn one_pipe(fluid: Fluid, p: Pascals, mass: f64) -> (Network, JunctionId, Juncti
     (net, a, b, pipe)
 }
 
-/// SC-003: p₁² − p₂² = λ·L/D·ṁ²·Z·R·T/(M·A²), Z at the mean pressure.
+/// p₁² − p₂² = λ·L/D·ṁ²·Z·R·T/(M·A²), Z at the mean pressure.
 #[test]
 fn single_pipe_matches_the_closed_form() {
     for (fluid, mass) in
@@ -115,17 +115,17 @@ fn below_vacuum_names_the_junction() {
 
 #[test]
 fn above_the_compressibility_range_is_an_error() {
-    let (net, _, _, _) = one_pipe(Fluid::methane(), bar(40.0), 0.3);
+    let (net, _, _, _) = one_pipe(Fluid::methane(), bar(400.0), 0.3);
     match net.solve() {
-        Err(Error::Infeasible { message, .. }) => assert!(message.contains("above 30 bar"), "{message}"),
+        Err(Error::Infeasible { message, .. }) => assert!(message.contains("above 350 bar"), "{message}"),
         other => panic!("{other:?}"),
     }
     // An ideal gas has no such limit.
-    let (net, _, _, _) = one_pipe(Fluid::ideal_gas("x", 0.016, 1.1e-5), bar(40.0), 0.3);
+    let (net, _, _, _) = one_pipe(Fluid::ideal_gas("x", 0.016, 1.1e-5), bar(400.0), 0.3);
     assert!(net.solve().is_ok());
 }
 
-/// SR-004: every heat element in a gas network is a problem, all at once.
+/// Every heat element in a gas network is a problem, all at once.
 #[test]
 fn heat_elements_are_problems_all_at_once() {
     let mut net = Network::with_fluid(Fluid::methane());
@@ -150,7 +150,7 @@ fn heat_elements_are_problems_all_at_once() {
     );
 }
 
-/// SR-002: no gas property makes validation or a solve panic or return NaN.
+/// No gas property makes validation or a solve panic or return NaN.
 #[test]
 fn wild_properties_are_problems() {
     let wild = [0.0, -1.0, f64::NAN, f64::INFINITY];
@@ -158,14 +158,8 @@ fn wild_properties_are_problems() {
     for v in wild {
         fluids.push((Fluid::ideal_gas("m", v, 1e-5), "molar_mass_g_per_mol"));
         fluids.push((Fluid::ideal_gas("v", 0.016, v), "viscosity_pa_s"));
-        fluids.push((Fluid::real_gas("t", 0.016, 1e-5, Kelvin(v), bar(46.0), 0.0), "critical_temperature_k"));
-        fluids.push((
-            Fluid::real_gas("p", 0.016, 1e-5, Kelvin(190.0), Pascals(v), 0.0),
-            "critical_pressure_bar",
-        ));
         fluids.push((Fluid::linear_gas("z", 0.016, 1e-5, v, 0.0), "compressibility_linear_bar"));
     }
-    fluids.push((Fluid::real_gas("w", 0.016, 1e-5, Kelvin(190.0), bar(46.0), f64::NAN), "acentric_factor"));
     for (fluid, field) in fluids {
         let (net, ..) = one_pipe(fluid, bar(1.0), 0.01);
         match net.solve() {
@@ -184,23 +178,93 @@ fn wild_properties_are_problems() {
     assert!(matches!(net.solve(), Err(Error::Invalid(p)) if p[0].field == "ambient_c"));
 }
 
-/// SC-002: the compressibility against the NIST reference equations (Lemmon et al., NIST
-/// Chemistry `WebBook`, SRD 69: methane by Setzmann & Wagner 1991, hydrogen by Leachman et al.
-/// 2009), 1 to 31 bar at 0, 15 and 30 °C, in `tests/data/nist_z.csv`.
+/// Density and viscosity against the NIST reference equations (Lemmon et al., NIST Chemistry
+/// `WebBook`, SRD 69: methane by Setzmann & Wagner 1991, hydrogen by Leachman et al. 2009), 1 to
+/// 251 bar at 0, 15 and 30 °C.
 #[test]
-fn compressibility_matches_nist() {
-    let csv = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/nist_z.csv")).unwrap();
-    let mut worst = [0.0_f64; 2];
-    for line in csv.lines().skip(1) {
-        let f: Vec<&str> = line.split(',').collect();
-        let (t, p, z): (f64, f64, f64) =
-            (f[1].parse().unwrap(), f[2].parse().unwrap(), f[3].parse().unwrap());
-        let (fluid, i) = if f[0] == "methane" { (Fluid::methane(), 0) } else { (Fluid::hydrogen(), 1) };
-        let ours = fluid.compressibility(bar(p) + Pascals(0.0), Kelvin(t));
-        worst[i] = worst[i].max((ours - z).abs() / z);
+fn methane_and_hydrogen_match_nist() {
+    let mut rows = 0;
+    // Per gas: density, viscosity to 100 bar, viscosity to 251 bar.
+    let mut worst = [[0.0_f64; 3]; 2];
+    for line in include_str!("data/nist_gas.csv").lines().skip(1) {
+        let (name, numbers) = line.split_once(',').unwrap();
+        let [t, p, rho, mu]: [f64; 4] =
+            numbers.split(',').map(|x| x.parse().unwrap()).collect::<Vec<_>>().try_into().unwrap();
+        let (fluid, i) = if name == "methane" { (Fluid::methane(), 0) } else { (Fluid::hydrogen(), 1) };
+        let ours = fluid.gas_density(bar(p), Kelvin(t)) / fluid.molar_mass().unwrap() / 1e3;
+        worst[i][0] = worst[i][0].max((ours / rho - 1.0).abs());
+        let off = (fluid.gas_viscosity(bar(p), Kelvin(t)) * 1e6 / mu - 1.0).abs();
+        worst[i][if p <= 101.0 { 1 } else { 2 }] = worst[i][if p <= 101.0 { 1 } else { 2 }].max(off);
+        rows += 1;
     }
-    println!("largest deviation: methane {:.1e}, hydrogen {:.1e}", worst[0], worst[1]);
-    assert!(worst[0] < 1e-3 && worst[1] < 5e-3, "{worst:?}");
+    println!("density, viscosity to 101 bar, to 251 bar: {worst:.5?}");
+    assert_eq!(rows, 168);
+    for [density, medium, high] in worst {
+        assert!(density < 1e-3 && medium < 0.03 && high < 0.06, "{worst:?}");
+    }
+}
+
+/// The gas root ends at the spinodal, a little above the vapour pressure; propane's is
+/// 6.4 bar at 10 °C (NIST).
+#[test]
+fn a_condensing_gas_is_an_error() {
+    let propane = || Fluid::mixture("propane", &[(Component::Propane, 1.0)]);
+    let z = propane().compressibility(bar(6.0), celsius(10.0));
+    assert!((0.8..0.9).contains(&z), "{z}");
+    for p in [20.0, 50.0, 100.0, 200.0, 300.0, 349.0] {
+        assert!(propane().compressibility(bar(p), celsius(10.0)).is_nan(), "{p} bar");
+    }
+    let (net, ..) = one_pipe(propane(), bar(20.0), 0.01);
+    match net.solve() {
+        Err(Error::Infeasible { message, .. }) => assert!(message.contains("would condense"), "{message}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Hydrogen in natural gas: lighter, so more volume and pressure drop for the same energy.
+#[test]
+fn hydrogen_transmission_and_blends() {
+    let blend = |h2: f64| {
+        Fluid::mixture(
+            "blend",
+            &[
+                (Component::Methane, 0.96 * (1.0 - h2)),
+                (Component::Ethane, 0.03 * (1.0 - h2)),
+                (Component::Nitrogen, 0.01 * (1.0 - h2)),
+                (Component::Hydrogen, h2),
+            ],
+        )
+    };
+    assert!(blend(0.2).normal_density() < blend(0.0).normal_density());
+    let (net, _, b, _) = one_pipe(blend(0.2), bar(70.0), 2.5);
+    let sol = net.solve().unwrap();
+    let p = sol.pressure(b).unwrap().bar();
+    assert!((60.0..70.0).contains(&p), "{p}");
+    let (net, _, b, _) = one_pipe(Fluid::hydrogen(), bar(100.0), 1.0);
+    assert!(net.solve().unwrap().pressure(b).unwrap().bar() > 90.0);
+}
+
+#[test]
+fn bad_compositions_are_problems() {
+    let cases: [(&[(Component, f64)], &str); 4] = [
+        (&[(Component::Methane, 80.0), (Component::Hydrogen, 20.0)], "adds up to 100"),
+        (&[(Component::Methane, 1.2), (Component::Hydrogen, -0.2)], "fraction -0.2 for hydrogen"),
+        (&[(Component::Methane, f64::NAN)], "fraction NaN for methane"),
+        (&[], "adds up to 0"),
+    ];
+    for (parts, expected) in cases {
+        let (net, ..) = one_pipe(Fluid::mixture("x", parts), bar(1.0), 0.01);
+        let text = net.solve().unwrap_err().to_string();
+        assert!(text.contains(expected), "{text}");
+    }
+    // A rounded analysis is scaled to 1.
+    let rounded = Fluid::mixture("x", &[(Component::Methane, 0.6664), (Component::Hydrogen, 0.3331)]);
+    let exact = Fluid::mixture("x", &[(Component::Methane, 2.0 / 3.0), (Component::Hydrogen, 1.0 / 3.0)]);
+    assert!(close(rounded.normal_density(), exact.normal_density(), 1e-3));
+    let text = r#"{"format": "pipegrid", "version": 1, "junctions": [],
+        "fluid": {"composition": {"methane": 0.9, "xenon\u001b": 0.1}}}"#;
+    let text = Network::from_json(text).unwrap_err().to_string();
+    assert!(text.contains("xenon") && text.contains("carbon_dioxide") && !text.contains('\u{1b}'), "{text}");
 }
 
 #[test]
@@ -209,7 +273,7 @@ fn json_round_trips_every_gas() {
         Fluid::methane(),
         Fluid::hydrogen(),
         Fluid::ideal_gas("biogas", 0.0275, 1.3e-5),
-        Fluid::real_gas("natural gas", 0.0181, 1.08e-5, Kelvin(198.0), bar(46.3), 0.02),
+        Fluid::mixture("natural gas", &[(Component::Methane, 0.93), (Component::Ethane, 0.0695)]),
         Fluid::linear_gas("stanet", 0.0188, 1.19e-5, 1.0, -0.0022 / 1e5),
     ] {
         let (net, ..) = one_pipe(fluid, bar(1.0), 0.05);
@@ -225,7 +289,7 @@ fn json_round_trips_every_gas() {
     assert!(sol.pressure(JunctionId::from_index(1)).unwrap().0 > 0.0);
 }
 
-/// FR-008: a day of hourly offtakes, each hour the same as a single solve.
+/// A day of hourly offtakes, each hour the same as a single solve.
 #[test]
 fn batches_of_gas_scenarios_match_single_solves() {
     let mut net = Network::with_fluid(Fluid::hydrogen());

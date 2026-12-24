@@ -1,4 +1,4 @@
-"""Every failure is a pipegrid.Error subclass with its details (US3, SR-003, SR-004)."""
+"""Every failure is a pipegrid.Error subclass with its details."""
 
 from __future__ import annotations
 

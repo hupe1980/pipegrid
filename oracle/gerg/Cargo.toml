@@ -1,0 +1,12 @@
+# Writes tests/data/gerg.csv with the aga8 crate, an independent GERG-2008. Not published and
+# not part of the workspace: `just oracle-gerg`.
+[package]
+name = "gerg-oracle"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+aga8 = "=0.6.1"
+
+[workspace]

@@ -1,7 +1,7 @@
 +++
 title = "Minimum supply temperature"
 description = "Find the lowest plant temperature that meets consumer targets and identify the limiting station each hour."
-weight = 27
+weight = 25
 +++
 
 Use `lowest_supply` to find the lowest common plant temperature that meets
@@ -112,8 +112,8 @@ A failed search keeps its error and has no margins.
   and its shortfall; it does not stop the others. Bad settings (floor above ceiling, a
   tolerance below 10⁻⁶ K, unknown plants) are reported at once, before any solve.
 - **Steady state.** Each hour is a steady state: the curve is a lower bound for planning,
-  not a setpoint schedule. The travel time of water and heat stored in pipes are outside
-  the [scope](@/docs/scope.md).
+  not a setpoint schedule. To see what a schedule does with
+  travel times, run it with a [time step](@/docs/transport-delays.md).
 
 ## Comparing alternatives
 

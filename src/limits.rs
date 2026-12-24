@@ -25,20 +25,18 @@ impl Default for Limits {
 }
 
 impl Limits {
+    /// An input of `actual` against `limit`, both counted in `what`.
+    pub(crate) fn check(what: &'static str, limit: u64, actual: usize) -> Result<(), Error> {
+        let actual = actual as u64;
+        if actual > limit { Err(Error::Limit { what, limit, actual }) } else { Ok(()) }
+    }
+
     pub(crate) fn check_bytes(&self, len: usize) -> Result<(), Error> {
-        let actual = len as u64;
-        if actual > self.bytes {
-            return Err(Error::Limit { what: "bytes", limit: self.bytes, actual });
-        }
-        Ok(())
+        Limits::check("bytes", self.bytes, len)
     }
 
     pub(crate) fn check_elements(&self, count: usize) -> Result<(), Error> {
-        let actual = count as u64;
-        if actual > self.elements {
-            return Err(Error::Limit { what: "elements", limit: self.elements, actual });
-        }
-        Ok(())
+        Limits::check("elements", self.elements, count)
     }
 
     /// Check a scenario count before allocating or packing profile values.
@@ -46,10 +44,6 @@ impl Limits {
     /// # Errors
     /// Returns [`Error::Limit`] when the count exceeds [`Limits::scenarios`].
     pub fn check_scenarios(&self, count: usize) -> Result<(), Error> {
-        let actual = count as u64;
-        if actual > self.scenarios {
-            return Err(Error::Limit { what: "scenarios", limit: self.scenarios, actual });
-        }
-        Ok(())
+        Limits::check("scenarios", self.scenarios, count)
     }
 }

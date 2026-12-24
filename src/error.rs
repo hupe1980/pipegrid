@@ -121,6 +121,8 @@ pub enum Stage {
     Coupling,
     /// The search of the lowest supply temperature ([`crate::SupplySearch`]).
     Search,
+    /// The fit of [`Network::calibrate`](crate::Network::calibrate).
+    Calibration,
 }
 
 impl Stage {
@@ -131,6 +133,7 @@ impl Stage {
             Stage::Hydraulic => "hydraulic",
             Stage::Coupling => "coupling",
             Stage::Search => "search",
+            Stage::Calibration => "calibration",
         }
     }
 }
@@ -197,6 +200,12 @@ pub enum Error {
         /// How to fix it.
         fix: String,
     },
+    /// An earlier step of a series with transport delays failed, so the water in the pipes is
+    /// unknown from there on ([`crate::Batch::time_step`]).
+    Interrupted {
+        /// The step that failed.
+        step: usize,
+    },
 }
 
 impl Error {
@@ -211,6 +220,7 @@ impl Error {
             Error::NotConverged(_) => "not_converged",
             Error::Unsupplied { .. } => "unsupplied",
             Error::Infeasible { .. } => "infeasible",
+            Error::Interrupted { .. } => "interrupted",
         }
     }
 
@@ -286,6 +296,10 @@ impl fmt::Display for Error {
                 )
             }
             Error::Infeasible { element, message, fix } => write!(f, "{element}: {message}; {fix}"),
+            Error::Interrupted { step } => write!(
+                f,
+                "step {step} failed, so the water in the pipes is unknown from there on; fix that step first"
+            ),
         }
     }
 }

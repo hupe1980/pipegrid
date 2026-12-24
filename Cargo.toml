@@ -3,15 +3,15 @@ name = "pipegrid"
 version.workspace = true
 edition = "2024"
 rust-version = "1.85"
-description = "Steady-state hydraulic and thermal simulation of district heating and gas networks in pure Rust"
+description = "Simulate district heating and gas networks: pressures, flows, temperatures, transport delays, calibration and hydrogen blends"
 documentation = "https://docs.rs/pipegrid"
 homepage = "https://hupe1980.github.io/pipegrid/"
 repository = "https://github.com/hupe1980/pipegrid"
 readme = "README.md"
 license = "MIT OR Apache-2.0"
-keywords = ["district-heating", "gas-network", "hydraulics", "pipe-network", "energy"]
+keywords = ["district-heating", "gas-network", "hydrogen", "hydraulics", "pipe-network"]
 categories = ["science", "simulation", "mathematics"]
-include = ["/src", "/examples", "/README.md", "/CHANGELOG.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
+include = ["/src", "/examples", "/tests/data/gerg.csv", "/README.md", "/CHANGELOG.md", "/LICENSE-MIT", "/LICENSE-APACHE"]
 
 [dependencies]
 # Elementary functions with the same bits on every platform (src/math.rs).
@@ -51,4 +51,4 @@ must_use_candidate = "allow"
 members = ["python"]
 
 [workspace.package]
-version = "0.8.0"
+version = "0.9.0"

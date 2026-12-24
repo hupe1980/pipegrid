@@ -1,4 +1,4 @@
-"""Steady-state flow in district-heating and gas networks, backed by the Rust crate ``pipegrid``.
+"""Simulate district heating and gas networks, backed by the Rust crate ``pipegrid``.
 
     >>> import pipegrid
     >>> net = pipegrid.Network()
@@ -25,8 +25,9 @@ import math
 import operator
 import os
 from collections.abc import Callable, Iterator, Mapping, Sequence
+from dataclasses import dataclass
 from functools import cached_property
-from typing import TYPE_CHECKING, Any, TypedDict, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, TypeAlias, TypedDict, cast
 
 import numpy as np
 import numpy.typing as npt
@@ -35,6 +36,7 @@ from . import _native
 from ._native import (
     Error,
     InfeasibleError,
+    InterruptedSeriesError,
     InvalidNetworkError,
     LimitError,
     NotConvergedError,
@@ -51,14 +53,19 @@ if TYPE_CHECKING:
 __all__ = [
     "BatchSolution",
     "BatchTable",
+    "Calibration",
     "Error",
+    "Factor",
     "InfeasibleError",
+    "InterruptedSeriesError",
     "InvalidNetworkError",
     "LimitError",
     "Network",
     "NotConvergedError",
     "ParseError",
     "Report",
+    "Score",
+    "Sensor",
     "ServiceMargins",
     "ServiceReport",
     "Solution",
@@ -72,6 +79,8 @@ __all__ = [
     "load",
     "loads",
 ]
+
+Quantity: TypeAlias = Literal["heat_loss", "roughness", "demand"]
 
 _DTYPES = {"f8": "<f8", "i8": "<i8", "bool": "?"}
 _TABLES = (
@@ -152,6 +161,8 @@ class Summary(TypedDict):
     plant_heat_kw: float
     consumer_heat_kw: float
     heat_loss_kw: float
+    stored_heat_kw: float
+    unmet_heat_kw: float
     boundary_heat_kw: float | None
     heat_residual_kw: float | None
     pump_power_kw: float
@@ -248,7 +259,8 @@ class Solution:
     @property
     def summary(self) -> Summary:
         """Plant heat, consumer heat, heat loss and pump power (kW); the worst consumer, the
-        fastest pipe and the lowest pressure with their ids."""
+        fastest pipe and the lowest pressure with their ids. ``stored_heat_kw``, the heat the
+        pipes take up, and ``unmet_heat_kw`` are 0 without a time step."""
         return cast(Summary, self._native.summary())
 
     @property
@@ -451,7 +463,7 @@ class BatchSolution:
         return self.table("consumers")
 
     def solution(self, k: int) -> Solution:
-        """Replay one independent case or up to 64 time steps to return all tables at ``k``."""
+        """Every table of scenario ``k``, solved again to the same bits from a nearby start."""
         return Solution(self._native.solution(_scenario_index(k, len(self))))
 
     def __repr__(self) -> str:
@@ -645,6 +657,101 @@ def _number(value: Any, kind: str, field: str) -> Any:
     return x
 
 
+@dataclass(frozen=True, eq=False)
+class Sensor:
+    """Readings of a numeric result column at one element, one per scenario or step.
+
+    ``Sensor("plants", "t_in_c", 0, readings, sigma=0.2)`` is a return thermometer at plant 0
+    that is right to about 0.2 K (one standard deviation). ``NaN`` marks a missing reading."""
+
+    table: str
+    column: str
+    id: int
+    readings: npt.ArrayLike
+    sigma: float
+
+    def _raw(self) -> tuple[str, str, int, bytes, float]:
+        readings = np.asarray(self.readings, dtype="<f8")
+        if readings.ndim != 1:
+            raise ValueError(f"readings: shape (scenarios,), not {readings.shape}")
+        ids = _indices([self.id], "Sensor.id")
+        assert ids is not None
+        return self.table, self.column, ids[0], readings.tobytes(), float(self.sigma)
+
+
+class Score(NamedTuple):
+    """How far the model is from a sensor, in the column's unit; errors are model minus reading."""
+
+    readings: int
+    bias: float
+    mae: float
+    rmse: float
+    worst_scenario: int
+    worst_error: float
+
+
+class Factor(NamedTuple):
+    """A fitted factor and its standard error."""
+
+    value: float
+    std_error: float
+
+
+class Calibration:
+    """The result of :meth:`Network.calibrate`."""
+
+    network: Network
+    """The network with the factors applied."""
+    factors: dict[str, Factor]
+    """The factor of every group."""
+    scores: list[Score]
+    """The remaining error of every sensor, in order."""
+    misfit: float
+    """Root mean square residual in units of sigma: about 1 when the model explains the
+    readings to within the sensors' noise."""
+    iterations: int
+    """Iterations taken."""
+
+    def __init__(
+        self,
+        network: Network,
+        factors: dict[str, Factor],
+        scores: list[Score],
+        misfit: float,
+        iterations: int,
+        demand: list[tuple[list[int], float]],
+    ) -> None:
+        self.network = network
+        self.factors = factors
+        self.scores = scores
+        self.misfit = misfit
+        self.iterations = iterations
+        self._demand = demand
+
+    def correct(self, profiles: Mapping[str, Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
+        """Apply the demand factors to the ``heat_kw`` profile of any schedule for
+        :attr:`network`. Demand from the network itself or through ``heat_factor`` is
+        corrected already."""
+        out = {kind: dict(fields) for kind, fields in profiles.items()}
+        fields = out.get("consumers", {})
+        if self._demand and "heat_kw" in fields:
+            ids = _indices(fields.get("id"), "profiles['consumers']['id']")
+            if ids is None:
+                ids = list(range(self.network.count("consumers")))
+            scale = np.ones(len(ids))
+            for consumers, factor in self._demand:
+                scale[np.isin(ids, consumers)] = factor
+            heat = np.asarray(fields["heat_kw"], dtype=float)
+            fields["heat_kw"] = (heat[:, None] if heat.ndim == 1 else heat) * scale
+        return out
+
+    def __repr__(self) -> str:
+        factors = ", ".join(
+            f"{name}={f.value:.4g}±{f.std_error:.2g}" for name, f in self.factors.items()
+        )
+        return f"Calibration({factors}; misfit {self.misfit:.3g})"
+
+
 class Network:
     """A district-heating or gas network to build, load, save and solve.
 
@@ -658,9 +765,9 @@ class Network:
     ) -> None:
         """An empty network. ``fluid`` is ``"water"``, ``"methane"``, ``"hydrogen"``, a
         liquid given as a mapping with ``density_kg_per_m3``, ``viscosity_pa_s`` and
-        ``heat_capacity_j_per_kgk``, or a gas given as a mapping with
-        ``molar_mass_g_per_mol`` and ``viscosity_pa_s`` (ideal), plus
-        ``critical_temperature_k``, ``critical_pressure_bar`` and ``acentric_factor`` (real).
+        ``heat_capacity_j_per_kgk``, a gas analysis in mole fractions such as
+        ``{"composition": {"methane": 0.8, "hydrogen": 0.2}}``, or an ideal gas given as a
+        mapping with ``molar_mass_g_per_mol`` and ``viscosity_pa_s``.
         A gas flows at ``ambient_c``, the ground temperature."""
         header = {"format": "pipegrid", "version": 1, "fluid": fluid, "ambient_c": ambient_c}
         self._native = _native.Network.from_json(json.dumps(header))
@@ -695,10 +802,13 @@ class Network:
         heat_loss_w_per_mk: float | None = None,
         ambient_c: float | None = None,
         loss_coefficient: float | None = None,
+        wall_capacity_j_per_mk: float | None = None,
         in_service: bool | None = None,
         name: str | None = None,
     ) -> int:
-        """Add a pipe (roughness 0.1 mm, no heat loss and the network's ambient by default)."""
+        """Add a pipe (roughness 0.1 mm, no heat loss and the network's ambient by default).
+        ``wall_capacity_j_per_mk``, the heat capacity of the wall per metre, slows temperature
+        changes in a series with a time step."""
         return self._add(
             "pipe",
             **{"from": from_, "to": to},
@@ -708,6 +818,7 @@ class Network:
             heat_loss_w_per_mk=heat_loss_w_per_mk,
             ambient_c=ambient_c,
             loss_coefficient=loss_coefficient,
+            wall_capacity_j_per_mk=wall_capacity_j_per_mk,
             in_service=in_service,
             name=name,
         )
@@ -845,13 +956,16 @@ class Network:
         mdot_kg_per_s: float | None = None,
         min_supply_c: float | None = None,
         min_dp_bar: float | None = None,
+        max_mdot_kg_per_s: float | None = None,
         in_service: bool | None = None,
         name: str | None = None,
     ) -> int:
         """Add a consumer drawing ``heat_kw`` from supply (``inlet``) to return (``outlet``),
         controlled by exactly one of ``dt_k``, ``return_c`` and ``mdot_kg_per_s``.
         ``min_supply_c`` and ``min_dp_bar`` set inlet temperature and differential pressure
-        targets for :meth:`Network.check_service` and :meth:`Network.lowest_supply`."""
+        targets for :meth:`Network.check_service` and :meth:`Network.lowest_supply`.
+        ``max_mdot_kg_per_s`` limits the flow: more is an error in a steady state and leaves
+        ``unmet_heat_kw`` in a series with a time step."""
         return self._add(
             "consumer",
             inlet=inlet,
@@ -862,6 +976,7 @@ class Network:
             mdot_kg_per_s=mdot_kg_per_s,
             min_supply_c=min_supply_c,
             min_dp_bar=min_dp_bar,
+            max_mdot_kg_per_s=max_mdot_kg_per_s,
             in_service=in_service,
             name=name,
         )
@@ -944,6 +1059,7 @@ class Network:
         scenarios: int | None = None,
         threads: int | None = None,
         independent: bool = False,
+        time_step_s: float | None = None,
         max_scenarios: int | None = None,
         pressure_tolerance_pa: float | None = None,
         temperature_tolerance_k: float | None = None,
@@ -953,7 +1069,8 @@ class Network:
         """Check heat and differential-pressure requirements at the given settings.
         Use ``independent=True`` when comparing unrelated schedules or design cases.
         Without profiles the default is one scenario. The status is incomplete if
-        any solve fails, otherwise violated, met or unconstrained.
+        any solve fails, otherwise violated, met or unconstrained. ``time_step_s`` is that of
+        :meth:`solve_batch`.
         """
         n, raw = self._profiles(
             profiles, 1 if profiles is None and scenarios is None else scenarios, max_scenarios
@@ -964,6 +1081,7 @@ class Network:
                 raw,
                 threads,
                 independent,
+                time_step_s,
                 max_scenarios,
                 pressure_tolerance_pa,
                 temperature_tolerance_k,
@@ -982,6 +1100,7 @@ class Network:
         max_output_bytes: int | None = None,
         threads: int | None = None,
         independent: bool = False,
+        time_step_s: float | None = None,
         max_scenarios: int | None = None,
         pressure_tolerance_pa: float | None = None,
         temperature_tolerance_k: float | None = None,
@@ -1005,6 +1124,11 @@ class Network:
         scenario does not stop the others: see :attr:`BatchSolution.errors`.
         Use ``columns={"junctions": ["p_bar"]}`` instead of ``keep`` to select columns.
         ``max_output_bytes`` limits the retained numeric table payload only.
+
+        ``time_step_s`` makes the scenarios consecutive steps of that length: temperatures
+        travel with the water, starting from the steady state of the first step, and results
+        are means over a step. After a failed step the rest are
+        :class:`InterruptedSeriesError`.
 
             >>> import numpy as np
             >>> net = Network()
@@ -1032,12 +1156,110 @@ class Network:
                 max_output_bytes,
                 threads,
                 independent,
+                time_step_s,
                 max_scenarios,
                 pressure_tolerance_pa,
                 temperature_tolerance_k,
                 max_iterations,
                 max_coupling_iterations,
             )
+        )
+
+    def score(
+        self,
+        profiles: Mapping[str, Mapping[str, Any]] | None = None,
+        *,
+        sensors: Sequence[Sensor],
+        scenarios: int | None = None,
+        threads: int | None = None,
+        time_step_s: float | None = None,
+        max_scenarios: int | None = None,
+        pressure_tolerance_pa: float | None = None,
+        temperature_tolerance_k: float | None = None,
+        max_iterations: int | None = None,
+        max_coupling_iterations: int | None = None,
+    ) -> list[Score]:
+        """Compare a schedule with sensors, one :class:`Score` each. Use it for readings that
+        were kept back from :meth:`calibrate`."""
+        n, raw = self._profiles(profiles, scenarios, max_scenarios)
+        scores = self._native.score(
+            n,
+            raw,
+            [s._raw() for s in sensors],
+            threads,
+            time_step_s,
+            max_scenarios,
+            pressure_tolerance_pa,
+            temperature_tolerance_k,
+            max_iterations,
+            max_coupling_iterations,
+        )
+        return [Score(*s) for s in scores]
+
+    def calibrate(
+        self,
+        profiles: Mapping[str, Mapping[str, Any]] | None = None,
+        *,
+        sensors: Sequence[Sensor],
+        groups: Mapping[str, tuple[Quantity, Sequence[int]]],
+        scenarios: int | None = None,
+        threads: int | None = None,
+        time_step_s: float | None = None,
+        max_scenarios: int | None = None,
+        pressure_tolerance_pa: float | None = None,
+        temperature_tolerance_k: float | None = None,
+        max_iterations: int | None = None,
+        max_coupling_iterations: int | None = None,
+    ) -> Calibration:
+        """Fit one factor per group so that the schedule explains the sensors.
+
+        ``groups`` maps a name to ``"heat_loss"`` or ``"roughness"`` with pipe ids, or to
+        ``"demand"`` with consumer ids. Raises :class:`InfeasibleError` naming a group that
+        the sensors cannot tell from the others. Set ``time_step_s`` when temperatures
+        change: a steady model blames delays on the parameters.
+
+            >>> net = Network()
+            >>> plant, home = net.junctions(2)
+            >>> net.feed(plant, pressure_bar=6, temperature_c=80)
+            0
+            >>> old = net.pipe(
+            ...     plant, home, length_m=1000, inner_diameter_mm=80, heat_loss_w_per_mk=0.2
+            ... )
+            >>> net.sink(home, mdot_kg_per_s=1)
+            0
+            >>> thermometer = Sensor("junctions", "t_c", home, [75.17, 75.25, 75.21], sigma=0.1)
+            >>> fit = net.calibrate(
+            ...     scenarios=3, sensors=[thermometer], groups={"old": ("heat_loss", [old])}
+            ... )
+            >>> round(fit.factors["old"].value, 1)
+            1.5
+        """
+        n, raw = self._profiles(profiles, scenarios, max_scenarios)
+        members = {
+            name: (quantity, _indices(ids, f"groups[{name!r}]") or [])
+            for name, (quantity, ids) in groups.items()
+        }
+        network, factors, scores, misfit, iterations = self._native.calibrate(
+            n,
+            raw,
+            [s._raw() for s in sensors],
+            [(name, quantity, ids) for name, (quantity, ids) in members.items()],
+            threads,
+            time_step_s,
+            max_scenarios,
+            pressure_tolerance_pa,
+            temperature_tolerance_k,
+            max_iterations,
+            max_coupling_iterations,
+        )
+        found = {name: Factor(*f) for name, f in zip(members, factors, strict=True)}
+        return Calibration(
+            Network._wrap(network),
+            found,
+            [Score(*s) for s in scores],
+            misfit,
+            iterations,
+            [(ids, found[name].value) for name, (q, ids) in members.items() if q == "demand"],
         )
 
     def lowest_supply(

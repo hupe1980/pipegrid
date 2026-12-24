@@ -1,10 +1,10 @@
 +++
-title = "Gas distribution networks"
-description = "Calculate methane and hydrogen flow, pressure drop and normal volume flow with isothermal gas models."
+title = "Gas networks, natural gas and hydrogen blends"
+description = "Calculate pressure drop and flow of natural gas, hydrogen and their blends up to 350 bar with the GERG-2008 equation of state, in Rust and Python."
 weight = 28
 +++
 
-Choose methane, hydrogen or a custom gas. The isothermal solver calculates junction
+Give a gas analysis in mole fractions, or choose methane or hydrogen. The isothermal solver calculates junction
 pressures, pipe pressure drops, velocities, mass flows and normal volume flows.
 It handles loops, elevation and flow reversal.
 
@@ -48,9 +48,41 @@ solution = net.solve()
 print(solution.pipes["vdot_norm_m3_per_h"])
 ```
 
-In pipegrid JSON the fluid is `"methane"`, `"hydrogen"`, or an object:
-`{"molar_mass_g_per_mol": 18.1, "viscosity_pa_s": 1.08e-5}` is an ideal gas; add
-`critical_temperature_k`, `critical_pressure_bar` and `acentric_factor` for a real gas, or
+## What does 20 % hydrogen do to a pipeline?
+
+Replace a fifth of the volume and compare at the same energy:
+
+```python
+import pipegrid
+
+
+def pipeline(composition, energy_mw=3000):
+    # Lower heating values, MJ/kg, and molar masses, g/mol.
+    heating = {"methane": 50.0, "ethane": 47.5, "nitrogen": 0.0, "hydrogen": 120.0}
+    molar = {"methane": 16.04, "ethane": 30.07, "nitrogen": 28.01, "hydrogen": 2.016}
+    mass = sum(x * molar[c] for c, x in composition.items())
+    mj_per_kg = sum(x * molar[c] * heating[c] for c, x in composition.items()) / mass
+    net = pipegrid.Network(fluid={"composition": composition}, ambient_c=10)
+    a, b = net.junctions(2)
+    net.feed(a, pressure_bar=70)
+    net.pipe(a, b, length_m=50_000, inner_diameter_mm=600)
+    net.sink(b, mdot_kg_per_s=energy_mw / mj_per_kg)
+    pipes = net.solve().pipes
+    return round(float(pipes["dp_bar"][0]), 2), round(float(pipes["v_m_per_s"][0]), 2)
+
+
+print(pipeline({"methane": 0.96, "ethane": 0.03, "nitrogen": 0.01}))  # (4.6, 3.82)
+print(pipeline({"methane": 0.768, "ethane": 0.024, "nitrogen": 0.008, "hydrogen": 0.2}))  # (5.58, 4.83)
+```
+
+The pressure drop grows from 4.6 to 5.6 bar and the velocity by a quarter.
+
+The components are methane, nitrogen, carbon_dioxide, ethane, propane, butane, isobutane,
+pentane, isopentane, hexane, heptane, octane, hydrogen, oxygen, carbon_monoxide, water,
+helium and argon. Fractions add up to 1 within 0.001 and are then scaled to 1. In Rust use
+`Fluid::mixture("name", &[(Component::Methane, 0.8), (Component::Hydrogen, 0.2)])`.
+
+Other gases are an object with `molar_mass_g_per_mol` and `viscosity_pa_s`: ideal, or with
 `compressibility_linear_bar: [z0, slope]` for pandapipes' linear model. Feeds and sources
 carry no temperature.
 
@@ -73,22 +105,19 @@ Gauge pressures refer to the atmosphere at each junction's height above sea leve
 standard atmosphere). Natural gas is lighter than air, so without flow its gauge pressure
 rises with height, by about 0.05 mbar per metre.
 
-### Compressibility
+### Compressibility and viscosity
 
-| Gas | Z | Against NIST, 1–31 bar, 0–30 °C |
+| Gas | Compressibility factor Z | Range |
 |---|---|---|
-| `Fluid::methane()` | virial equation, Abbott's correlation; T_c 190.564 K, p_c 45.992 bar, ω 0.01142 | within 0.1 % |
-| `Fluid::hydrogen()` | the same with the quantum-corrected critical constants of Gunn, Chueh & Prausnitz (1966) | within 0.4 % |
-| `Fluid::real_gas(…)` | virial equation from your critical constants (for a natural gas: pseudo-critical, mole-fraction weighted) | |
+| `Fluid::mixture(…)`, `methane()`, `hydrogen()` | GERG-2008 equation of state (ISO 20765-2) | to 350 bar absolute |
 | `Fluid::ideal_gas(…)` | Z = 1 | |
-| `Fluid::linear_gas(…)` | Z = z₀ + k·p, pandapipes' and STANET's model | |
+| `Fluid::linear_gas(…)` | Z = z₀ + k·p, pandapipes' and STANET's model | Z > 0 |
 
-The virial equation, Z = 1 + B(T)·p/(R·T) with B·p_c/(R·T_c) = B⁰ + ω·B¹ (Smith, Van Ness &
-Abbott 2005, §3.7), is the accurate choice at distribution pressures; a solve with a virial
-gas above 30 bar absolute is an error, never an extrapolation. The test suite checks it
-against the NIST reference equations (Lemmon, McLinden & Friend, NIST Chemistry WebBook) at
-42 points. The built-in viscosities follow NIST at 1 bar: 10.75 µPa·s for methane and
-8.69 µPa·s for hydrogen at 15 °C, with their temperature dependence.
+GERG-2008 is the reference equation for natural gas. Its authors state an uncertainty of
+0.1 % in density up to 350 bar, including mixtures rich in hydrogen (Kunz et al. 2007,
+§7.13). The viscosity combines the pure gases (Wilke 1950) with a density term (Jossi, Stiel &
+Thodos 1962). [Verification](@/docs/verification.md#gas-properties) lists the deviations
+from NIST data.
 
 ### Results
 
@@ -103,8 +132,9 @@ against the NIST reference equations (Lemmon, McLinden & Friend, NIST Chemistry 
 
 - A pressure at or below vacuum: an error naming the junction (the network cannot carry the
   offtake at that feed pressure).
-- A virial gas above 30 bar absolute, a ground temperature outside −20 °C to 50 °C, a
-  compressibility factor that would fall to zero: errors that say so.
+- A mixture above 350 bar absolute, a gas that would condense, a ground temperature outside
+  −20 °C to 50 °C: errors that say so. The dew point is not computed, so check rich gases for
+  liquids yourself.
 - Plants, consumers, pumps, pipe heat loss, and feed or source temperatures in a gas network
   are problems, reported all at once with every other problem of the network.
 
@@ -121,19 +151,17 @@ Schutterwald gas solves in 4 ms, against 16 ms for pandapipes.
 
 ## Not modelled
 
-Compressors, pressure regulators and check valves; non-isothermal flow; the natural-gas
-standards GERG-2008 and SGERG-88. These are transmission-network features; see
-[Scope](@/docs/scope.md).
+Compressors, pressure regulators and check valves; non-isothermal flow; gas quality tracking
+(one composition per network); dew points. See [Model limits](@/docs/scope.md).
 
 ## Sources
 
 - Osiadacz, A.J. (1987), *Simulation and Analysis of Gas Networks*, Spon, ch. 2.
 - Menon, E.S. (2005), *Gas Pipeline Hydraulics*, CRC Press, ch. 2.
-- Smith, J.M., Van Ness, H.C. & Abbott, M.M. (2005), *Introduction to Chemical Engineering
-  Thermodynamics*, 7th ed., McGraw-Hill, §3.7.
-- Gunn, R.D., Chueh, P.L. & Prausnitz, J.M. (1966), "Prediction of thermodynamic properties
-  of dense gas mixtures containing one or more of the quantum gases", AIChE Journal
-  12(5):937–941.
+- Kunz, O. & Wagner, W. (2012), "The GERG-2008 wide-range equation of state for natural gases
+  and other mixtures", J. Chem. Eng. Data 57(11):3032–3091.
+- Kunz, O., Klimeck, R., Wagner, W. & Jaeschke, M. (2007), *The GERG-2004 Wide-Range Equation
+  of State for Natural Gases and Other Mixtures*, [GERG TM15](https://www.gerg.eu/wp-content/uploads/2019/10/TM15.pdf).
 - Lemmon, E.W., McLinden, M.O. & Friend, D.G., "Thermophysical Properties of Fluid Systems",
   NIST Chemistry WebBook, NIST Standard Reference Database 69.
 - ISO 2533:1975, Standard Atmosphere.

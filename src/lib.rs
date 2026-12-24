@@ -2,7 +2,9 @@
 //!
 //! Build a radial or meshed network in Rust or load pipegrid or pandapipes JSON.
 //! [`Network::solve`] returns steady-state pressures, mass flows and temperatures
-//! or an error if the solver cannot meet its tolerances.
+//! or an error if the solver cannot meet its tolerances. [`Network::solve_batch`] runs many
+//! scenarios or, with [`Batch::time_step`], a series with transport delays, and
+//! [`Network::calibrate`] fits the network to sensors.
 //!
 //! ```
 //! use pipegrid::prelude::*;
@@ -18,7 +20,8 @@
 //! ```
 //!
 //! A heat network with a plant and consumers: see `examples/heat_ring.rs`. A gas network
-//! takes [`Fluid::methane`], [`Fluid::hydrogen`] or a gas of your own, and [`Feed::gas`].
+//! takes a [`Fluid::mixture`] by its mole fractions, [`Fluid::methane`], [`Fluid::hydrogen`] or a
+//! gas of your own, and [`Feed::gas`].
 //!
 //! ```
 //! use pipegrid::prelude::*;
@@ -44,8 +47,12 @@
 //! - Water properties depend on temperature (Popiel & Wojtkowiak 1998); hydraulics and
 //!   temperatures alternate until they agree.
 //! - Gas: isothermal flow in the squared pressure (Osiadacz 1987; Menon 2005), real-gas
-//!   compressibility by the virial equation (Smith, Van Ness & Abbott 2005), checked against
-//!   NIST.
+//!   compressibility of natural gas and hydrogen mixtures by GERG-2008 (Kunz & Wagner
+//!   2012, ISO 20765-2), checked against NIST data and an independent implementation.
+//! - Transport delays ([`Batch::time_step`]): water keeps its order in every pipe and cools by
+//!   the time it spends there (van der Heijde et al. 2017).
+//! - Calibration ([`Network::calibrate`]): weighted least squares by Levenberg–Marquardt
+//!   (Marquardt 1963).
 //!
 //! The results are compared in the test suite with pandapipes and with the `OpenModelica` and
 //! STANET reference values that ship with pandapipes' example networks.
@@ -53,9 +60,11 @@
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod batch;
+mod calibrate;
 mod error;
 mod fluid;
 mod friction;
+mod gerg;
 mod json;
 mod limits;
 mod linalg;
@@ -70,8 +79,10 @@ pub mod units;
 mod validate;
 
 pub use batch::{BLOCK, Batch, BatchColumn, BatchSolution, BatchTable, Profile, Scenario};
+pub use calibrate::{Calibration, Factor, Group, Quantity, Score, Sensor};
 pub use error::{ElementRef, Error, Kind, NotConverged, Problem, Stage};
 pub use fluid::{Fluid, Property};
+pub use gerg::Component;
 pub use limits::Limits;
 pub use model::{
     Consumer, ConsumerControl, ConsumerId, Element, Feed, FeedId, Junction, JunctionId, Network, Pipe,
@@ -103,6 +114,10 @@ mod docs {
     struct ServiceGuide;
     #[doc = include_str!("../site/content/docs/gas.md")]
     struct Gas;
+    #[doc = include_str!("../site/content/docs/transport-delays.md")]
+    struct TransportDelays;
+    #[doc = include_str!("../site/content/docs/calibration.md")]
+    struct CalibrationGuide;
     #[doc = include_str!("../site/content/docs/supply-temperature.md")]
     struct SupplyTemperature;
 }

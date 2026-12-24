@@ -13,21 +13,30 @@
 //! a failure starts cold, and a warm start that fails is repeated cold, so a failure never
 //! seeds another scenario. Blocks are spread over threads; a block's results never depend on
 //! the thread count, so they are bitwise identical for any number of threads.
+//!
+//! [`Batch::time_step`] turns the scenarios into consecutive steps of one simulation, in which
+//! water takes its travel time through the pipes. They run in order on one thread.
 #![deny(clippy::indexing_slicing)]
 
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use crate::error::{ElementRef, Error, Kind, Problem};
 use crate::limits::Limits;
 use crate::model::{ConsumerControl, Network, PlantControl};
 use crate::results::{Summary, TABLE_KINDS, Values};
-use crate::solve::{Options, Start, solve};
+use crate::solve::transport::Water;
+use crate::solve::{Options, Start, fill, solve};
 use crate::units::{Kelvin, KelvinDelta, KilogramsPerSecond, PA_PER_BAR, Pascals, Watts, ZERO_CELSIUS};
 
 /// Scenarios per block: a chain of warm starts.
 pub const BLOCK: usize = 64;
+
+/// A series keeps its state every so many steps, at most [`CHECKPOINTS`] times.
+const CHECKPOINT: usize = 256;
+const CHECKPOINTS: usize = 64;
 
 /// One field of one element kind for a list of elements, shared or per element.
 #[derive(Clone, Debug, PartialEq)]
@@ -62,7 +71,8 @@ pub struct Batch {
     max_output_bytes: Option<u64>,
     threads: Option<usize>,
     pub(crate) independent: bool,
-    limits: Limits,
+    pub(crate) time_step: Option<Duration>,
+    pub(crate) limits: Limits,
 }
 
 impl Batch {
@@ -78,6 +88,7 @@ impl Batch {
             max_output_bytes: None,
             threads: None,
             independent: false,
+            time_step: None,
             limits: Limits::default(),
         }
     }
@@ -153,6 +164,42 @@ impl Batch {
         self
     }
 
+    /// Make the scenarios consecutive steps of this length in one simulation with transport
+    /// delays: a temperature change reaches a consumer after the water's travel time. The
+    /// series starts from the steady state of scenario 0. Flows hold during a step, and
+    /// temperatures and heat are means over it.
+    ///
+    /// A step that fails ends the series: later ones report [`Error::Interrupted`]. Not for
+    /// gas, [`Self::independent`] cases or [`Network::lowest_supply`].
+    ///
+    /// ```
+    /// use pipegrid::prelude::*;
+    /// use pipegrid::{Batch, Kind};
+    /// use std::time::Duration;
+    ///
+    /// let mut net = Network::new();
+    /// let [plant, home] = net.junctions();
+    /// net.add(Feed::new(plant, bar(3.0), celsius(70.0)));
+    /// net.add(Pipe::new(plant, home, m(1000.0), mm(100.0)));
+    /// net.add(Sink::new(home, kg_per_s(2.0)));
+    /// // 80 °C from the second of 24 five-minute steps on.
+    /// let supply = (0..24).map(|k| if k == 0 { 70.0 } else { 80.0 }).collect();
+    /// let steps = Batch::new(24)
+    ///     .broadcast(Kind::Feed, "temperature_c", &[0], supply)
+    ///     .keep(&[Kind::Junction])
+    ///     .time_step(Duration::from_secs(300));
+    /// let run = net.solve_batch(&steps, &Options::default())?;
+    /// let t = |k| run.table(Kind::Junction).unwrap().get("t_c", k, home.index()).unwrap();
+    /// // 7.7 t of water at 2 kg/s: 64 minutes.
+    /// assert!(t(12) < 70.01 && t(14) > 79.99);
+    /// # Ok::<(), Error>(())
+    /// ```
+    #[must_use]
+    pub fn time_step(mut self, step: Duration) -> Batch {
+        self.time_step = Some(step);
+        self
+    }
+
     /// Maximum worker count, including the caller. Zero uses all available
     /// parallelism. The runtime caps larger requests at that estimate.
     #[must_use]
@@ -161,11 +208,37 @@ impl Batch {
         self
     }
 
-    /// Size limits; only `scenarios` applies to a batch.
+    /// Size limits: `scenarios`, and `elements` for the readings times groups of
+    /// [`Network::calibrate`].
     #[must_use]
     pub fn limits(mut self, limits: Limits) -> Batch {
         self.limits = limits;
         self
+    }
+
+    /// Threads this batch may use.
+    pub(crate) fn workers(&self) -> usize {
+        let available = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        self.threads.unwrap_or(available).min(available).max(1)
+    }
+
+    /// Multiply the `heat_kw` profiles of `consumers`; `heat_factor` scales the network's own
+    /// demand and stays.
+    pub(crate) fn scale_demand(&mut self, consumers: &[usize], factor: f64) {
+        for p in self.profiles.iter_mut().filter(|p| p.kind == Kind::Consumer && p.field == "heat_kw") {
+            let chosen: Vec<bool> = p.ids.iter().map(|id| consumers.contains(id)).collect();
+            if !chosen.contains(&true) {
+                continue;
+            }
+            if p.broadcast {
+                // The chosen elements no longer share the others' values.
+                p.values = p.values.iter().flat_map(|&v| p.ids.iter().map(move |_| v)).collect();
+                p.broadcast = false;
+            }
+            for (v, _) in p.values.iter_mut().zip(chosen.iter().cycle()).filter(|(_, c)| **c) {
+                *v *= factor;
+            }
+        }
     }
 
     /// The number of scenarios.
@@ -203,6 +276,26 @@ impl Batch {
     pub(crate) fn check(&self, net: &Network) -> Result<Vec<Field>, Error> {
         self.limits.check_scenarios(self.scenarios)?;
         let mut problems = Vec::new();
+        if let Some(step) = self.time_step {
+            if self.independent {
+                return Err(Error::Unsupported {
+                    what: "independent scenarios with a time step: steps follow one another".into(),
+                });
+            }
+            if net.fluid.is_gas() {
+                return Err(Error::Unsupported {
+                    what: "a time step in a gas network, which has no temperature fronts".into(),
+                });
+            }
+            if step.is_zero() {
+                problems.push(Problem {
+                    element: ElementRef::network(),
+                    field: "time_step",
+                    rule: "is zero".into(),
+                    fix: "give the length of one scenario".into(),
+                });
+            }
+        }
         let mut fields = Vec::with_capacity(self.profiles.len());
         for (n, p) in self.profiles.iter().enumerate() {
             let at = |i: usize| ElementRef::new(p.kind, i, None);
@@ -633,6 +726,7 @@ pub struct BatchSolution {
     fields: Vec<Field>,
     outcomes: Vec<Result<Scenario, Error>>,
     tables: Vec<BatchTable>,
+    checkpoints: Arc<Checkpoints>,
 }
 
 impl BatchSolution {
@@ -690,20 +784,32 @@ impl BatchSolution {
         &self.tables
     }
 
-    /// Return all tables for scenario `k`. Independent cases replay alone.
-    /// Time series replay from the block boundary or after the last failure.
+    /// Return all tables for scenario `k`. Independent cases replay alone, others from the
+    /// start of their block or after the last failure, and steps of a [`Batch::time_step`]
+    /// series from the nearest kept state.
     ///
     /// # Errors
     /// The scenario's own error; [`Error::Unsupported`] for `k` out of range.
     pub fn solution(&self, k: usize) -> Result<crate::Solution, Error> {
-        let first = self.batch.replay_start(&self.outcomes, k)?;
+        let mut first = self.batch.replay_start(&self.outcomes, k)?;
+        if let Some(step) = self.batch.time_step {
+            let mut series = Series::new(step);
+            first = 0;
+            if let Some(c) = self.checkpoints.0.iter().take_while(|c| c.step <= k).last() {
+                (first, series.start, series.water) = (c.step, Some(c.start.light()), Some(c.water.clone()));
+            }
+            for i in first..k {
+                series.step(&self.batch.apply(&self.network, &self.fields, i), &self.options)?;
+            }
+            return series.step(&self.batch.apply(&self.network, &self.fields, k), &self.options);
+        }
         let mut start = None;
         for i in first..k {
             let net = self.batch.apply(&self.network, &self.fields, i);
-            solve_step(&net, &self.options, &mut start)?;
+            solve_step(&net, &self.options, &mut start, None)?;
         }
         let net = self.batch.apply(&self.network, &self.fields, k);
-        solve_step(&net, &self.options, &mut start)
+        solve_step(&net, &self.options, &mut start, None)
     }
 
     /// The batch that was solved.
@@ -737,12 +843,60 @@ impl Batch {
     }
 }
 
-fn solve_step(net: &Network, options: &Options, start: &mut Option<Start>) -> Result<crate::Solution, Error> {
+/// The state of a series before one of its steps.
+struct Checkpoint {
+    step: usize,
+    start: Start,
+    water: Water,
+}
+
+#[derive(Default)]
+pub(crate) struct Checkpoints(Vec<Checkpoint>);
+
+impl std::fmt::Debug for Checkpoints {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} checkpoints", self.0.len())
+    }
+}
+
+/// A simulation with transport delays, step by step.
+struct Series {
+    dt: f64,
+    start: Option<Start>,
+    water: Option<Water>,
+}
+
+impl Series {
+    fn new(step: Duration) -> Series {
+        Series { dt: step.as_secs_f64(), start: None, water: None }
+    }
+
+    /// The first step is the steady state that fills the pipes.
+    fn step(&mut self, net: &Network, options: &Options) -> Result<crate::Solution, Error> {
+        let solution = solve_step(net, options, &mut self.start, self.water.as_mut())?;
+        if self.water.is_none() {
+            self.water = Some(fill(&solution, self.dt));
+        }
+        Ok(solution)
+    }
+
+    fn checkpoint(&self, step: usize) -> Option<Checkpoint> {
+        Some(Checkpoint { step, start: self.start.as_ref()?.light(), water: self.water.clone()? })
+    }
+}
+
+fn solve_step(
+    net: &Network,
+    options: &Options,
+    start: &mut Option<Start>,
+    mut water: Option<&mut Water>,
+) -> Result<crate::Solution, Error> {
     let warm = start.take();
     crate::validate::validate(net)?;
     let retry = warm.is_some();
-    let (solution, next) = match solve(net, options, warm) {
-        Err(_) if retry => solve(net, options, None),
+    // A failed solve leaves the water where it was.
+    let (solution, next) = match solve(net, options, warm, water.as_deref_mut()) {
+        Err(_) if retry => solve(net, options, None, water),
         r => r,
     }?;
     *start = Some(next);
@@ -878,7 +1032,7 @@ impl Network {
         // Each worker materialises one scenario table at a time. Lock only for
         // the copy into its final rows. Failed rows already contain NaNs.
         let output: Vec<_> = tables.into_iter().map(|t| (t.kind, t.rows, Mutex::new(t))).collect();
-        let outcomes = self.map_batch(batch, &fields, options, |k, solution| {
+        let (outcomes, checkpoints) = self.map_batch(batch, &fields, options, |k, solution| {
             for (kind, rows, slot) in &output {
                 if *rows == 0 {
                     continue;
@@ -914,6 +1068,7 @@ impl Network {
             fields,
             outcomes,
             tables,
+            checkpoints: Arc::new(checkpoints),
         })
     }
 
@@ -923,9 +1078,30 @@ impl Network {
         fields: &[Field],
         options: &Options,
         read: impl Fn(usize, &crate::Solution) -> Result<T, Error> + Sync,
-    ) -> Result<Vec<Result<T, Error>>, Error> {
+    ) -> Result<(Vec<Result<T, Error>>, Checkpoints), Error> {
         let mut outcomes = Vec::new();
         outcomes.try_reserve_exact(batch.len()).map_err(|_| too_large())?;
+        if let Some(step) = batch.time_step {
+            let mut series = Series::new(step);
+            let mut checkpoints = Checkpoints::default();
+            let every = CHECKPOINT.max(batch.len().div_ceil(CHECKPOINTS));
+            let mut failed = None;
+            for k in 0..batch.len() {
+                if let Some(step) = failed {
+                    outcomes.push(Err(Error::Interrupted { step }));
+                    continue;
+                }
+                if k > 0 && k % every == 0 {
+                    checkpoints.0.extend(series.checkpoint(k));
+                }
+                let solution = series.step(&batch.apply(self, fields, k), options);
+                if solution.is_err() {
+                    failed = Some(k);
+                }
+                outcomes.push(solution.and_then(|s| read(k, &s)));
+            }
+            return Ok((outcomes, checkpoints));
+        }
         for block in run_blocks(batch, |first, end| {
             let mut start: Option<Start> = None;
             (first..end)
@@ -934,7 +1110,7 @@ impl Network {
                     let solution = if batch.independent {
                         net.solve_with(options)?
                     } else {
-                        solve_step(&net, options, &mut start)?
+                        solve_step(&net, options, &mut start, None)?
                     };
                     read(k, &solution)
                 })
@@ -942,7 +1118,7 @@ impl Network {
         }) {
             outcomes.extend(block);
         }
-        Ok(outcomes)
+        Ok((outcomes, Checkpoints::default()))
     }
 }
 
@@ -1014,7 +1190,7 @@ mod tests {
             let active = AtomicUsize::new(0);
             let peak = AtomicUsize::new(0);
             let batch = Batch::new(BLOCK * 10).threads(threads);
-            let readings = net.map_batch(&batch, &[], &Options::default(), |k, s| {
+            let (readings, _) = net.map_batch(&batch, &[], &Options::default(), |k, s| {
                 let table = s.table(Kind::Junction);
                 peak.fetch_max(active.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
                 if k == 0 {

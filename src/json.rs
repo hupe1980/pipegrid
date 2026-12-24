@@ -6,18 +6,21 @@
 //! Loading checks the size limits first and reports every problem of the network at once.
 #![deny(clippy::indexing_slicing)]
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use crate::error::{ElementRef, Error, Kind, Problem};
-use crate::fluid::{Compressibility, Fluid, Property};
+use crate::fluid::{Fluid, Gas, Property};
+use crate::gerg::Component;
 use crate::limits::Limits;
 use crate::model::{
     Consumer, ConsumerControl, Feed, Junction, JunctionId, Network, Pipe, Plant, PlantControl, Pump,
     PumpCurve, Sink, Source, Valve,
 };
 use crate::units::{
-    Kelvin, KelvinDelta, KilogramsPerSecond, Metres, PA_PER_BAR, Pascals, Watts, WattsPerMetreKelvin,
-    ZERO_CELSIUS,
+    JoulesPerMetreKelvin, Kelvin, KelvinDelta, KilogramsPerSecond, Metres, PA_PER_BAR, Pascals, Watts,
+    WattsPerMetreKelvin, ZERO_CELSIUS,
 };
 
 const FORMAT: &str = "pipegrid";
@@ -48,6 +51,10 @@ fn yes() -> bool {
 }
 fn ten() -> f64 {
     10.0
+}
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde's signature
+fn is_zero(v: &f64) -> bool {
+    *v == 0.0
 }
 fn roughness() -> f64 {
     0.1
@@ -90,10 +97,21 @@ struct File {
 enum FluidJson {
     Name(String),
     Custom(CustomFluid),
+    Mixture(MixtureJson),
     Gas(GasJson),
 }
 
-/// A gas of the user's own: ideal without critical constants, real with all three.
+/// A real gas by its composition.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MixtureJson {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    /// Mole fractions by component name.
+    composition: BTreeMap<String, f64>,
+}
+
+/// A gas of the user's own: ideal, or with a linear compressibility.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GasJson {
@@ -101,12 +119,6 @@ struct GasJson {
     name: Option<String>,
     molar_mass_g_per_mol: f64,
     viscosity_pa_s: f64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    critical_temperature_k: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    critical_pressure_bar: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    acentric_factor: Option<f64>,
     /// `[z0, slope per bar]`: Z = z0 + slope·p with p absolute in bar.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     compressibility_linear_bar: Option<[f64; 2]>,
@@ -152,6 +164,8 @@ struct PipeJson {
     roughness_mm: f64,
     #[serde(default)]
     heat_loss_w_per_mk: f64,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    wall_capacity_j_per_mk: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     ambient_c: Option<f64>,
     #[serde(default)]
@@ -261,6 +275,8 @@ struct ConsumerJson {
     min_supply_c: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     min_dp_bar: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_mdot_kg_per_s: Option<f64>,
     #[serde(default = "yes")]
     in_service: bool,
 }
@@ -463,27 +479,24 @@ fn build(file: File, problems: &mut Vec<Problem>) -> Network {
         FluidJson::Gas(g) => {
             let name = g.name.as_deref().unwrap_or("gas");
             let (m, mu) = (g.molar_mass_g_per_mol * 1e-3, g.viscosity_pa_s);
-            match (
-                g.critical_temperature_k,
-                g.critical_pressure_bar,
-                g.acentric_factor,
-                g.compressibility_linear_bar,
-            ) {
-                (None, None, None, None) => Fluid::ideal_gas(name, m, mu),
-                (None, None, None, Some([z0, k])) => Fluid::linear_gas(name, m, mu, z0, k / PA_PER_BAR),
-                (Some(tc), Some(pc), Some(w), None) => {
-                    Fluid::real_gas(name, m, mu, crate::units::Kelvin(tc), Pascals(pc * PA_PER_BAR), w)
-                }
-                _ => {
+            let [z0, slope] = g.compressibility_linear_bar.unwrap_or([1.0, 0.0]);
+            Fluid::linear_gas(name, m, mu, z0, slope / PA_PER_BAR)
+        }
+        FluidJson::Mixture(g) => {
+            let mut parts = Vec::new();
+            for (name, fraction) in g.composition {
+                if let Some(c) = Component::from_name(&name) {
+                    parts.push((c, fraction));
+                } else {
                     problems.push(Problem {
                         element: ElementRef::new(Kind::Fluid, 0, None),
-                        field: "critical_temperature_k",
-                        rule: "needs all three critical constants, or compressibility_linear_bar, or neither".into(),
-                        fix: "give critical_temperature_k, critical_pressure_bar and acentric_factor for a real gas, compressibility_linear_bar for a linear one, none for an ideal gas".into(),
+                        field: "composition",
+                        rule: format!("names \"{}\", which is not a component", crate::error::escape(&name)),
+                        fix: format!("use {}", Component::ALL.map(Component::name).join(", ")),
                     });
-                    Fluid::ideal_gas(name, m, mu)
                 }
             }
+            Fluid::mixture(g.name.as_deref().unwrap_or("gas"), &parts)
         }
         FluidJson::Custom(c) => Fluid::custom(
             c.name.as_deref().unwrap_or("custom"),
@@ -509,6 +522,7 @@ fn build(file: File, problems: &mut Vec<Problem>) -> Network {
             diameter: Metres(p.inner_diameter_mm * 1e-3),
             roughness: Metres(p.roughness_mm * 1e-3),
             heat_loss: WattsPerMetreKelvin(p.heat_loss_w_per_mk),
+            wall_capacity: JoulesPerMetreKelvin(p.wall_capacity_j_per_mk),
             ambient: p.ambient_c.map(c_to_k),
             loss_coefficient: p.loss_coefficient,
             in_service: p.in_service,
@@ -616,6 +630,7 @@ fn build(file: File, problems: &mut Vec<Problem>) -> Network {
             control,
             min_supply: c.min_supply_c.map(c_to_k),
             min_dp: c.min_dp_bar.map(|p| Pascals(p * PA_PER_BAR)),
+            max_flow: c.max_mdot_kg_per_s.map(KilogramsPerSecond),
             in_service: c.in_service,
             name: c.name,
         });
@@ -628,27 +643,21 @@ fn write(net: &Network) -> File {
         (_, Some(_)) if net.fluid == Fluid::methane() || net.fluid == Fluid::hydrogen() => {
             FluidJson::Name(net.fluid.name().to_owned())
         }
-        (_, Some(g)) => {
-            let critical = match g.compressibility {
-                Compressibility::Virial { critical_temperature, critical_pressure, acentric_factor } => {
-                    (Some(critical_temperature), Some(critical_pressure / PA_PER_BAR), Some(acentric_factor))
-                }
-                _ => (None, None, None),
-            };
-            let linear = match g.compressibility {
-                Compressibility::Linear { z0, slope } => Some([z0, slope * PA_PER_BAR]),
-                _ => None,
-            };
-            FluidJson::Gas(GasJson {
-                name: Some(net.fluid.name().to_owned()),
-                molar_mass_g_per_mol: g.molar_mass * 1e3,
-                viscosity_pa_s: g.viscosity,
-                critical_temperature_k: critical.0,
-                critical_pressure_bar: critical.1,
-                acentric_factor: critical.2,
-                compressibility_linear_bar: linear,
-            })
-        }
+        (_, Some(&Gas::Mixture(x))) => FluidJson::Mixture(MixtureJson {
+            name: Some(net.fluid.name().to_owned()),
+            composition: Component::ALL
+                .iter()
+                .zip(x)
+                .filter(|(_, x)| *x != 0.0)
+                .map(|(c, x)| (c.name().to_owned(), x))
+                .collect(),
+        }),
+        (_, Some(&Gas::Linear { molar_mass, viscosity, z0, slope })) => FluidJson::Gas(GasJson {
+            name: Some(net.fluid.name().to_owned()),
+            molar_mass_g_per_mol: molar_mass * 1e3,
+            viscosity_pa_s: viscosity,
+            compressibility_linear_bar: ((z0, slope) != (1.0, 0.0)).then_some([z0, slope * PA_PER_BAR]),
+        }),
         (None, None) => FluidJson::Name("water".into()),
         (Some([(_, d), (_, v), (_, c)]), None) => FluidJson::Custom(CustomFluid {
             name: Some(net.fluid.name().to_owned()),
@@ -687,6 +696,7 @@ fn pipe_json(p: &Pipe) -> PipeJson {
         inner_diameter_mm: p.diameter.0 * 1e3,
         roughness_mm: p.roughness.0 * 1e3,
         heat_loss_w_per_mk: p.heat_loss.0,
+        wall_capacity_j_per_mk: p.wall_capacity.0,
         ambient_c: p.ambient.map(Kelvin::celsius),
         loss_coefficient: p.loss_coefficient,
         in_service: p.in_service,
@@ -783,6 +793,7 @@ fn consumer_json(x: &Consumer) -> ConsumerJson {
         },
         min_supply_c: x.min_supply.map(Kelvin::celsius),
         min_dp_bar: x.min_dp.map(|p| p.0 / PA_PER_BAR),
+        max_mdot_kg_per_s: x.max_flow.map(|m| m.0),
         in_service: x.in_service,
     }
 }

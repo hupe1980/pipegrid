@@ -1,4 +1,4 @@
-"""Python results equal the Rust crate's bit for bit (SC-002), for every network of the
+"""Python results equal the Rust crate's bit for bit, for every network of the
 crate's comparison suite."""
 
 from __future__ import annotations

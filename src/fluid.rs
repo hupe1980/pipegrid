@@ -11,24 +11,15 @@
 //! liquid water for heat transfer calculations (from 0 °C to 150 °C)", Heat Transfer
 //! Engineering 19(3):87–101, doi:10.1080/01457639808939929.
 //!
-//! A gas ([`Fluid::methane`], [`Fluid::hydrogen`], [`Fluid::ideal_gas`], [`Fluid::real_gas`])
-//! has a molar mass, a viscosity and a compressibility factor `Z(p, T)`; its density is
-//! `ρ = p·M/(Z·R·T)` at absolute pressure `p`. A real gas follows the virial equation truncated
-//! after the second coefficient, `Z = 1 + B(T)·p/(R·T)`, with `B` from the generalised
-//! correlation of Abbott, `B·p_c/(R·T_c) = B⁰ + ω·B¹`, `B⁰ = 0.083 − 0.422/T_r^1.6`,
-//! `B¹ = 0.139 − 0.172/T_r^4.2` (Smith, J.M., Van Ness, H.C. & Abbott, M.M. (2005),
-//! Introduction to Chemical Engineering Thermodynamics, 7th ed., McGraw-Hill, §3.7). Hydrogen
-//! takes the quantum-corrected effective critical constants of Gunn, R.D., Chueh, P.L. &
-//! Prausnitz, J.M. (1966), "Prediction of thermodynamic properties of dense gas mixtures
-//! containing one or more of the quantum gases", `AIChE` Journal 12(5):937–941,
-//! doi:10.1002/aic.690120518: `T_c = 43.6 K/(1 + 21.8/(M·T))`, `p_c = 20.5 bar/(1 + 44.2/(M·T))`
-//! (M in g/mol, T in K), `ω = 0`. The truncated virial equation holds up to 30 bar absolute,
-//! the range a solve accepts; against the NIST reference equations (Lemmon, E.W., `McLinden`,
-//! M.O. & Friend, D.G., "Thermophysical Properties of Fluid Systems", NIST Chemistry `WebBook`,
-//! SRD 69) it is within 0.1 % for methane and 0.4 % for hydrogen from 1 to 31 bar at 0 to
-//! 30 °C. The built-in viscosities are `μ = μ₀·(T/288.15 K)^n` through the NIST values at
-//! 1 bar, 10 °C and 15 °C.
+//! A gas ([`Fluid::mixture`], [`Fluid::methane`], [`Fluid::hydrogen`]) follows GERG-2008
+//! (Kunz, O. & Wagner, W. (2012), Journal of Chemical & Engineering Data 57(11):3032–3091; ISO
+//! 20765-2) up to 350 bar absolute; its density is
+//! `ρ = p·M/(Z·R·T)` at absolute pressure `p`. The equation's uncertainty for the density of
+//! natural gas is 0.1 % below 350 bar. The viscosity comes from the dilute gases (Wilke 1950)
+//! and the density (Jossi, Stiel & Thodos 1962). [`Fluid::ideal_gas`] and
+//! [`Fluid::linear_gas`] take constants of your own.
 
+use crate::gerg::{Component, DenseViscosity, Fractions, Isotherm, dilute_viscosity};
 use crate::units::{ATMOSPHERE, Kelvin, Pascals, ZERO_CELSIUS};
 
 /// The molar gas constant, J/(mol·K) (exact in the SI since 2019).
@@ -37,14 +28,8 @@ pub const R: f64 = 8.314_462_618;
 /// Normal conditions of a gas's normal volume: 0 °C and 1.01325 bar (DIN 1343).
 pub const NORMAL: (Kelvin, Pascals) = (Kelvin(ZERO_CELSIUS), Pascals(ATMOSPHERE));
 
-/// The highest absolute pressure of the truncated virial equation, 30 bar.
-const VIRIAL_LIMIT: f64 = 30e5;
-
 /// Temperature range of a gas network's ground temperature, kelvin.
 const GAS_RANGE: (f64, f64) = (ZERO_CELSIUS - 20.0, ZERO_CELSIUS + 50.0);
-
-/// Reference temperature of the gas viscosity law, K.
-const T0: f64 = 288.15;
 
 /// One property of a custom fluid as a function of absolute temperature.
 #[derive(Clone, Debug, PartialEq)]
@@ -128,56 +113,82 @@ fn interpolate(points: &[(f64, f64)], t: f64) -> f64 {
     }
 }
 
-/// How a gas's compressibility factor depends on pressure and temperature.
+/// How a gas's compressibility factor and viscosity depend on pressure and temperature.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum Compressibility {
-    /// `Z = 1`.
-    Ideal,
-    /// Truncated virial equation with Abbott's correlation.
-    Virial {
-        /// K.
-        critical_temperature: f64,
-        /// Pa.
-        critical_pressure: f64,
-        acentric_factor: f64,
+pub(crate) enum Gas {
+    /// `Z = z0 + slope·p` with `p` absolute in Pa (pandapipes' and STANET's gas model); 1 for an
+    /// ideal gas.
+    Linear {
+        /// kg/mol.
+        molar_mass: f64,
+        /// Pa·s.
+        viscosity: f64,
+        z0: f64,
+        slope: f64,
     },
-    /// As `Virial`, with the effective critical constants of Gunn, Chueh & Prausnitz (1966).
-    Hydrogen,
-    /// `Z = z0 + slope·p` with `p` absolute in Pa (pandapipes' and STANET's gas model).
-    Linear { z0: f64, slope: f64 },
-}
-
-/// A gas's properties.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) struct Gas {
-    /// kg/mol.
-    pub molar_mass: f64,
-    /// Viscosity at 288.15 K, Pa·s.
-    pub viscosity: f64,
-    /// Exponent of the viscosity's temperature dependence.
-    pub exponent: f64,
-    pub compressibility: Compressibility,
+    /// The GERG equation of state, with the mole fractions as given.
+    Mixture(Fractions),
 }
 
 impl Gas {
-    /// The second virial coefficient in m³/mol at `t` K (zero for an ideal gas).
-    fn virial(&self, t: f64) -> f64 {
-        let (tc, pc, omega) = match self.compressibility {
-            Compressibility::Ideal | Compressibility::Linear { .. } => return 0.0,
-            Compressibility::Virial { critical_temperature, critical_pressure, acentric_factor } => {
-                (critical_temperature, critical_pressure, acentric_factor)
+    /// The gas at `t`, ready for many pressures.
+    pub fn at(&self, t: Kelvin) -> GasAt {
+        match *self {
+            Gas::Linear { molar_mass, viscosity, z0, slope } => {
+                GasAt { t: t.0, molar_mass, viscosity, law: GasLaw::Linear { z0, slope } }
             }
-            Compressibility::Hydrogen => {
-                // Gunn, Chueh & Prausnitz (1966), eq. 9 and 10 with M in g/mol.
-                let mt = self.molar_mass * 1e3 * t;
-                (43.6 / (1.0 + 21.8 / mt), 20.5e5 / (1.0 + 44.2 / mt), 0.0)
+            Gas::Mixture(given) => {
+                let sum: f64 = given.iter().sum();
+                let x = given.map(|v| v / sum);
+                GasAt {
+                    t: t.0,
+                    molar_mass: crate::gerg::molar_mass(&x),
+                    viscosity: dilute_viscosity(&x, t.0),
+                    law: GasLaw::Mixture(Box::new((Isotherm::new(&x, t.0), DenseViscosity::new(&x)))),
+                }
             }
-        };
-        // Smith, Van Ness & Abbott (2005), eq. 3.61–3.66.
-        let tr = t / tc;
-        let b0 = 0.083 - 0.422 / crate::math::pow(tr, 1.6);
-        let b1 = 0.139 - 0.172 / crate::math::pow(tr, 4.2);
-        R * tc / pc * (b0 + omega * b1)
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum GasLaw {
+    Linear { z0: f64, slope: f64 },
+    Mixture(Box<(Isotherm, DenseViscosity)>),
+}
+
+/// A gas at one temperature.
+#[derive(Clone, Debug)]
+pub(crate) struct GasAt {
+    /// K.
+    t: f64,
+    /// kg/mol.
+    pub molar_mass: f64,
+    /// Pa·s at low pressure.
+    viscosity: f64,
+    law: GasLaw,
+}
+
+impl GasAt {
+    /// Compressibility factor at `p` Pa absolute; `NaN` where a mixture has no gas state.
+    pub fn compressibility(&self, p: f64) -> f64 {
+        match &self.law {
+            GasLaw::Linear { z0, slope } => z0 + slope * p,
+            GasLaw::Mixture(m) => m.0.compressibility(p),
+        }
+    }
+
+    /// kg/m³ at `p` Pa absolute and compressibility `z`.
+    pub fn density(&self, p: f64, z: f64) -> f64 {
+        p * self.molar_mass / (z * R * self.t)
+    }
+
+    /// Pa·s at `p` Pa absolute and compressibility `z`.
+    pub fn viscosity(&self, p: f64, z: f64) -> f64 {
+        match &self.law {
+            GasLaw::Linear { .. } => self.viscosity,
+            GasLaw::Mixture(m) => self.viscosity + m.1.excess(p / (z * R * self.t)),
+        }
     }
 }
 
@@ -251,80 +262,56 @@ impl Fluid {
         Fluid { name: name.into(), kind: Kind::Custom { density, viscosity, heat_capacity, knots } }
     }
 
-    /// Methane (M = 16.0428 g/mol) as a real gas: `T_c` = 190.564 K, `p_c` = 45.992 bar,
-    /// `ω` = 0.01142 (Smith, Van Ness & Abbott 2005, Table B.1); viscosity 10.750 µPa·s at
-    /// 15 °C, `n` = 0.877 (NIST `WebBook`).
+    /// A real gas of `components` with their mole fractions, such as natural gas with hydrogen.
+    /// The fractions add up to 1 within 0.001, which validation checks, and are scaled to 1;
+    /// fractions of a component given twice add up.
+    ///
+    /// ```
+    /// use pipegrid::prelude::*;
+    /// use pipegrid::{Component, Fluid};
+    ///
+    /// let blend = Fluid::mixture(
+    ///     "natural gas with 20 % hydrogen",
+    ///     &[
+    ///         (Component::Methane, 0.76),
+    ///         (Component::Ethane, 0.03),
+    ///         (Component::Nitrogen, 0.01),
+    ///         (Component::Hydrogen, 0.20),
+    ///     ],
+    /// );
+    /// let z = blend.compressibility(bar(70.0), celsius(10.0));
+    /// assert!((z - 0.919).abs() < 1e-3);
+    /// ```
+    ///
+    /// The dew point is not computed: only a pressure at which no gas can exist is an error.
     #[must_use]
-    pub fn methane() -> Fluid {
-        Fluid::gas(
-            "methane",
-            Gas {
-                molar_mass: 16.0428e-3,
-                viscosity: 1.0750e-5,
-                // ln(10.750/10.5863) / ln(288.15/283.15): NIST at 15 °C and 10 °C, 1 bar.
-                exponent: 0.8767,
-                compressibility: Compressibility::Virial {
-                    critical_temperature: 190.564,
-                    critical_pressure: 45.992e5,
-                    acentric_factor: 0.011_42,
-                },
-            },
-        )
+    pub fn mixture(name: &str, components: &[(Component, f64)]) -> Fluid {
+        let mut x: Fractions = [0.0; 18];
+        for &(c, fraction) in components {
+            if let Some(v) = x.get_mut(c as usize) {
+                *v += fraction;
+            }
+        }
+        Fluid::gas(name, Gas::Mixture(x))
     }
 
-    /// Hydrogen (M = 2.01588 g/mol) as a real gas with the effective critical constants of
-    /// Gunn, Chueh & Prausnitz (1966); viscosity 8.6927 µPa·s at 15 °C, `n` = 0.692 (NIST
-    /// `WebBook`).
+    /// Pure methane.
+    #[must_use]
+    pub fn methane() -> Fluid {
+        Fluid::mixture("methane", &[(Component::Methane, 1.0)])
+    }
+
+    /// Pure hydrogen.
     #[must_use]
     pub fn hydrogen() -> Fluid {
-        Fluid::gas(
-            "hydrogen",
-            Gas {
-                molar_mass: 2.01588e-3,
-                viscosity: 8.6927e-6,
-                // ln(8.6927/8.58804) / ln(288.15/283.15): NIST at 15 °C and 10 °C, 1 bar.
-                exponent: 0.6920,
-                compressibility: Compressibility::Hydrogen,
-            },
-        )
+        Fluid::mixture("hydrogen", &[(Component::Hydrogen, 1.0)])
     }
 
     /// An ideal gas (`Z = 1`) of molar mass `molar_mass` (kg/mol) and dynamic viscosity
     /// `viscosity` (Pa·s, at every temperature).
     #[must_use]
     pub fn ideal_gas(name: &str, molar_mass: f64, viscosity: f64) -> Fluid {
-        Fluid::gas(
-            name,
-            Gas { molar_mass, viscosity, exponent: 0.0, compressibility: Compressibility::Ideal },
-        )
-    }
-
-    /// A real gas of molar mass `molar_mass` (kg/mol) and dynamic viscosity `viscosity` (Pa·s,
-    /// at every temperature), whose compressibility follows from its critical temperature,
-    /// critical pressure (absolute) and acentric factor. For a natural gas, the
-    /// pseudo-critical constants of the mixture (Kay's rule: mole-fraction weighted means).
-    #[must_use]
-    pub fn real_gas(
-        name: &str,
-        molar_mass: f64,
-        viscosity: f64,
-        critical_temperature: Kelvin,
-        critical_pressure: Pascals,
-        acentric_factor: f64,
-    ) -> Fluid {
-        Fluid::gas(
-            name,
-            Gas {
-                molar_mass,
-                viscosity,
-                exponent: 0.0,
-                compressibility: Compressibility::Virial {
-                    critical_temperature: critical_temperature.0,
-                    critical_pressure: critical_pressure.0,
-                    acentric_factor,
-                },
-            },
-        )
+        Fluid::linear_gas(name, molar_mass, viscosity, 1.0, 0.0)
     }
 
     /// A gas whose compressibility factor is linear in the absolute pressure,
@@ -332,15 +319,7 @@ impl Fluid {
     /// STANET. Molar mass in kg/mol, viscosity in Pa·s.
     #[must_use]
     pub fn linear_gas(name: &str, molar_mass: f64, viscosity: f64, z0: f64, slope: f64) -> Fluid {
-        Fluid::gas(
-            name,
-            Gas {
-                molar_mass,
-                viscosity,
-                exponent: 0.0,
-                compressibility: Compressibility::Linear { z0, slope },
-            },
-        )
+        Fluid::gas(name, Gas::Linear { molar_mass, viscosity, z0, slope })
     }
 
     fn gas(name: &str, gas: Gas) -> Fluid {
@@ -364,25 +343,33 @@ impl Fluid {
     /// A gas's molar mass in kg/mol; `None` for a liquid.
     #[must_use]
     pub fn molar_mass(&self) -> Option<f64> {
-        self.gas_properties().map(|g| g.molar_mass)
+        self.gas_at(NORMAL.0).map(|g| g.molar_mass)
+    }
+
+    /// The gas at `t`, if this is one.
+    pub(crate) fn gas_at(&self, t: Kelvin) -> Option<GasAt> {
+        self.gas_properties().map(|g| g.at(t))
     }
 
     /// A gas's compressibility factor `Z` at absolute pressure `pressure` and temperature `t`;
-    /// 1 for an ideal gas, `NaN` for a liquid.
+    /// 1 for an ideal gas, `NaN` for a liquid and where a mixture has no gas state.
     #[must_use]
     pub fn compressibility(&self, pressure: Pascals, t: Kelvin) -> f64 {
-        self.gas_properties().map_or(f64::NAN, |g| match g.compressibility {
-            Compressibility::Linear { z0, slope } => z0 + slope * pressure.0,
-            _ => 1.0 + g.virial(t.0) * pressure.0 / (R * t.0),
-        })
+        self.gas_at(t).map_or(f64::NAN, |g| g.compressibility(pressure.0))
     }
 
     /// A gas's density in kg/m³ at absolute pressure `pressure` and temperature `t`, `p·M/(Z·R·T)`;
     /// `NaN` for a liquid.
     #[must_use]
     pub fn gas_density(&self, pressure: Pascals, t: Kelvin) -> f64 {
-        self.gas_properties()
-            .map_or(f64::NAN, |g| pressure.0 * g.molar_mass / (self.compressibility(pressure, t) * R * t.0))
+        self.gas_at(t).map_or(f64::NAN, |g| g.density(pressure.0, g.compressibility(pressure.0)))
+    }
+
+    /// A gas's dynamic viscosity in Pa·s at absolute pressure `pressure` and temperature `t`;
+    /// `NaN` for a liquid.
+    #[must_use]
+    pub fn gas_viscosity(&self, pressure: Pascals, t: Kelvin) -> f64 {
+        self.gas_at(t).map_or(f64::NAN, |g| g.viscosity(pressure.0, g.compressibility(pressure.0)))
     }
 
     /// A gas's density at normal conditions (0 °C, 1.01325 bar), kg/m³; `NaN` for a liquid.
@@ -391,14 +378,13 @@ impl Fluid {
         self.gas_density(NORMAL.1, NORMAL.0)
     }
 
-    /// The highest absolute pressure of a gas's compressibility model: 30 bar for the virial
-    /// equation, `None` for an ideal or linear gas (whose `Z` is checked to stay positive) or a
-    /// liquid.
+    /// The highest absolute pressure of a gas's compressibility model: 350 bar for a mixture,
+    /// `None` for an ideal or linear gas (whose `Z` is checked to stay positive) or a liquid.
     #[must_use]
     pub fn max_pressure(&self) -> Option<Pascals> {
-        match self.gas_properties()?.compressibility {
-            Compressibility::Ideal | Compressibility::Linear { .. } => None,
-            _ => Some(Pascals(VIRIAL_LIMIT)),
+        match self.gas_properties()? {
+            Gas::Linear { .. } => None,
+            Gas::Mixture(_) => Some(Pascals(crate::gerg::MAX_PRESSURE)),
         }
     }
 
@@ -441,7 +427,7 @@ impl Fluid {
         }
     }
 
-    /// Dynamic viscosity in Pa·s at `t`.
+    /// Dynamic viscosity in Pa·s at `t` (for a gas: at 1.01325 bar absolute).
     #[must_use]
     pub fn viscosity(&self, t: Kelvin) -> f64 {
         match &self.kind {
@@ -451,7 +437,7 @@ impl Fluid {
                 1.0 / (557.824_68 + 19.408_782 * t + 0.136_045_9 * t * t - 3.116_083_2e-4 * t * t * t)
             }
             Kind::Custom { viscosity, .. } => viscosity.at(t.0),
-            Kind::Gas(g) => g.viscosity * crate::math::pow(t.0 / T0, g.exponent),
+            Kind::Gas(_) => self.gas_viscosity(NORMAL.1, t),
         }
     }
 
@@ -589,21 +575,15 @@ mod tests {
 
     #[test]
     fn gases_follow_their_models() {
-        // NIST WebBook (Lemmon et al.), 15 °C and 16 bar: methane Z = 0.968923, hydrogen 1.009608.
         let t = celsius(15.0);
-        let z = Fluid::methane().compressibility(Pascals(16e5), t);
-        assert!((z - 0.968_923).abs() < 1e-3, "{z}");
-        let z = Fluid::hydrogen().compressibility(Pascals(16e5), t);
-        assert!((z - 1.009_608).abs() < 5e-3, "{z}");
-        // Normal density of methane, 0.7175 kg/m³ (ideal 0.7158, Z_n = 0.9976).
+        // Normal density of methane, 0.7175 kg/m³ (ISO 6976:2016, ideal 0.7158).
         let rho = Fluid::methane().normal_density();
-        assert!((rho - 0.7175).abs() < 2e-3, "{rho}");
+        assert!((rho - 0.7175).abs() < 1e-4, "{rho}");
         let ideal = Fluid::ideal_gas("x", 0.016, 1e-5);
         assert!((ideal.compressibility(Pascals(1e6), t) - 1.0).abs() < 1e-15);
         assert!((ideal.gas_density(Pascals(1e5), t) - 1e5 * 0.016 / (R * t.0)).abs() < 1e-12);
         assert!(Fluid::water().gas_density(Pascals(1e5), t).is_nan());
-        assert!((Fluid::methane().viscosity(t) - 1.075e-5).abs() < 1e-12);
-        assert_eq!(Fluid::hydrogen().max_pressure(), Some(Pascals(30e5)));
+        assert_eq!(Fluid::hydrogen().max_pressure(), Some(Pascals(350e5)));
         assert_eq!(ideal.max_pressure(), None);
     }
 

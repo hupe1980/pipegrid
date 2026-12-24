@@ -1,0 +1,280 @@
+composition,t_k,density_mol_per_l,z
+methane:1,253.15,0.05,0.996817443839
+methane:1,283.15,1,0.953663657067
+methane:1,323.15,12,0.954316409223
+methane:0.3 nitrogen:0.7,283.15,5,0.955525888843
+methane:0.3 carbon_dioxide:0.7,283.15,5,0.593496691621
+methane:0.3 ethane:0.7,283.15,5,0.464501333936
+methane:0.3 propane:0.7,283.15,5,0.076899007451
+methane:0.3 butane:0.7,283.15,5,3.001609836202
+methane:0.3 isobutane:0.7,283.15,5,1.505840441816
+methane:0.3 pentane:0.7,283.15,5,300.202137906629
+methane:0.3 isopentane:0.7,283.15,5,51.923734851396
+methane:0.3 hexane:0.7,283.15,5,470.727196200025
+methane:0.3 heptane:0.7,283.15,5,5.170595396127
+methane:0.3 octane:0.7,283.15,5,4.858558472038
+methane:0.3 hydrogen:0.7,283.15,5,1.041042332813
+methane:0.3 oxygen:0.7,283.15,5,0.912209931433
+methane:0.3 carbon_monoxide:0.7,283.15,5,0.944856812843
+methane:0.3 water:0.7,283.15,5,-270.235137567902
+methane:0.3 helium:0.7,283.15,5,1.032478076248
+methane:0.3 argon:0.7,283.15,5,0.908400491145
+nitrogen:1,253.15,0.05,0.999230329775
+nitrogen:1,283.15,1,0.993467934232
+nitrogen:1,323.15,12,1.250425948265
+nitrogen:0.3 carbon_dioxide:0.7,283.15,5,0.650167893181
+nitrogen:0.3 ethane:0.7,283.15,5,0.559074636026
+nitrogen:0.3 propane:0.7,283.15,5,0.225907574229
+nitrogen:0.3 butane:0.7,283.15,5,0.836296796385
+nitrogen:0.3 isobutane:0.7,283.15,5,0.240912911533
+nitrogen:0.3 pentane:0.7,283.15,5,87.685590137097
+nitrogen:0.3 isopentane:0.7,283.15,5,36.446510301811
+nitrogen:0.3 hexane:0.7,283.15,5,31.689251676382
+nitrogen:0.3 heptane:0.7,283.15,5,0.731813939629
+nitrogen:0.3 octane:0.7,283.15,5,3.184272522321
+nitrogen:0.3 hydrogen:0.7,283.15,5,1.070938356308
+nitrogen:0.3 oxygen:0.7,283.15,5,0.950643239302
+nitrogen:0.3 carbon_monoxide:0.7,283.15,5,0.990263936763
+nitrogen:0.3 water:0.7,283.15,5,-45.520022327104
+nitrogen:0.3 helium:0.7,283.15,5,1.078901670087
+nitrogen:0.3 argon:0.7,283.15,5,0.953220791857
+carbon_dioxide:1,253.15,0.05,0.991053531229
+carbon_dioxide:1,283.15,1,0.866591629961
+carbon_dioxide:1,323.15,12,0.349269388751
+carbon_dioxide:0.3 ethane:0.7,283.15,5,0.365846318305
+carbon_dioxide:0.3 propane:0.7,283.15,5,-0.902852391434
+carbon_dioxide:0.3 butane:0.7,283.15,5,36.347575812404
+carbon_dioxide:0.3 isobutane:0.7,283.15,5,9.996815941456
+carbon_dioxide:0.3 pentane:0.7,283.15,5,1369.180551850287
+carbon_dioxide:0.3 isopentane:0.7,283.15,5,662.312753245769
+carbon_dioxide:0.3 hexane:0.7,283.15,5,10867.339257943837
+carbon_dioxide:0.3 heptane:0.7,283.15,5,75.552156500120
+carbon_dioxide:0.3 octane:0.7,283.15,5,21.705680175442
+carbon_dioxide:0.3 hydrogen:0.7,283.15,5,0.986028641066
+carbon_dioxide:0.3 oxygen:0.7,283.15,5,0.843410607044
+carbon_dioxide:0.3 carbon_monoxide:0.7,283.15,5,0.878274218472
+carbon_dioxide:0.3 water:0.7,283.15,5,-7741.603594836337
+carbon_dioxide:0.3 helium:0.7,283.15,5,1.015687494228
+carbon_dioxide:0.3 argon:0.7,283.15,5,0.835057999753
+ethane:1,253.15,0.05,0.987060941274
+ethane:1,283.15,1,0.804888641653
+ethane:1,323.15,12,0.456424778207
+ethane:0.3 propane:0.7,283.15,5,-1.819665674629
+ethane:0.3 butane:0.7,283.15,5,125.154217633973
+ethane:0.3 isobutane:0.7,283.15,5,50.277030591818
+ethane:0.3 pentane:0.7,283.15,5,1255.812131733245
+ethane:0.3 isopentane:0.7,283.15,5,494.554917882992
+ethane:0.3 hexane:0.7,283.15,5,14.906851240820
+ethane:0.3 heptane:0.7,283.15,5,9.354596751757
+ethane:0.3 octane:0.7,283.15,5,5.251593898212
+ethane:0.3 hydrogen:0.7,283.15,5,0.974219059270
+ethane:0.3 oxygen:0.7,283.15,5,0.820470082419
+ethane:0.3 carbon_monoxide:0.7,283.15,5,0.838944551424
+ethane:0.3 water:0.7,283.15,5,-30756.048970113523
+ethane:0.3 helium:0.7,283.15,5,1.077059330979
+ethane:0.3 argon:0.7,283.15,5,0.825263402109
+propane:1,253.15,0.05,0.972322981970
+propane:1,283.15,1,0.564197733462
+propane:1,323.15,12,1.066091288064
+propane:0.3 butane:0.7,283.15,5,2.370500791210
+propane:0.3 isobutane:0.7,283.15,5,1.883890354786
+propane:0.3 pentane:0.7,283.15,5,13.015011324919
+propane:0.3 isopentane:0.7,283.15,5,10.964172668904
+propane:0.3 hexane:0.7,283.15,5,11.209465935165
+propane:0.3 heptane:0.7,283.15,5,6.117434844139
+propane:0.3 octane:0.7,283.15,5,0.939226520606
+propane:0.3 hydrogen:0.7,283.15,5,0.891917536420
+propane:0.3 oxygen:0.7,283.15,5,0.758975952269
+propane:0.3 carbon_monoxide:0.7,283.15,5,0.736926428772
+propane:0.3 water:0.7,283.15,5,-4.543677811241
+propane:0.3 helium:0.7,283.15,5,1.082607527773
+propane:0.3 argon:0.7,283.15,5,0.765518682592
+butane:1,253.15,0.05,0.947313947399
+butane:1,283.15,1,-0.071836006102
+butane:1,323.15,12,6.736392663761
+butane:0.3 isobutane:0.7,283.15,5,4.184868790127
+butane:0.3 pentane:0.7,283.15,5,19.459911344509
+butane:0.3 isopentane:0.7,283.15,5,17.649108519322
+butane:0.3 hexane:0.7,283.15,5,10.987054342409
+butane:0.3 heptane:0.7,283.15,5,4.616730778892
+butane:0.3 octane:0.7,283.15,5,-0.511128668198
+butane:0.3 hydrogen:0.7,283.15,5,0.814470494523
+butane:0.3 oxygen:0.7,283.15,5,0.698246293499
+butane:0.3 carbon_monoxide:0.7,283.15,5,0.680955048330
+butane:0.3 water:0.7,283.15,5,-8.007533076592
+butane:0.3 helium:0.7,283.15,5,1.087724713044
+butane:0.3 argon:0.7,283.15,5,0.583639029989
+isobutane:1,253.15,0.05,0.953621594667
+isobutane:1,283.15,1,0.077150325347
+isobutane:1,323.15,12,7.530656401748
+isobutane:0.3 pentane:0.7,283.15,5,17.621095812653
+isobutane:0.3 isopentane:0.7,283.15,5,15.676937676574
+isobutane:0.3 hexane:0.7,283.15,5,11.043170748622
+isobutane:0.3 heptane:0.7,283.15,5,3.859796787364
+isobutane:0.3 octane:0.7,283.15,5,-0.570661617990
+isobutane:0.3 hydrogen:0.7,283.15,5,0.921052647858
+isobutane:0.3 oxygen:0.7,283.15,5,0.711097314426
+isobutane:0.3 carbon_monoxide:0.7,283.15,5,0.701686262218
+isobutane:0.3 water:0.7,283.15,5,-72.541115432098
+isobutane:0.3 helium:0.7,283.15,5,1.091266216411
+isobutane:0.3 argon:0.7,283.15,5,0.719128547776
+pentane:1,253.15,0.05,0.907084465061
+pentane:1,283.15,1,-4.082076241965
+pentane:1,323.15,12,30.994714592235
+pentane:0.3 isopentane:0.7,283.15,5,25.217632786160
+pentane:0.3 hexane:0.7,283.15,5,13.300506279548
+pentane:0.3 heptane:0.7,283.15,5,3.175605694685
+pentane:0.3 octane:0.7,283.15,5,-2.236418319733
+pentane:0.3 hydrogen:0.7,283.15,5,0.864338744177
+pentane:0.3 oxygen:0.7,283.15,5,0.642056645054
+pentane:0.3 carbon_monoxide:0.7,283.15,5,0.602069800461
+pentane:0.3 water:0.7,283.15,5,-4.986363094121
+pentane:0.3 helium:0.7,283.15,5,1.095797208855
+pentane:0.3 argon:0.7,283.15,5,0.652163428672
+isopentane:1,253.15,0.05,0.917159949891
+isopentane:1,283.15,1,-3.142017066737
+isopentane:1,323.15,12,30.371342459285
+isopentane:0.3 hexane:0.7,283.15,5,13.625023721386
+isopentane:0.3 heptane:0.7,283.15,5,3.503857821593
+isopentane:0.3 octane:0.7,283.15,5,-1.364820594715
+isopentane:0.3 hydrogen:0.7,283.15,5,0.873411176298
+isopentane:0.3 oxygen:0.7,283.15,5,0.651864078553
+isopentane:0.3 carbon_monoxide:0.7,283.15,5,0.617092511724
+isopentane:0.3 water:0.7,283.15,5,-157.132170492976
+isopentane:0.3 helium:0.7,283.15,5,1.096171828806
+isopentane:0.3 argon:0.7,283.15,5,0.661671278056
+hexane:1,253.15,0.05,0.843557148280
+hexane:1,283.15,1,-5.549013198708
+hexane:1,323.15,12,104.549859110454
+hexane:0.3 heptane:0.7,283.15,5,-0.585442210165
+hexane:0.3 octane:0.7,283.15,5,-3.047790142243
+hexane:0.3 hydrogen:0.7,283.15,5,0.617300331359
+hexane:0.3 oxygen:0.7,283.15,5,0.588656239050
+hexane:0.3 carbon_monoxide:0.7,283.15,5,0.524505203902
+hexane:0.3 water:0.7,283.15,5,-5.555978040396
+hexane:0.3 helium:0.7,283.15,5,1.103635666661
+hexane:0.3 argon:0.7,283.15,5,0.600567284139
+heptane:1,253.15,0.05,0.754763339727
+heptane:1,283.15,1,-16.016872454950
+heptane:1,323.15,12,317.156747220545
+heptane:0.3 octane:0.7,283.15,5,-3.809939051361
+heptane:0.3 hydrogen:0.7,283.15,5,0.536992364034
+heptane:0.3 oxygen:0.7,283.15,5,0.537000873528
+heptane:0.3 carbon_monoxide:0.7,283.15,5,0.449681919254
+heptane:0.3 water:0.7,283.15,5,-68.060384553134
+heptane:0.3 helium:0.7,283.15,5,1.112441471161
+heptane:0.3 argon:0.7,283.15,5,0.550638157484
+octane:1,253.15,0.05,0.622987516335
+octane:1,283.15,1,-53.246974114112
+octane:1,323.15,12,835.322112898831
+octane:0.3 hydrogen:0.7,283.15,5,0.741236068778
+octane:0.3 oxygen:0.7,283.15,5,0.491003580791
+octane:0.3 carbon_monoxide:0.7,283.15,5,0.381269643215
+octane:0.3 water:0.7,283.15,5,-11.800197592693
+octane:0.3 helium:0.7,283.15,5,1.125582884070
+octane:0.3 argon:0.7,283.15,5,0.506349812619
+hydrogen:1,253.15,0.05,1.000658406335
+hydrogen:1,283.15,1,1.014367940866
+hydrogen:1,323.15,12,1.235144795058
+hydrogen:0.3 oxygen:0.7,283.15,5,1.007768128499
+hydrogen:0.3 carbon_monoxide:0.7,283.15,5,1.025728670169
+hydrogen:0.3 water:0.7,283.15,5,0.212828609183
+hydrogen:0.3 helium:0.7,283.15,5,1.071439737557
+hydrogen:0.3 argon:0.7,283.15,5,1.008294050350
+oxygen:1,253.15,0.05,0.998597436523
+oxygen:1,283.15,1,0.981445541922
+oxygen:1,323.15,12,1.031264136523
+oxygen:0.3 carbon_monoxide:0.7,283.15,5,0.966927788700
+oxygen:0.3 water:0.7,283.15,5,-1.314613112487
+oxygen:0.3 helium:0.7,283.15,5,1.071862650280
+oxygen:0.3 argon:0.7,283.15,5,0.935443256242
+carbon_monoxide:1,253.15,0.05,0.998962046294
+carbon_monoxide:1,283.15,1,0.989702597881
+carbon_monoxide:1,323.15,12,1.235009831854
+carbon_monoxide:0.3 water:0.7,283.15,5,-1.333136268852
+carbon_monoxide:0.3 helium:0.7,283.15,5,1.082683262878
+carbon_monoxide:0.3 argon:0.7,283.15,5,0.952871200529
+water:1,253.15,0.05,0.858755175127
+water:1,283.15,1,-0.676244464572
+water:1,323.15,12,-2.089789058663
+water:0.3 helium:0.7,283.15,5,0.996089056969
+water:0.3 argon:0.7,283.15,5,0.655030447596
+helium:1,253.15,0.05,1.000609061994
+helium:1,283.15,1,1.012139033473
+helium:1,323.15,12,1.154313040026
+helium:0.3 argon:0.7,283.15,5,1.027366589014
+argon:1,253.15,0.05,0.998647495067
+argon:1,283.15,1,0.982142795000
+argon:1,323.15,12,1.037104317071
+methane:0.965 nitrogen:0.003 carbon_dioxide:0.006 ethane:0.018 propane:0.0045 butane:0.001 isobutane:0.001 pentane:0.0003 isopentane:0.0005 hexane:0.0007,253.15,0.05,0.996569286064
+methane:0.965 nitrogen:0.003 carbon_dioxide:0.006 ethane:0.018 propane:0.0045 butane:0.001 isobutane:0.001 pentane:0.0003 isopentane:0.0005 hexane:0.0007,253.15,1,0.934399355851
+methane:0.965 nitrogen:0.003 carbon_dioxide:0.006 ethane:0.018 propane:0.0045 butane:0.001 isobutane:0.001 pentane:0.0003 isopentane:0.0005 hexane:0.0007,253.15,4,0.775744477502
+methane:0.965 nitrogen:0.003 carbon_dioxide:0.006 ethane:0.018 propane:0.0045 butane:0.001 isobutane:0.001 pentane:0.0003 isopentane:0.0005 hexane:0.0007,253.15,9,0.638078249485
+methane:0.965 nitrogen:0.003 carbon_dioxide:0.006 ethane:0.018 propane:0.0045 butane:0.001 isobutane:0.001 pentane:0.0003 isopentane:0.0005 hexane:0.0007,283.15,0.05,0.997360582520
+methane:0.965 nitrogen:0.003 carbon_dioxide:0.006 ethane:0.018 propane:0.0045 butane:0.001 isobutane:0.001 pentane:0.0003 isopentane:0.0005 hexane:0.0007,283.15,1,0.949816685088
+methane:0.965 nitrogen:0.003 carbon_dioxide:0.006 ethane:0.018 propane:0.0045 butane:0.001 isobutane:0.001 pentane:0.0003 isopentane:0.0005 hexane:0.0007,283.15,4,0.832378434164
+methane:0.965 nitrogen:0.003 carbon_dioxide:0.006 ethane:0.018 propane:0.0045 butane:0.001 isobutane:0.001 pentane:0.0003 isopentane:0.0005 hexane:0.0007,283.15,9,0.751411680512
+methane:0.965 nitrogen:0.003 carbon_dioxide:0.006 ethane:0.018 propane:0.0045 butane:0.001 isobutane:0.001 pentane:0.0003 isopentane:0.0005 hexane:0.0007,323.15,0.05,0.998141513305
+methane:0.965 nitrogen:0.003 carbon_dioxide:0.006 ethane:0.018 propane:0.0045 butane:0.001 isobutane:0.001 pentane:0.0003 isopentane:0.0005 hexane:0.0007,323.15,1,0.965051774329
+methane:0.965 nitrogen:0.003 carbon_dioxide:0.006 ethane:0.018 propane:0.0045 butane:0.001 isobutane:0.001 pentane:0.0003 isopentane:0.0005 hexane:0.0007,323.15,4,0.889000591449
+methane:0.965 nitrogen:0.003 carbon_dioxide:0.006 ethane:0.018 propane:0.0045 butane:0.001 isobutane:0.001 pentane:0.0003 isopentane:0.0005 hexane:0.0007,323.15,9,0.868347342539
+methane:0.859 nitrogen:0.01 carbon_dioxide:0.015 ethane:0.085 propane:0.023 butane:0.0035 isobutane:0.0035 pentane:0.0005 isopentane:0.0005,253.15,0.05,0.995780694878
+methane:0.859 nitrogen:0.01 carbon_dioxide:0.015 ethane:0.085 propane:0.023 butane:0.0035 isobutane:0.0035 pentane:0.0005 isopentane:0.0005,253.15,1,0.919140498414
+methane:0.859 nitrogen:0.01 carbon_dioxide:0.015 ethane:0.085 propane:0.023 butane:0.0035 isobutane:0.0035 pentane:0.0005 isopentane:0.0005,253.15,4,0.725043451352
+methane:0.859 nitrogen:0.01 carbon_dioxide:0.015 ethane:0.085 propane:0.023 butane:0.0035 isobutane:0.0035 pentane:0.0005 isopentane:0.0005,253.15,9,0.559174955985
+methane:0.859 nitrogen:0.01 carbon_dioxide:0.015 ethane:0.085 propane:0.023 butane:0.0035 isobutane:0.0035 pentane:0.0005 isopentane:0.0005,283.15,0.05,0.996723658413
+methane:0.859 nitrogen:0.01 carbon_dioxide:0.015 ethane:0.085 propane:0.023 butane:0.0035 isobutane:0.0035 pentane:0.0005 isopentane:0.0005,283.15,1,0.937576774965
+methane:0.859 nitrogen:0.01 carbon_dioxide:0.015 ethane:0.085 propane:0.023 butane:0.0035 isobutane:0.0035 pentane:0.0005 isopentane:0.0005,283.15,4,0.791533248186
+methane:0.859 nitrogen:0.01 carbon_dioxide:0.015 ethane:0.085 propane:0.023 butane:0.0035 isobutane:0.0035 pentane:0.0005 isopentane:0.0005,283.15,9,0.686766919741
+methane:0.859 nitrogen:0.01 carbon_dioxide:0.015 ethane:0.085 propane:0.023 butane:0.0035 isobutane:0.0035 pentane:0.0005 isopentane:0.0005,323.15,0.05,0.997647918194
+methane:0.859 nitrogen:0.01 carbon_dioxide:0.015 ethane:0.085 propane:0.023 butane:0.0035 isobutane:0.0035 pentane:0.0005 isopentane:0.0005,323.15,1,0.955610692676
+methane:0.859 nitrogen:0.01 carbon_dioxide:0.015 ethane:0.085 propane:0.023 butane:0.0035 isobutane:0.0035 pentane:0.0005 isopentane:0.0005,323.15,4,0.857465520404
+methane:0.859 nitrogen:0.01 carbon_dioxide:0.015 ethane:0.085 propane:0.023 butane:0.0035 isobutane:0.0035 pentane:0.0005 isopentane:0.0005,323.15,9,0.819401330573
+methane:0.813 nitrogen:0.143 carbon_dioxide:0.01 ethane:0.028 propane:0.004 butane:0.001 isobutane:0.001,253.15,0.05,0.996973933997
+methane:0.813 nitrogen:0.143 carbon_dioxide:0.01 ethane:0.028 propane:0.004 butane:0.001 isobutane:0.001,253.15,1,0.942097982130
+methane:0.813 nitrogen:0.143 carbon_dioxide:0.01 ethane:0.028 propane:0.004 butane:0.001 isobutane:0.001,253.15,4,0.803763773030
+methane:0.813 nitrogen:0.143 carbon_dioxide:0.01 ethane:0.028 propane:0.004 butane:0.001 isobutane:0.001,253.15,9,0.692966496447
+methane:0.813 nitrogen:0.143 carbon_dioxide:0.01 ethane:0.028 propane:0.004 butane:0.001 isobutane:0.001,283.15,0.05,0.997704421250
+methane:0.813 nitrogen:0.143 carbon_dioxide:0.01 ethane:0.028 propane:0.004 butane:0.001 isobutane:0.001,283.15,1,0.956387549271
+methane:0.813 nitrogen:0.143 carbon_dioxide:0.01 ethane:0.028 propane:0.004 butane:0.001 isobutane:0.001,283.15,4,0.856463776522
+methane:0.813 nitrogen:0.143 carbon_dioxide:0.01 ethane:0.028 propane:0.004 butane:0.001 isobutane:0.001,283.15,9,0.799588217337
+methane:0.813 nitrogen:0.143 carbon_dioxide:0.01 ethane:0.028 propane:0.004 butane:0.001 isobutane:0.001,323.15,0.05,0.998425795502
+methane:0.813 nitrogen:0.143 carbon_dioxide:0.01 ethane:0.028 propane:0.004 butane:0.001 isobutane:0.001,323.15,1,0.970528897214
+methane:0.813 nitrogen:0.143 carbon_dioxide:0.01 ethane:0.028 propane:0.004 butane:0.001 isobutane:0.001,323.15,4,0.909228803224
+methane:0.813 nitrogen:0.143 carbon_dioxide:0.01 ethane:0.028 propane:0.004 butane:0.001 isobutane:0.001,323.15,9,0.909280629470
+methane:0.76 nitrogen:0.01 ethane:0.03 hydrogen:0.2,253.15,0.05,0.997901107745
+methane:0.76 nitrogen:0.01 ethane:0.03 hydrogen:0.2,253.15,1,0.960006532284
+methane:0.76 nitrogen:0.01 ethane:0.03 hydrogen:0.2,253.15,4,0.865788354741
+methane:0.76 nitrogen:0.01 ethane:0.03 hydrogen:0.2,253.15,9,0.799616866296
+methane:0.76 nitrogen:0.01 ethane:0.03 hydrogen:0.2,283.15,0.05,0.998452032110
+methane:0.76 nitrogen:0.01 ethane:0.03 hydrogen:0.2,283.15,1,0.970795439591
+methane:0.76 nitrogen:0.01 ethane:0.03 hydrogen:0.2,283.15,4,0.906260345537
+methane:0.76 nitrogen:0.01 ethane:0.03 hydrogen:0.2,283.15,9,0.883177717752
+methane:0.76 nitrogen:0.01 ethane:0.03 hydrogen:0.2,323.15,0.05,0.999000894602
+methane:0.76 nitrogen:0.01 ethane:0.03 hydrogen:0.2,323.15,1,0.981570446400
+methane:0.76 nitrogen:0.01 ethane:0.03 hydrogen:0.2,323.15,4,0.947047255329
+methane:0.76 nitrogen:0.01 ethane:0.03 hydrogen:0.2,323.15,9,0.968589956204
+methane:0.49 ethane:0.01 hydrogen:0.5,253.15,0.05,0.999375779512
+methane:0.49 ethane:0.01 hydrogen:0.5,253.15,1,0.988588500993
+methane:0.49 ethane:0.01 hydrogen:0.5,253.15,4,0.968477135561
+methane:0.49 ethane:0.01 hydrogen:0.5,253.15,9,0.987332002857
+methane:0.49 ethane:0.01 hydrogen:0.5,283.15,0.05,0.999664802315
+methane:0.49 ethane:0.01 hydrogen:0.5,283.15,1,0.994295004093
+methane:0.49 ethane:0.01 hydrogen:0.5,283.15,4,0.990380705901
+methane:0.49 ethane:0.01 hydrogen:0.5,283.15,9,1.033347048285
+methane:0.49 ethane:0.01 hydrogen:0.5,323.15,0.05,0.999955648593
+methane:0.49 ethane:0.01 hydrogen:0.5,323.15,1,1.000046206376
+methane:0.49 ethane:0.01 hydrogen:0.5,323.15,4,1.012534036097
+methane:0.49 ethane:0.01 hydrogen:0.5,323.15,9,1.079894680855
+carbon_dioxide:0.02 hydrogen:0.97 oxygen:0.005 water:0.005,253.15,0.05,1.000589216134
+carbon_dioxide:0.02 hydrogen:0.97 oxygen:0.005 water:0.005,253.15,1,1.012198879532
+carbon_dioxide:0.02 hydrogen:0.97 oxygen:0.005 water:0.005,253.15,4,1.054137178657
+carbon_dioxide:0.02 hydrogen:0.97 oxygen:0.005 water:0.005,253.15,9,1.143636336389
+carbon_dioxide:0.02 hydrogen:0.97 oxygen:0.005 water:0.005,283.15,0.05,1.000646097109
+carbon_dioxide:0.02 hydrogen:0.97 oxygen:0.005 water:0.005,283.15,1,1.013322347374
+carbon_dioxide:0.02 hydrogen:0.97 oxygen:0.005 water:0.005,283.15,4,1.058451296579
+carbon_dioxide:0.02 hydrogen:0.97 oxygen:0.005 water:0.005,283.15,9,1.152552803096
+carbon_dioxide:0.02 hydrogen:0.97 oxygen:0.005 water:0.005,323.15,0.05,1.000701427975
+carbon_dioxide:0.02 hydrogen:0.97 oxygen:0.005 water:0.005,323.15,1,1.014413283715
+carbon_dioxide:0.02 hydrogen:0.97 oxygen:0.005 water:0.005,323.15,4,1.062614307536
+carbon_dioxide:0.02 hydrogen:0.97 oxygen:0.005 water:0.005,323.15,9,1.161019383561

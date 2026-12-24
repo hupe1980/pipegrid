@@ -1,6 +1,6 @@
 base_url = "https://hupe1980.github.io/pipegrid"
 title = "pipegrid"
-description = "Check district heating schedules, find minimum supply temperatures and calculate gas pressure drops with a steady-state solver for Rust and Python."
+description = "Simulate district heating and gas networks in Rust and Python: pressures, flows, temperatures, transport delays, calibration from sensors and hydrogen blends."
 default_language = "en"
 author = "hupe1980"
 
@@ -25,7 +25,7 @@ dark_theme = "ayu-dark"
 [extra]
 repository = "https://github.com/hupe1980/pipegrid"
 crate_name = "pipegrid"
-version = "0.8.0"
+version = "0.9.0"
 crates_io = "https://crates.io/crates/pipegrid"
 docs_rs = "https://docs.rs/pipegrid"
 license = "MIT OR Apache-2.0"

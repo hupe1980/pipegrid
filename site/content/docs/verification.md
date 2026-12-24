@@ -1,6 +1,6 @@
 +++
 title = "Verification and benchmarks"
-description = "Compare pipegrid with analytic solutions, pandapipes, OpenModelica, STANET and DESTEST."
+description = "How pipegrid compares with analytic solutions, pandapipes, OpenModelica, STANET, DESTEST, NIST and GERG-2008, with timings."
 weight = 40
 +++
 
@@ -49,11 +49,41 @@ the headers disagree about endpoints.
 The spread includes differences in model assumptions. Agreement between simulations
 cannot establish accuracy against field measurements.
 
-## Compressibility
+## Transport delays
 
-The compressibility factor of methane and hydrogen against the NIST reference equations
-(Lemmon, McLinden & Friend, NIST Chemistry WebBook) at 42 points, 1 to 31 bar at 0, 15 and
-30 °C: methane within 0.094 %, hydrogen within 0.37 %.
+| Reference | Quantity | Largest deviation | Mean |
+|---|---|---:|---:|
+| Analytic: a front in a pipe with heat loss | arrival and temperature | rounding | |
+| pandapipes' transient solver, branched network with a plant | junction temperatures, extrapolated to fine resolution | 0.17 K | 0.007 K |
+| DESTEST Network_1, one week with 16 varying loads | supply, return and building temperatures | 0.59 K | 0.05 K |
+
+pandapipes divides pipes into sections, so its fronts spread. The test refines its sections
+and time step three times: the largest difference from pipegrid falls from 0.72 to 0.50 to
+0.34 K and extrapolates to 0.17 K. The suite allows 0.23 K, twice the estimated error of the
+reference. The DESTEST comparison (`just destest-dynamic`) uses the published plug-flow
+submission.
+
+## Calibration
+
+A test hides three errors in an invented town (heat loss × 1.45, roughness × 3, one
+demand × 0.8), adds noise to four sensors and fits the factors: 1.449 ± 0.004, 3.01 ± 0.03
+and 0.800 ± 0.002. On a colder week kept back from the fit, the delayed model predicts the
+plant's return within a mean of 0.19 K. A steady model calibrated on the same readings is off
+by 4.7 K. This checks the method; it says nothing about a real network's sensors.
+
+## Gas properties
+
+| Quantity | Reference | States | Largest deviation |
+|---|---|---:|---:|
+| Z, 18 components, all 153 pairs, 6 distributed gases | aga8 0.6, an independent GERG-2008 | 279 | 10⁻¹⁰ |
+| Density of methane | NIST, 1–251 bar, 0–30 °C | 84 | 0.03 % |
+| Density of hydrogen | NIST, 1–251 bar, 0–30 °C | 84 | 0.02 % |
+| Viscosity of methane | NIST to 101 / 251 bar | 84 | 2.0 / 5.8 % |
+| Viscosity of hydrogen | NIST to 101 / 251 bar | 84 | 1.4 / 3.4 % |
+
+NIST stands for the reference equations in the NIST Chemistry WebBook (Lemmon, McLinden &
+Friend). The aga8 crate is first checked against the value NIST publishes with its own
+program.
 
 ## pandapipes and reference values
 
@@ -107,6 +137,8 @@ Run `just speed` and `just speed-pandapipes` to compare on your hardware.
 | Water | 2,559 | 3 ms | 19 ms |
 | Heat | 488 | 0.8 ms | 19 ms |
 | Gas | 2,559 | 4 ms | 16 ms |
+| Gas, six-component GERG-2008 mixture | 2,559 | 6 ms | |
+| Heat, a year of hours with transport delays | 488 | 7 s | |
 
 The Rust benchmark averages ten solves after warm-up. The Python comparison uses
 the median of seven `pipeflow` calls. The annual tests cover 35,040 heat scenarios
@@ -115,7 +147,7 @@ answer. A separate variable-demand case checks service margins against full tabl
 
 ## Cross-platform reproducibility
 
-The crate builds for `wasm32-unknown-unknown` in CI. Digests of whole heat, gas and
-supply-temperature solves are pinned in `tests/portable.rs`, and CI checks them on Linux
+The crate builds for `wasm32-unknown-unknown` in CI. Digests of whole heat, gas, transport
+and supply-temperature solves are pinned in `tests/portable.rs`, and CI checks them on Linux
 (x86-64 and ARM64), macOS, Windows and WebAssembly (`wasm32-wasip1` under Node): every
 platform gives the same results, bit for bit.

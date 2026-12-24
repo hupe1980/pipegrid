@@ -1,5 +1,31 @@
 # Changelog
 
+## 0.9.0 (2026-12-24)
+
+### Breaking changes
+
+- `Fluid::real_gas` and the JSON fields `critical_temperature_k`, `critical_pressure_bar` and
+  `acentric_factor` are gone. Give the gas analysis: `Fluid::mixture` or
+  `{"composition": {"methane": 0.96, ...}}`.
+- Methane and hydrogen follow GERG-2008 instead of the virial equation, and their viscosity
+  rises with pressure. Results shift by up to 0.1 % (methane) and 0.4 % (hydrogen) in density.
+- Rust struct literals need `Pipe.wall_capacity`, `Consumer.max_flow`, `Summary.stored_heat`
+  and `Summary.unmet_heat`. `Error` has the variant `Interrupted`, `Stage` the variant
+  `Calibration`.
+- Batch summaries have two more columns, `stored_heat_kw` and `unmet_heat_kw`.
+
+### Added
+
+- Transport delays: `Batch::time_step`, Python `time_step_s` in `solve_batch` and
+  `check_service`. Plug flow with heat loss, pipe wall capacity (`wall_capacity_j_per_mk`) and
+  a consumer's valve limit (`max_mdot_kg_per_s`).
+- Calibration: `Network::calibrate` fits heat loss, roughness and demand to sensors with
+  standard errors. `Network::score` compares any schedule with readings.
+- Gas mixtures of 18 components up to 350 bar absolute, hydrogen included. A gas that would
+  condense is an error.
+- `just destest-dynamic` compares a week of DESTEST Network_1, `just oracle-gerg` rewrites the
+  gas reference data.
+
 ## 0.8.0 (2026-12-14)
 
 ### Added

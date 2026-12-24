@@ -6,6 +6,7 @@ __all__ = [
     "BatchSolution",
     "Error",
     "InfeasibleError",
+    "InterruptedSeriesError",
     "InvalidNetworkError",
     "LimitError",
     "Network",
@@ -67,6 +68,11 @@ class InfeasibleError(Error):
     element: dict[str, Any]
     fix: str
 
+class InterruptedSeriesError(Error):
+    """An earlier step of a series with a time step failed; `step` names it."""
+
+    step: int
+
 @final
 class Network:
     @staticmethod
@@ -92,6 +98,7 @@ class Network:
         max_output_bytes: int | None = None,
         threads: int | None = None,
         independent: bool = False,
+        time_step_s: float | None = None,
         max_scenarios: int | None = None,
         pressure_tolerance_pa: float | None = None,
         temperature_tolerance_k: float | None = None,
@@ -104,6 +111,7 @@ class Network:
         profiles: list[tuple[str, str, list[int] | None, bool, bytes]],
         threads: int | None = None,
         independent: bool = False,
+        time_step_s: float | None = None,
         max_scenarios: int | None = None,
         pressure_tolerance_pa: float | None = None,
         temperature_tolerance_k: float | None = None,
@@ -118,6 +126,39 @@ class Network:
         columns: list[tuple[str, str]] | None = None,
         max_scenarios: int | None = None,
     ) -> int: ...
+    def score(
+        self,
+        scenarios: int,
+        profiles: list[tuple[str, str, list[int] | None, bool, bytes]],
+        sensors: list[tuple[str, str, int, bytes, float]],
+        threads: int | None = None,
+        time_step_s: float | None = None,
+        max_scenarios: int | None = None,
+        pressure_tolerance_pa: float | None = None,
+        temperature_tolerance_k: float | None = None,
+        max_iterations: int | None = None,
+        max_coupling_iterations: int | None = None,
+    ) -> list[tuple[int, float, float, float, int, float]]: ...
+    def calibrate(
+        self,
+        scenarios: int,
+        profiles: list[tuple[str, str, list[int] | None, bool, bytes]],
+        sensors: list[tuple[str, str, int, bytes, float]],
+        groups: list[tuple[str, str, list[int]]],
+        threads: int | None = None,
+        time_step_s: float | None = None,
+        max_scenarios: int | None = None,
+        pressure_tolerance_pa: float | None = None,
+        temperature_tolerance_k: float | None = None,
+        max_iterations: int | None = None,
+        max_coupling_iterations: int | None = None,
+    ) -> tuple[
+        Network,
+        list[tuple[float, float]],
+        list[tuple[int, float, float, float, int, float]],
+        float,
+        int,
+    ]: ...
     def lowest_supply(
         self,
         scenarios: int,

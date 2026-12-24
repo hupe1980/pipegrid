@@ -106,6 +106,12 @@ unit!(
     "W/(m·K)"
 );
 
+unit!(
+    /// Heat capacity per metre of pipe, in J/(m·K).
+    JoulesPerMetreKelvin,
+    "J/(m·K)"
+);
+
 /// 0 °C in kelvin.
 pub(crate) const ZERO_CELSIUS: f64 = 273.15;
 /// Pascals per bar.
@@ -201,6 +207,12 @@ pub const fn mw(value: f64) -> Watts {
 #[must_use]
 pub const fn w_per_mk(value: f64) -> WattsPerMetreKelvin {
     WattsPerMetreKelvin(value)
+}
+
+/// Heat capacity per metre of pipe in J/(m·K).
+#[must_use]
+pub const fn j_per_mk(value: f64) -> JoulesPerMetreKelvin {
+    JoulesPerMetreKelvin(value)
 }
 
 impl Pascals {
