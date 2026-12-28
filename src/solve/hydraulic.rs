@@ -75,6 +75,29 @@ pub(crate) struct Edge {
     /// Elevation term `ρ·g·(z_to − z_from)` in Pa.
     pub c: f64,
     pub law: Law,
+    pub column: Option<Column>,
+}
+
+impl Edge {
+    /// `R(q)` and `dR/dq`, with the column's part.
+    fn eval(&self, q: f64) -> (f64, f64) {
+        let (r, slope) = self.law.eval(q);
+        match self.column {
+            Some(Column { half, band }) if q.abs() < band => (r + half * q / band, slope + half / band),
+            Some(Column { half, .. }) => (r + half.copysign(q), slope),
+            None => (r, slope),
+        }
+    }
+}
+
+/// The part of the elevation term that depends on the flow direction, where a pipe up or down a
+/// hill lies between two gases and holds the one that enters: `±half` (> 0), in between while
+/// the pipe almost stands still, below a flow of `band`. It increases with the flow, so the
+/// solution stays the minimum of a convex content.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Column {
+    pub half: f64,
+    pub band: f64,
 }
 
 /// The fixed structure of a hydraulic system.
@@ -94,7 +117,7 @@ pub(crate) struct System {
     /// Cluster → root junction.
     root: Vec<usize>,
     /// Branch → no resistance.
-    ideal: Vec<bool>,
+    pub(crate) ideal: Vec<bool>,
     /// Ideal branches of the spanning trees, breadth first: (branch, the end farther from the root).
     tree: Vec<(usize, usize)>,
     pattern: Pattern,
@@ -313,7 +336,7 @@ pub(crate) fn solve(
         // zero flow have dR/dq = 0).
         let mut f_max: f64 = 0.0;
         for (b, e) in edges.iter().enumerate().filter(|(b, _)| live(*b)) {
-            let (rb, fb) = e.law.eval(get(q, b));
+            let (rb, fb) = e.eval(get(q, b));
             let dp = get(&pc, cl(e.from)) - get(&pc, cl(e.to));
             set(&mut r, b, rb + get(&k, b) - dp);
             set(&mut f, b, fb);
@@ -451,7 +474,7 @@ fn line_search(edges: &[Edge], q: &[f64], d: &[f64], k: &[f64], fixed_term: &[f6
             .filter(|(b, _)| !ideal.get(*b).copied().unwrap_or(true))
             .map(|(b, e)| {
                 let db = get(d, b);
-                (e.law.eval(get(q, b) + alpha * db).0 + get(k, b) - get(fixed_term, b)) * db
+                (e.eval(get(q, b) + alpha * db).0 + get(k, b) - get(fixed_term, b)) * db
             })
             .sum()
     };

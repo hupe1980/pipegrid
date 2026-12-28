@@ -85,7 +85,7 @@ def run(refine: int) -> np.ndarray:
         supply, b, c = inputs(row)
         net.circ_pump_pressure["t_flow_k"] = supply
         if step > 0:
-            # pandapipes 0.18.0 reads the pump's temperature at the first transient step only.
+            # pandapipes (0.19.0 included) reads the pump's temperature at the first transient step only.
             pump, _ = net._lookups["branch_from_to"]["circ_pump_pressure"]
             net._pit["branch"][pump, IdxBranch.TOUTINIT] = supply
         net.heat_consumer.controlled_mdot_kg_per_s = [b, c]

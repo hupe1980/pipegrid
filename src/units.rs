@@ -107,6 +107,11 @@ unit!(
 );
 
 unit!(
+    /// Calorific value of a gas per normal cubic metre, in J/m³.
+    JoulesPerCubicMetre,
+    "J/m³"
+);
+unit!(
     /// Heat capacity per metre of pipe, in J/(m·K).
     JoulesPerMetreKelvin,
     "J/(m·K)"
@@ -244,6 +249,14 @@ impl CubicMetresPerSecond {
     #[must_use]
     pub const fn m3_per_h(self) -> f64 {
         self.0 * 3600.0
+    }
+}
+
+impl JoulesPerCubicMetre {
+    /// The value in kilowatt-hours per cubic metre.
+    #[must_use]
+    pub const fn kwh_per_m3(self) -> f64 {
+        self.0 / 3.6e6
     }
 }
 

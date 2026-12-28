@@ -9,10 +9,7 @@
 //! that were kept back.
 #![deny(clippy::indexing_slicing)]
 
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError};
-
-use crate::batch::Batch;
+use crate::batch::{Batch, queue};
 use crate::error::{ElementRef, Error, Kind, NotConverged, Problem, Stage};
 use crate::math::{exp, ln};
 use crate::model::{ConsumerId, Network, PipeId};
@@ -29,6 +26,8 @@ const BOUND: f64 = 100.0;
 const MAX_ITERATIONS: u32 = 50;
 /// A group whose effect the other groups reproduce to this share (1 − R²) is not identifiable.
 const DISTINCT: f64 = 1e-4;
+/// The fit has converged when Newton's step is within this share of every standard error.
+const CLOSE: f64 = 1e-2;
 
 /// Readings of one numeric result column of one element, one per scenario or time step.
 #[derive(Clone, Debug, PartialEq)]
@@ -153,8 +152,12 @@ pub struct Factor {
     pub name: String,
     /// The factor.
     pub value: f64,
-    /// Its standard error. It covers the sensors' noise; where the model misses the readings
-    /// by more than that ([`Calibration::misfit`] above 1), it is widened by the misfit.
+    /// Its standard error. It covers the sensors' noise, and more where the misses are larger
+    /// than that or last: it is widened by [`Calibration::misfit`] times
+    /// √((1 + ρ)/(1 − ρ)), with ρ the correlation of successive residuals, when that is above 1
+    /// (Bayley, G.V. & Hammersley, J.M. (1946), Journal of the Royal Statistical Society,
+    /// Suppl. 8:184–197, the effective number of independent observations). An error every
+    /// reading shares, such as a wrong pipe length, shows in neither.
     pub std_error: f64,
 }
 
@@ -283,7 +286,7 @@ impl Network {
         let mut kinds: Vec<Kind> = sensors.iter().map(|s| s.kind).collect();
         kinds.sort_unstable_by_key(|k| *k as u8);
         kinds.dedup();
-        let (rows, _) = self.map_batch(batch, &fields, options, |_, solution| {
+        let (rows, _) = self.map_batch(batch, &fields, options, false, |_, solution| {
             let tables: Vec<_> = kinds.iter().map(|&k| (k, solution.table(k))).collect();
             let value = |s: &Sensor| {
                 let table = &tables.iter().find(|(k, _)| *k == s.kind)?.1;
@@ -388,6 +391,9 @@ impl Network {
         let mut x = vec![0.0; n];
         let mut r = residuals(&x)?;
         let mut damping = 1e-3;
+        let (mut moved, mut iterations) = (f64::NAN, MAX_ITERATIONS);
+        // Per group the largest squared effect on the readings seen on the way.
+        let mut effects = vec![0.0_f64; n];
         for iteration in 1..=MAX_ITERATIONS {
             let points: Vec<Vec<f64>> = (0..2 * n)
                 .map(|i| {
@@ -408,21 +414,21 @@ impl Network {
                 .collect();
             let normal: Vec<Vec<f64>> =
                 jacobian.iter().map(|a| jacobian.iter().map(|b| dot(a, b)).collect()).collect();
+            for (i, (most, row)) in effects.iter_mut().zip(&normal).enumerate() {
+                *most = row.get(i).map_or(*most, |v| most.max(*v));
+            }
             let gradient: Vec<f64> = jacobian.iter().map(|a| dot(a, &r)).collect();
             let cost = dot(&r, &r);
             let misfit = (cost / (count - n) as f64).sqrt();
-            let errors = match standard_errors(&normal) {
-                Ok(e) => e,
-                Err(i) => return Err(indistinct(groups, i)),
-            };
-            // Shorten the step until the fit improves; at the minimum it is short already.
-            let mut moved;
-            loop {
+            let lower = cholesky(&normal, DISTINCT).map_err(|i| indistinct(groups, &effects, i))?;
+            let errors = standard_errors(&lower);
+            // Newton's step in standard errors: how far the minimum still is.
+            let newton = cholesky_solve(&lower, &gradient);
+            moved = newton.iter().zip(&errors).fold(0.0_f64, |m, (s, e)| m.max((s / e).abs()));
+            // Shorten the step until the fit improves.
+            let mut stuck = false;
+            while moved > CLOSE && !stuck {
                 let step = damped_step(&normal, &gradient, damping);
-                moved = step.iter().zip(&errors).fold(0.0_f64, |m, (s, e)| m.max((s / e).abs()));
-                if moved.is_nan() || moved <= 1e-2 {
-                    break;
-                }
                 let trial: Vec<f64> =
                     x.iter().zip(&step).map(|(x, s)| x + s.clamp(-STRIDE, STRIDE)).collect();
                 // A trial network that cannot be solved is a step too far.
@@ -432,8 +438,9 @@ impl Network {
                         damping = (damping / 10.0).max(1e-9);
                         break;
                     }
+                    Err(Error::Cancelled) => return Err(Error::Cancelled),
                     _ if damping < 1e9 => damping *= 10.0,
-                    _ => break,
+                    _ => stuck = true,
                 }
             }
             if let Some(i) = x.iter().position(|v| v.abs() > ln(BOUND)) {
@@ -447,8 +454,19 @@ impl Network {
                     fix: "check the sensors' units, their positions and the network's inputs".into(),
                 });
             }
-            // Within a hundredth of the standard error.
-            if moved <= 1e-2 {
+            let converged = moved <= CLOSE;
+            let widened = (misfit * persistence(&r, sensors)).max(1.0);
+            if converged || stuck || iteration == MAX_ITERATIONS {
+                // Too weak an effect to know the factor to a factor of e.
+                if let Some(i) = errors.iter().position(|e| *e * widened >= 1.0) {
+                    return Err(indistinct(groups, &effects, i));
+                }
+            }
+            if stuck || moved.is_nan() {
+                iterations = iteration;
+                break;
+            }
+            if converged {
                 let (network, batch) = apply(&x);
                 let scores = scores(&network.predict(&batch, sensors, options)?, sensors);
                 let demand = groups
@@ -463,7 +481,7 @@ impl Network {
                     .map(|(g, (x, e))| Factor {
                         name: g.name.clone(),
                         value: exp(*x),
-                        std_error: exp(*x) * e * misfit.max(1.0),
+                        std_error: exp(*x) * e * widened,
                     })
                     .collect();
                 return Ok(Calibration { factors, network, demand, scores, misfit, iterations: iteration });
@@ -471,25 +489,45 @@ impl Network {
         }
         Err(Error::NotConverged(Box::new(NotConverged {
             stage: Stage::Calibration,
-            iterations: MAX_ITERATIONS,
-            residual: (dot(&r, &r) / (count - n) as f64).sqrt(),
-            tolerance: 1e-2,
+            iterations,
+            residual: moved,
+            tolerance: CLOSE,
             unit: "standard errors",
             worst: None,
         })))
     }
 }
 
-fn indistinct(groups: &[Group], i: usize) -> Error {
-    Error::Infeasible {
-        element: ElementRef::network(),
-        message: format!(
-            "the sensors cannot tell the factor of group \"{}\" from the others",
-            groups.get(i).map_or(String::new(), |g| crate::error::escape(&g.name))
-        ),
-        fix: "join it with another group, leave it out, or add a sensor or a period in which it matters"
-            .into(),
+/// Why the factor of group `i` cannot be fitted: its effect on the readings (its diagonal entry
+/// of the normal matrix) is too weak by itself, or a combination of the others'.
+fn indistinct(groups: &[Group], effects: &[f64], i: usize) -> Error {
+    let effect = effects.get(i).copied().unwrap_or(0.0);
+    let name = groups.get(i).map_or(String::new(), |g| crate::error::escape(&g.name));
+    let (message, fix) = if effect > 1.0 {
+        (
+            format!("the sensors cannot tell the factor of group \"{name}\" from the others"),
+            "join it with another group, leave it out, or add a sensor or a period in which it matters",
+        )
+    } else {
+        (
+            format!("the readings hardly depend on the factor of group \"{name}\""),
+            "leave it out, or add a sensor or a period in which it matters",
+        )
+    };
+    Error::Infeasible { element: ElementRef::network(), message, fix: fix.into() }
+}
+
+/// √((1 + ρ)/(1 − ρ)) for the correlation ρ ≥ 0 of successive weighted residuals of a sensor.
+fn persistence(residuals: &[f64], sensors: &[Sensor]) -> f64 {
+    let (mut rest, mut lagged, mut square) = (residuals, 0.0, 0.0);
+    for s in sensors {
+        let (own, next) = rest.split_at(s.readings.iter().filter(|r| !r.is_nan()).count().min(rest.len()));
+        lagged += own.iter().zip(own.iter().skip(1)).map(|(a, b)| a * b).sum::<f64>();
+        square += dot(own, own);
+        rest = next;
     }
+    let rho = if square > 0.0 { (lagged / square).clamp(0.0, 0.99) } else { 0.0 };
+    ((1.0 + rho) / (1.0 - rho)).sqrt()
 }
 
 /// Run `f` on every point. A series uses one thread, so points share the cores; otherwise the
@@ -499,29 +537,10 @@ fn parallel(
     batch: &Batch,
     f: &(impl Fn(&[f64]) -> Result<Vec<f64>, Error> + Sync),
 ) -> Result<Vec<Vec<f64>>, Error> {
-    let workers = if batch.time_step.is_some() { batch.workers().min(points.len()) } else { 1 };
-    if workers <= 1 {
-        return points.iter().map(|p| f(p)).collect();
-    }
-    let mut slots = Vec::new();
-    slots.resize_with(points.len(), || Mutex::new(None));
-    let next = AtomicUsize::new(0);
-    let work = || {
-        while let Some((p, slot)) = {
-            let i = next.fetch_add(1, Ordering::Relaxed);
-            points.get(i).zip(slots.get(i))
-        } {
-            let out = f(p);
-            *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(out);
-        }
-    };
-    std::thread::scope(|scope| {
-        for _ in 1..workers {
-            let _ = std::thread::Builder::new().spawn_scoped(scope, work);
-        }
-        work();
-    });
-    slots.into_iter().filter_map(|s| s.into_inner().unwrap_or_else(PoisonError::into_inner)).collect()
+    let threads = if batch.time_step.is_some() { batch.workers().min(points.len()) } else { 1 };
+    queue(points.len(), threads, |i| points.get(i).map_or_else(|| Ok(Vec::new()), |p| f(p)))
+        .into_iter()
+        .collect()
 }
 
 fn dot(a: &[f64], b: &[f64]) -> f64 {
@@ -600,15 +619,12 @@ fn cholesky_solve(l: &[Vec<f64>], b: &[f64]) -> Vec<f64> {
     x
 }
 
-/// The standard errors of the log factors, or a group that is not identifiable: its effect is
-/// a combination of the others', or it is too weak to know it to a factor of e.
-fn standard_errors(normal: &[Vec<f64>]) -> Result<Vec<f64>, usize> {
-    let l = cholesky(normal, DISTINCT)?;
-    (0..normal.len())
+/// The standard errors of the log factors: the roots of the diagonal of `(L·Lᵀ)⁻¹`.
+fn standard_errors(l: &[Vec<f64>]) -> Vec<f64> {
+    (0..l.len())
         .map(|i| {
-            let unit: Vec<f64> = (0..normal.len()).map(|j| if i == j { 1.0 } else { 0.0 }).collect();
-            let e = cholesky_solve(&l, &unit).get(i).copied().unwrap_or(f64::NAN).sqrt();
-            if e < 1.0 { Ok(e) } else { Err(i) }
+            let unit: Vec<f64> = (0..l.len()).map(|j| if i == j { 1.0 } else { 0.0 }).collect();
+            cholesky_solve(l, &unit).get(i).copied().unwrap_or(f64::NAN).sqrt()
         })
         .collect()
 }

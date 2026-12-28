@@ -4,7 +4,7 @@ version = "0"
 description = "Reference answers for pipegrid's tests from pandapipes (not published)"
 requires-python = ">=3.12,<3.14"
 dependencies = [
-    "pandapipes==0.18.0",
+    "pandapipes==0.19.0",
     "numpy>=2",
 ]
 

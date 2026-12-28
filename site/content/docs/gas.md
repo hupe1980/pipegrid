@@ -50,40 +50,66 @@ print(solution.pipes["vdot_norm_m3_per_h"])
 
 ## What does 20 % hydrogen do to a pipeline?
 
-Replace a fifth of the volume and compare at the same energy:
+Customers need energy, so give the sink its power. A blend carries less energy per cubic metre
+and has to flow faster:
 
 ```python
 import pipegrid
 
 
-def pipeline(composition, energy_mw=3000):
-    # Lower heating values, MJ/kg, and molar masses, g/mol.
-    heating = {"methane": 50.0, "ethane": 47.5, "nitrogen": 0.0, "hydrogen": 120.0}
-    molar = {"methane": 16.04, "ethane": 30.07, "nitrogen": 28.01, "hydrogen": 2.016}
-    mass = sum(x * molar[c] for c, x in composition.items())
-    mj_per_kg = sum(x * molar[c] * heating[c] for c, x in composition.items()) / mass
+def pipeline(composition):
     net = pipegrid.Network(fluid={"composition": composition}, ambient_c=10)
     a, b = net.junctions(2)
     net.feed(a, pressure_bar=70)
     net.pipe(a, b, length_m=50_000, inner_diameter_mm=600)
-    net.sink(b, mdot_kg_per_s=energy_mw / mj_per_kg)
+    net.sink(b, power_kw=3_300_000)
     pipes = net.solve().pipes
     return round(float(pipes["dp_bar"][0]), 2), round(float(pipes["v_m_per_s"][0]), 2)
 
 
-print(pipeline({"methane": 0.96, "ethane": 0.03, "nitrogen": 0.01}))  # (4.6, 3.82)
-print(pipeline({"methane": 0.768, "ethane": 0.024, "nitrogen": 0.008, "hydrogen": 0.2}))  # (5.58, 4.83)
+print(pipeline({"methane": 0.96, "ethane": 0.03, "nitrogen": 0.01}))  # (4.52, 3.79)
+print(pipeline({"methane": 0.768, "ethane": 0.024, "nitrogen": 0.008, "hydrogen": 0.2}))  # (5.43, 4.76)
 ```
 
-The pressure drop grows from 4.6 to 5.6 bar and the velocity by a quarter.
+The pressure drop grows from 4.5 to 5.4 bar and the velocity by a quarter.
+
+## Where does injected hydrogen go?
+
+Give a feed or source a `fluid` of its own. Gases mix where they meet, and each pipe has the
+density and viscosity of the gas in it:
+
+```python
+net = pipegrid.Network(fluid={"composition": {"methane": 0.96, "ethane": 0.03, "nitrogen": 0.01}})
+station, plant, town = net.junctions(3)
+net.feed(station, pressure_bar=0.8)
+net.source(plant, mdot_kg_per_s=0.002, fluid="hydrogen")
+net.pipe(station, plant, length_m=800, inner_diameter_mm=150)
+net.pipe(plant, town, length_m=500, inner_diameter_mm=100)
+net.sink(town, power_kw=2000)
+solution = net.solve()
+print(solution.junctions["hydrogen_fraction"].round(3))  # [0.    0.343 0.343]
+print(solution.junctions["wobbe_index_kwh_per_m3"].round(2))  # [14.79 13.54 13.54]
+print(solution.gas(town))  # mole fractions: {'methane': 0.631, …}
+```
+
+In Rust use `Source::new(plant, kg_per_s(0.002)).delivering(Fluid::hydrogen())`,
+`Sink::with_power(town, kw(2000.0))` and `solution.gas(town)`, whose mixture is a `Fluid`.
+Both gases need a composition, and up to 64 different ones may enter a network. Profiles vary a
+source's `mdot_kg_per_s` and a sink's `power_kw` [over a year](@/docs/time-series.md).
+
+This is a steady state: the mixture that settles when injection and demand stay as they are.
+It does not follow a gas through the network hour by hour, so it is no basis for billing. A
+network with gases of very different density on a hill can have more than one steady state, or
+none the solver finds, which is an error.
 
 The components are methane, nitrogen, carbon_dioxide, ethane, propane, butane, isobutane,
 pentane, isopentane, hexane, heptane, octane, hydrogen, oxygen, carbon_monoxide, water,
 helium and argon. Fractions add up to 1 within 0.001 and are then scaled to 1. In Rust use
 `Fluid::mixture("name", &[(Component::Methane, 0.8), (Component::Hydrogen, 0.2)])`.
 
-Other gases are an object with `molar_mass_g_per_mol` and `viscosity_pa_s`: ideal, or with
-`compressibility_linear_bar: [z0, slope]` for pandapipes' linear model. Feeds and sources
+A gas without an analysis is an object with `normal_density_kg_per_m3` (at 0 °C and
+1.01325 bar) and `viscosity_pa_s`: ideal, or with a K number linear in the absolute pressure,
+`k_number_linear_bar: [k0, slope]`, as STANET uses it. Feeds and sources
 carry no temperature.
 
 ## The model
@@ -111,7 +137,7 @@ rises with height, by about 0.05 mbar per metre.
 |---|---|---|
 | `Fluid::mixture(…)`, `methane()`, `hydrogen()` | GERG-2008 equation of state (ISO 20765-2) | to 350 bar absolute |
 | `Fluid::ideal_gas(…)` | Z = 1 | |
-| `Fluid::linear_gas(…)` | Z = z₀ + k·p, pandapipes' and STANET's model | Z > 0 |
+| `Fluid::linear_gas(…)` | K = Z/Zₙ = k₀ + k·p with the normal density, STANET's model | K > 0 |
 
 GERG-2008 is the reference equation for natural gas. Its authors state an uncertainty of
 0.1 % in density up to 350 bar, including mixtures rich in hydrogen (Kunz et al. 2007,
@@ -119,14 +145,26 @@ GERG-2008 is the reference equation for natural gas. Its authors state an uncert
 Thodos 1962). [Verification](@/docs/verification.md#gas-properties) lists the deviations
 from NIST data.
 
+### Mixtures and calorific value
+
+A junction holds the mass-weighted mixture of what flows into it, a linear system solved with
+the flows. Where nothing flows, the gas is the mean of its neighbours'. The gases have settled when no
+flow of any of them changes by more than 10⁻⁹ of the largest flow.
+
+Calorific values are superior ones (water condensed) by ISO 6976:2016: combustion at 25 °C,
+volume at 0 °C and 1.01325 bar, with the normal density of GERG-2008. The Wobbe index is the
+calorific value over the root of the density relative to air.
+
 ### Results
 
 | Table | Columns |
 |---|---|
-| junctions | `p_bar` (gauge), `t_c` (the ground temperature) |
+| junctions | `p_bar` (gauge), `t_c` (the ground temperature), `hydrogen_fraction` (mole), `calorific_value_kwh_per_m3`, `wobbe_index_kwh_per_m3`, `relative_density` |
 | pipes | `mdot_kg_per_s`, `vdot_norm_m3_per_h` (0 °C, 1.01325 bar), `v_m_per_s` (at the mean density), `dp_bar`, `reynolds`, `friction_factor` |
 | valves | `mdot_kg_per_s`, `dp_bar` |
-| feeds, sinks, sources | `mdot_kg_per_s`, `vdot_norm_m3_per_h` |
+| feeds, sinks, sources | `mdot_kg_per_s`, `vdot_norm_m3_per_h`, `power_kw` (superior) |
+
+A gas without an analysis has `NaN` in the columns that need one.
 
 ### Errors
 
@@ -141,18 +179,16 @@ from NIST data.
 ## pandapipes gas networks
 
 A pandapipes gas file loads with its own fluid model (see
-[From pandapipes](@/docs/pandapipes.md)). On pandapipes' ten gas examples without a
+[Import pandapipes networks](@/docs/pandapipes.md)). On pandapipes' ten gas examples without a
 compressor and on the 2,559-junction Schutterwald gas network, pipegrid's pressures agree
 with pandapipes within 0.12 mbar, and are no further from STANET's reference values than
 pandapipes'. The two examples with a pump are refused: compressors are not modelled. See
 [Verification](@/docs/verification.md).
 
-Schutterwald gas solves in 4 ms, against 16 ms for pandapipes.
-
 ## Not modelled
 
-Compressors, pressure regulators and check valves; non-isothermal flow; gas quality tracking
-(one composition per network); dew points. See [Model limits](@/docs/scope.md).
+Compressors, pressure regulators and check valves; non-isothermal flow; the travel time of gases;
+dew points. See [Scope](@/docs/scope.md).
 
 ## Sources
 
@@ -164,4 +200,8 @@ Compressors, pressure regulators and check valves; non-isothermal flow; gas qual
   of State for Natural Gases and Other Mixtures*, [GERG TM15](https://www.gerg.eu/wp-content/uploads/2019/10/TM15.pdf).
 - Lemmon, E.W., McLinden, M.O. & Friend, D.G., "Thermophysical Properties of Fluid Systems",
   NIST Chemistry WebBook, NIST Standard Reference Database 69.
+- ISO 6976:2016, Natural gas: Calculation of calorific values, density, relative density and
+  Wobbe indices from composition.
+- Kazi, S.R. et al. (2022), "Modeling and optimization of steady flow of natural gas and
+  hydrogen mixtures in pipeline networks", [arXiv:2212.00961](https://arxiv.org/abs/2212.00961).
 - ISO 2533:1975, Standard Atmosphere.

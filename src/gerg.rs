@@ -124,6 +124,18 @@ fn present(x: &Fractions) -> impl Iterator<Item = (f64, &'static Pure)> {
     x.iter().copied().zip(&PURE).filter(|(x, _)| *x > 0.0)
 }
 
+/// Molar superior calorific values at 25 °C in kJ/mol, in the order of [`Component::ALL`]
+/// (ISO 6976:2016, Table 3).
+const COMBUSTION: Fractions = [
+    890.58, 0.0, 0.0, 1560.69, 2219.17, 2877.40, 2868.20, 3535.77, 3528.83, 4194.95, 4853.43, 5511.80,
+    285.83, 0.0, 282.98, 44.013, 0.0, 0.0,
+];
+
+/// Heat of combustion at 25 °C, water condensed, J/mol.
+pub(crate) fn combustion(x: &Fractions) -> f64 {
+    x.iter().zip(&COMBUSTION).map(|(x, h)| x * h * 1e3).sum()
+}
+
 pub(crate) fn molar_mass(x: &Fractions) -> f64 {
     present(x).map(|(x, c)| x * c.molar_mass).sum()
 }

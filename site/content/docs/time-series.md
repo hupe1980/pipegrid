@@ -6,8 +6,8 @@ weight = 22
 
 Use `solve_batch` for hourly loads, design cases or outages. Each scenario is a
 steady state unless you set a time step, which adds
-[transport delays](@/docs/transport-delays.md). Select result columns to limit memory or [check service](@/docs/service.md)
-to find the worst margins without keeping full tables.
+[transport delays](@/docs/transport-delays.md). Select result columns to limit memory, or
+[check service](@/docs/service.md) to find the worst margins without keeping tables.
 
 ## Rust
 
@@ -59,7 +59,7 @@ of 0.5 turns 200 and 150 kW into 100 and 75 kW. Zero removes heat demand
 and leaves any prescribed mass flow unchanged.
 
 Factors must be finite and nonnegative. Use `heat_kw` for absolute loads.
-Set only one of the two per consumer per hour. In code, `NaN` skips a field.
+Set only one of the two per consumer per hour.
 For individual values, `Batch::set` takes one row per scenario in element order.
 `heat_factor` is a profile field only.
 
@@ -69,7 +69,7 @@ For individual values, `Batch::set` takes one row per scenario in element order.
 | `Consumer` | `heat_kw`, `heat_factor`, `dt_k`, `return_c`, `mdot_kg_per_s`, `min_supply_c`, `min_dp_bar`, `in_service` |
 | `Plant` | `supply_pressure_bar`, `supply_c`, `lift_bar`, `mdot_kg_per_s`, `in_service` |
 | `Feed` | `pressure_bar`, `temperature_c`, `in_service` |
-| `Sink` | `mdot_kg_per_s`, `in_service` |
+| `Sink` | `mdot_kg_per_s`, `power_kw`, `in_service` |
 | `Source` | `mdot_kg_per_s`, `temperature_c`, `in_service` |
 | `Pipe` | `ambient_c`, `in_service` |
 | `Valve` | `open`, `loss_coefficient`, `in_service` |
@@ -78,12 +78,13 @@ For individual values, `Batch::set` takes one row per scenario in element order.
 ## Can I change control modes between hours?
 
 Yes. Set one of `dt_k`, `return_c` or `mdot_kg_per_s` per consumer and hour.
-For plants, choose `lift_bar` or `mdot_kg_per_s`. Use `NaN` for inactive controls.
-If all are `NaN`, the network's control applies.
+For plants, choose `lift_bar` or `mdot_kg_per_s`, for gas customers `mdot_kg_per_s` or
+`power_kw`. Use `NaN` for the controls that are inactive in an hour.
 
 For example, `dt_k=[20, NaN]` and `return_c=[NaN, 45]` select a 20 K drop
 in hour 0 and a 45 °C return in hour 1. Two settings in the same hour fail
-validation. Each element ID may appear only once per field across profiles.
+validation, and so does an hour without any: `NaN` anywhere else is a gap in the data, never
+skipped. Each element ID may appear only once per field across profiles.
 Flags (`in_service`, `open`) take 0 or 1. Profile errors are reported before solving.
 
 ## Select columns and budget memory

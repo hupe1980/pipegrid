@@ -6,19 +6,20 @@ Install with `cargo add pipegrid` (Rust 1.85+) or `pip install pipegrid` (Python
 
 ## Guides
 
-- [Getting started](https://hupe1980.github.io/pipegrid/docs/getting-started/) — Solve a network in Rust.
+- [Getting started in Rust](https://hupe1980.github.io/pipegrid/docs/getting-started/) — Solve a network in Rust.
 - [Check a heat schedule](https://hupe1980.github.io/pipegrid/docs/service/) — `check_service` reports temperature (K) and differential pressure (bar) margins. Negative margins indicate shortfalls. `study.violated` counts distinct scenarios. Use `study.scenario(h)` for one hour or `--summary` for annual JSON counts and the worst measured hour for each target.
 - [Time series and batch solves](https://hupe1980.github.io/pipegrid/docs/time-series/) — `consumers.heat_factor` scales each base load with one value per hour. Use `year.summary_at(k)` and `year.error(k)` to inspect one scenario without replay.
+- [Pressure diagram](https://hupe1980.github.io/pipegrid/docs/pressure-diagram/) — `solution.route_to(junction)` and `route_from(junction)` list distance, pressure and temperature from the plant along the largest flow.
 - [Minimum supply temperature](https://hupe1980.github.io/pipegrid/docs/supply-temperature/) — `lowest_supply` searches for the lowest feasible plant temperature. Read one answer with `curve.point(k)` and its margins with `curve.service(k)`.
 - [Transport delays in district heating](https://hupe1980.github.io/pipegrid/docs/transport-delays/) — `time_step_s` (Rust `Batch::time_step`) turns scenarios into consecutive steps with plug flow, heat loss and stored heat.
 - [Calibrate a heat network from sensors](https://hupe1980.github.io/pipegrid/docs/calibration/) — `calibrate` fits factors on heat loss, roughness and demand with standard errors. `score` tests them on withheld readings.
-- [Gas networks, natural gas and hydrogen blends](https://hupe1980.github.io/pipegrid/docs/gas/) — `{"composition": {"methane": 0.8, "hydrogen": 0.2}}` with GERG-2008, isothermal, up to 350 bar.
-- [Python and NumPy](https://hupe1980.github.io/pipegrid/docs/python/) — Build or load a network in Python. Read results as NumPy arrays or data frames in pandas or Polars.
+- [Gas networks, natural gas and hydrogen blends](https://hupe1980.github.io/pipegrid/docs/gas/) — `{"composition": {"methane": 0.8, "hydrogen": 0.2}}` with GERG-2008, isothermal, up to 350 bar. A `fluid` on a feed or source mixes gases where they meet; sinks take `power_kw`.
+- [Python guide](https://hupe1980.github.io/pipegrid/docs/python/) — Build or load a network in Python. Read results as NumPy arrays or data frames in pandas or Polars.
 - [Network model and units](https://hupe1980.github.io/pipegrid/docs/model/) — Look up junctions, pipes, plants, consumer controls, JSON fields and result columns.
-- [Solver methods](https://hupe1980.github.io/pipegrid/docs/methods/) — How pipegrid computes pressure, flow, temperature, transport delays and gas properties, with sources for the equations.
+- [Solver methods and equations](https://hupe1980.github.io/pipegrid/docs/methods/) — How pipegrid computes pressure, flow, temperature, transport delays and gas properties, with sources for the equations.
 - [Verification and benchmarks](https://hupe1980.github.io/pipegrid/docs/verification/) — Deviations from analytic solutions, pandapipes, OpenModelica, STANET, DESTEST, NIST and GERG-2008, with timings.
-- [Import from pandapipes](https://hupe1980.github.io/pipegrid/docs/pandapipes/) — Load pandapipes networks and check supported components, units and model differences.
-- [Model limits](https://hupe1980.github.io/pipegrid/docs/scope/) — Check supported fluids, network components, operating ranges and platforms.
+- [Import pandapipes networks](https://hupe1980.github.io/pipegrid/docs/pandapipes/) — Load pandapipes networks and check supported components, units and model differences.
+- [Scope and model limits](https://hupe1980.github.io/pipegrid/docs/scope/) — Check supported fluids, network components, operating ranges and platforms.
 
 ## Links
 

@@ -11,15 +11,17 @@
 //! substations, geodata, results) are ignored. Python's `NaN` and `Infinity` tokens are read
 //! as missing values.
 //!
-//! A gas fluid becomes a [`Fluid::linear_gas`]: pandapipes' compressibility property is a
-//! constant or linear function of the absolute pressure in bar, and its density property the
-//! normal density, from which the molar mass follows as `M = ρ_n·R·T_n/p_n` (so that the
-//! density is pandapipes' `ρ_n·(p/p_n)·(T_n/T)/Z`). The viscosity is taken at the junctions'
-//! temperature, which must be the same everywhere and becomes the network's ground
-//! temperature. Pumps (compressors) in a gas network are refused.
+//! A gas fluid becomes a [`Fluid::linear_gas`]: pandapipes' density property is its normal
+//! density, and its compressibility property a constant or linear function of the absolute
+//! pressure in bar. That function is the compressibility factor `Z`, divided here by its value
+//! at normal conditions to give the K number, unless the file marks it as a K number
+//! (`is_k_factor`, or a fluid named `STANET_fluid` from before that mark): the reading of
+//! pandapipes 0.19. The viscosity is taken at the junctions' temperature, which must be the same
+//! everywhere and becomes the network's ground temperature. Pumps (compressors) in a gas network are refused.
 //!
-//! Conversions: pipe heat transfer `u_w_per_m2k` refers to the inner surface, so the heat
-//! loss per metre is `u·π·d`; a source carries no temperature and enters at its junction's;
+//! Conversions: pipe heat transfer `u_w_per_m2k` refers to the outer surface, as in pandapipes
+//! since 0.14, so the heat loss per metre is `u·π·d_o` (the inner diameter where the file gives
+//! no `outer_diameter_mm`); a source carries no temperature and enters at its junction's;
 //! elements at a junction that is out of service are out of service; the ambient temperature
 //! of junctions nothing flows into is that of their pipes (pandapipes' `text_k`).
 //!
@@ -39,7 +41,7 @@ use crate::fluid::{Fluid, Property};
 use crate::limits::Limits;
 use crate::model::{
     Consumer, ConsumerControl, Feed, Junction, JunctionId, Network, Pipe, Plant, PlantControl, Pump,
-    PumpCurve, Sink, Source, Valve,
+    PumpCurve, Sink, SinkDemand, Source, Valve,
 };
 use crate::units::{
     JoulesPerMetreKelvin, Kelvin, KelvinDelta, KilogramsPerSecond, Metres, PA_PER_BAR, Pascals, Watts,
@@ -334,8 +336,8 @@ fn fluid(v: Option<&Value>, junctions: Option<&Frame>) -> Result<(Fluid, Kelvin)
         let (tn, pn) = crate::fluid::NORMAL;
         let rho_n = prop("density")?.value_at(tn.0);
         let mu = prop("viscosity")?.value_at(ground.0);
-        // Z = offset + slope·p with p absolute in bar.
-        let (z0, slope) = match prop("compressibility")? {
+        // offset + slope·p with p absolute in bar.
+        let (k0, slope) = match prop("compressibility")? {
             Property::Constant(z) => (z, 0.0),
             Property::Linear { intercept, slope } => (intercept, slope / PA_PER_BAR),
             Property::Table(_) => {
@@ -344,8 +346,9 @@ fn fluid(v: Option<&Value>, junctions: Option<&Frame>) -> Result<(Fluid, Kelvin)
                 });
             }
         };
-        let m = rho_n * crate::fluid::R * tn.0 / pn.0;
-        return Ok((Fluid::linear_gas(&name, m, mu, z0, slope), ground));
+        let marked = props.get("compressibility").and_then(|p| inner(p).ok()?.get("is_k_factor")?.as_bool());
+        let z_n = if marked.unwrap_or(name == "STANET_fluid") { 1.0 } else { k0 + slope * pn.0 };
+        return Ok((Fluid::linear_gas(&name, rho_n, mu, k0 / z_n, slope / z_n), ground));
     }
     Ok((Fluid::custom(&name, prop("density")?, prop("viscosity")?, prop("heat_capacity")?), Kelvin(f64::NAN)))
 }
@@ -407,6 +410,7 @@ fn build(
         } else {
             t.num(r, "diameter_m")
         };
+        let outer = t.num(r, "outer_diameter_mm") * 1e-3;
         let u = if t.has("u_w_per_m2k") { t.num(r, "u_w_per_m2k") } else { t.num(r, "alpha_w_per_m2k") };
         let qext = t.num(r, "qext_w");
         if qext.is_finite() && qext != 0.0 {
@@ -420,7 +424,7 @@ fn build(
             diameter: Metres(d),
             roughness: Metres(t.num(r, "k_mm") * 1e-3),
             heat_loss: WattsPerMetreKelvin(if u.is_finite() && !gas {
-                u * core::f64::consts::PI * d
+                u * core::f64::consts::PI * if outer.is_finite() { outer } else { d }
             } else {
                 0.0
             }),
@@ -520,6 +524,7 @@ fn build(
             junction: j,
             pressure: Pascals(t.num(r, "p_bar") * PA_PER_BAR),
             temperature: (!gas).then_some(Kelvin(tk)),
+            fluid: None,
             in_service: t.flag(r, "in_service") && alive(&live, &[j]),
             name,
         });
@@ -532,7 +537,7 @@ fn build(
         let scaling = if t.has("scaling") { t.num(r, "scaling") } else { 1.0 };
         net.sinks.push(Sink {
             junction: j,
-            mass_flow: KilogramsPerSecond(t.num(r, "mdot_kg_per_s") * scaling),
+            demand: SinkDemand::MassFlow(KilogramsPerSecond(t.num(r, "mdot_kg_per_s") * scaling)),
             in_service: t.flag(r, "in_service") && alive(&live, &[j]),
             name,
         });
@@ -548,6 +553,7 @@ fn build(
             mass_flow: KilogramsPerSecond(t.num(r, "mdot_kg_per_s") * scaling),
             // A pandapipes source carries no temperature: it enters at its junction's.
             temperature: None,
+            fluid: None,
             in_service: t.flag(r, "in_service") && alive(&live, &[j]),
             name,
         });
@@ -593,6 +599,12 @@ fn build(
         let t = table(table_name);
         for r in 0..t.len() {
             let name = t.text(r, "name");
+            // Type "t" holds a temperature only; every other one holds the pressure too.
+            if t.text(r, "type").as_deref() == Some("t") {
+                return Err(Error::Unsupported {
+                    what: format!("{table_name} {r} of type \"t\" (a temperature without a pressure)"),
+                });
+            }
             let inlet = junction(Kind::Plant, r, name.as_deref(), "inlet", t.num(r, "return_junction"));
             let outlet = junction(Kind::Plant, r, name.as_deref(), "outlet", t.num(r, "flow_junction"));
             let control = if mass {

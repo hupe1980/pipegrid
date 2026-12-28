@@ -36,7 +36,7 @@ def test_control_switch() -> None:
     s, r = net.junctions(2)
     net.plant(r, s, supply_pressure_bar=6, supply_c=80, lift_bar=3)
     net.consumer(s, r, heat_kw=10, dt_k=10, min_supply_c=65)
-    profiles = {"consumers": {"dt_k": [20, np.nan, np.nan], "return_c": [np.nan, 45, np.nan]}}
+    profiles = {"consumers": {"dt_k": [20, np.nan, 10], "return_c": [np.nan, 45, np.nan]}}
     result = net.solve_batch(profiles)
     np.testing.assert_allclose(result.consumers["t_out_c"][:, 0], [60, 45, 70])
     assert net.check_service(profiles).status == "met"

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import itertools
+import subprocess
+import sys
 import threading
 import time
 
@@ -90,9 +92,9 @@ def test_bad_values_raise_errors_not_panics() -> None:
         net.pipe(a, b, length_m=float("nan"), inner_diameter_mm=80)
     with pytest.raises(pipegrid.InvalidNetworkError, match="lift_bar"):
         net.pump(a, b, lift_bar=(float("inf"), 0, 0))
-    with pytest.raises(pipegrid.ParseError):
+    with pytest.raises(pipegrid.InvalidNetworkError, match="`to` must be a junction id, is -1"):
         net.pipe(a, -1, length_m=1, inner_diameter_mm=80)
-    with pytest.raises(pipegrid.ParseError):
+    with pytest.raises(pipegrid.InvalidNetworkError, match="must be a number, is 'long'"):
         net.pipe(a, b, length_m="long", inner_diameter_mm=80)  # type: ignore[arg-type]
     with pytest.raises(pipegrid.InvalidNetworkError, match="exactly one"):
         net.consumer(a, b, heat_kw=10, dt_k=30, return_c=40)
@@ -135,3 +137,21 @@ def test_the_solve_releases_the_gil() -> None:
         thread.join()
     assert time.perf_counter() - start > 0.005, "the network solves too fast to tell"
     assert ticks > 10
+
+
+def test_a_refused_element_leaves_other_threads_running() -> None:
+    """In a process of its own: a deadlock would stop this one as well."""
+    code = """
+import threading, time, pipegrid
+net = pipegrid.Network(); j = net.junction(); stop = time.monotonic() + 1
+def refused():
+    while time.monotonic() < stop:
+        try: net.sink(j, mdot_kg_per_s=1, power_kw=1)
+        except pipegrid.Error: pass
+def reads():
+    while time.monotonic() < stop: net.count("junctions")
+threads = [threading.Thread(target=f) for f in (refused, reads)]
+for t in threads: t.start()
+for t in threads: t.join()
+"""
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=30)

@@ -1,5 +1,5 @@
 +++
-title = "Solver methods"
+title = "Solver methods and equations"
 description = "How pipegrid computes pressure, flow, temperature, transport delays and gas properties, with sources for the equations."
 weight = 30
 +++
@@ -18,8 +18,8 @@ A solve has four steps:
    Both the change and estimate must meet the tolerance (0.1 mK by default). When
    return control can redistribute flow between paths, the preceding change must
    also meet it.
-4. **Checks.** Temperatures in the fluid's range, absolute pressures above zero, every
-   consumer's supply above its return temperature.
+4. **Checks.** Temperatures in the fluid's range, absolute pressures above zero and above
+   the vapour pressure of the water (IAPWS-IF97), every consumer's supply above its return temperature.
 
 A gas network has no temperature stage: its coupling updates the compressibility and the
 mean pressures until the pressures are within the pressure tolerance of the fixed point
@@ -75,14 +75,14 @@ the network's structure stays the same.
 
 For a liquid, `summary.heat_residual()` in Rust or `summary["heat_residual_kw"]`
 in Python reports the heat surplus. A positive value means more heat entered
-than was accounted for by demand and losses.
+than was accounted for by demand, losses and storage.
 
-`residual = plant heat + net boundary heat − consumer heat − pipe losses`
+`residual = plant heat + net boundary heat − consumer heat − pipe losses − stored heat`
 
 Net boundary heat (`boundary_heat` in Rust, `boundary_heat_kw` in Python)
 counts the enthalpy carried in by feeds and sources and subtracts withdrawals.
 A feed taking water out uses the local mixed temperature. A closed circuit has
-zero boundary heat. The balance excludes pump work and storage. Use it as a
+zero boundary heat. Stored heat is 0 without a time step. The balance excludes pump work. Use it as a
 numerical check, independent of the pressure and temperature stopping criteria.
 See [Yan 2022, §5.2](https://pressbooks.bccampus.ca/thermo1/chapter/5-2-steady-flow-and-transient-flow/).
 
@@ -127,7 +127,8 @@ With fixed flows a consumer's supply is affine in the plant temperature (the pip
 above), so the first estimate usually lands within the tolerance. Every estimate is solved
 half a tolerance above, and when it serves, one tolerance below: the answer is a converged
 solve that serves every consumer next to one a tolerance lower that does not. The lower trial stays within the search interval. A global minimum assumes
-that service persists at higher temperatures. The previous answer can accelerate a search
+that service persists at higher temperatures; where the ceiling makes the water boil, the search
+starts from below. The previous answer can accelerate a search
 within a block. Target changes and fixed-return controls can require more trials.
 
 ## Same bits everywhere
@@ -163,7 +164,12 @@ pure components and their departure functions. The density at a pressure is the 
 found by Newton's method from the virial estimate. Where the pressure stops rising with
 density before the root, the gas would condense, which is an error. The mixture's viscosity is
 Wilke's rule (1950) for the dilute gases plus the density term of Jossi, Stiel & Thodos (1962).
-See [Gas networks](@/docs/gas.md).
+With several gases, each junction holds the mass-weighted mixture of what flows in (Kazi et al.
+2022): one sparse linear system per iteration, with a right-hand side per gas. The mixtures
+alternate with the pressures, accelerated by an Aitken factor (Irons & Tuck 1969), until no gas's flow changes by more than
+10⁻⁹ of the largest flow. A pipe between a heavier gas below and a lighter one above may have no
+consistent direction; below 10⁻⁶ of the largest flow it holds some of both. Calorific values
+follow ISO 6976:2016. See [Gas networks](@/docs/gas.md).
 
 ## Transport delays
 
@@ -174,7 +180,7 @@ parcel cools exponentially towards the surroundings by the time it spends in the
 temperature profile stays an exponential of position, so a pipe has no numerical diffusion.
 The mean temperature leaving in a step is affine in the temperature entering, as in the steady
 state, and the same sparse system solves all junctions. A pipe wall at the water's temperature
-counts as extra water. A pipe holds at most 128 parcels; beyond that the most similar
+counts as extra water. A pipe holds at most 512 parcels; beyond that the most similar
 neighbours merge, conserving heat.
 
 ## Calibration
@@ -182,14 +188,18 @@ neighbours merge, conserving heat.
 [`calibrate`](@/docs/calibration.md) minimises the squared residuals, each divided by its
 sensor's sigma, over the logarithms of the factors by the Levenberg–Marquardt method (Marquardt
 1963) with central differences. Standard errors come from `(JᵀJ)⁻¹` (Bard 1974, ch. 7) and are
-widened by the misfit where it exceeds 1. A group whose effect the others reproduce, or whose
-standard error reaches its own size, is an error.
+widened where the misses exceed the sensors' noise or last from one reading to the next: by the
+misfit times √((1 + ρ)/(1 − ρ)), with ρ the correlation of successive residuals (Bayley &
+Hammersley 1946). A group whose effect the others reproduce, or whose standard error reaches
+its own size, is an error.
 
 ## Sources
 
 - Amestoy, P.R., Davis, T.A. & Duff, I.S. (1996). An approximate minimum degree ordering
   algorithm. SIAM J. Matrix Anal. Appl. 17(4):886–905.
 - Bard, Y. (1974). Nonlinear Parameter Estimation. Academic Press. Ch. 7.
+- Bayley, G.V. & Hammersley, J.M. (1946). The "effective" number of independent observations
+  in an autocorrelated time series. Supplement to J. R. Stat. Soc. 8(2):184–197.
 - Benonysson, A. (1991). Dynamic Modelling and Operational Optimization of District Heating
   Systems. PhD thesis, Technical University of Denmark.
 - Clamond, D. (2009). Efficient resolution of the Colebrook equation. Ind. Eng. Chem. Res.
@@ -223,6 +233,12 @@ standard error reaches its own size, is an error.
   gaseous and liquid phases. AIChE Journal 8(1):59–63. doi:10.1002/aic.690080116
 - Kreyszig, E. (1978). Introductory Functional Analysis with Applications. Wiley. §5.1,
   Banach fixed point theorem.
+- Irons, B.M. & Tuck, R.C. (1969). A version of the Aitken accelerator for computer iteration.
+  Int. J. Numer. Methods Eng. 1(3):275–277.
+- ISO 6976:2016. Natural gas: Calculation of calorific values, density, relative density and Wobbe
+  indices from composition.
+- Kazi, S.R. et al. (2022). Modeling and optimization of steady flow of natural gas and hydrogen
+  mixtures in pipeline networks. arXiv:2212.00961.
 - Kunz, O. & Wagner, W. (2012). The GERG-2008 wide-range equation of state for natural gases and
   other mixtures. J. Chem. Eng. Data 57(11):3032–3091. doi:10.1021/je300655b
 - Kunz, O., Klimeck, R., Wagner, W. & Jaeschke, M. (2007). The GERG-2004 Wide-Range Equation of

@@ -168,16 +168,71 @@ fn groups_the_sensors_cannot_tell_apart_are_refused() {
     let readings = readings(1, false, &mut noise);
     let Town { net, groups } = town([1.0; 3]);
     let batch = delayed(schedule(1, 1, false, 1.0), 1);
-    // Supply and return of the trunk: one flow, and the pressure sensor sees the supply only.
+    // Flows are fixed and the pressure sensor sits in the supply: the return's roughness shows
+    // nowhere.
     let one =
         |name: &str, i: usize| Group { name: name.into(), ids: vec![groups[1].ids[i]], ..groups[1].clone() };
     let split = [one("supply", 0), one("return", 1)];
     let text = problem(net.calibrate(&batch, &readings, &split, &Options::default()));
-    assert!(text.contains("cannot tell the factor of group \"return\""), "{text}");
+    assert!(text.contains("hardly depend on the factor of group \"return\""), "{text}");
+    // The two halves of the old street cool the same water, one after the other.
+    let mut halved = net.clone();
+    let half = halved.pipes[groups[0].ids[0]].clone();
+    let middle = halved.add(Junction::default());
+    halved.pipes[groups[0].ids[0]].to = middle;
+    let second = halved.add(Pipe { from: middle, ..half });
+    let halves = [
+        Group { name: "first".into(), ids: vec![groups[0].ids[0]], ..groups[0].clone() },
+        Group::heat_loss("second", &[second]),
+    ];
+    let text = problem(halved.calibrate(&batch, &readings, &halves, &Options::default()));
+    assert!(text.contains("cannot tell the factor of group"), "{text}");
     // A demand has no influence where no sensor looks.
     let blind = [Sensor::new(Kind::Junction, "p_bar", 0, vec![10.0; DAY], 0.01)];
     let text = problem(net.calibrate(&batch, &blind, &groups[2..], &Options::default()));
-    assert!(text.contains("cannot tell the factor of group \"school\""), "{text}");
+    assert!(text.contains("hardly depend on the factor of group \"school\""), "{text}");
+}
+
+/// Readings that drift are fewer independent ones: the error bar grows, and white noise of the
+/// same size leaves it alone.
+#[test]
+fn errors_that_last_widen_the_standard_error() {
+    let mut noise = Noise(11);
+    let Town { net, groups } = town([1.0; 3]);
+    let batch = delayed(schedule(3, 1, false, 1.0), 1);
+    let run = net.solve_batch(&batch, &Options::default()).unwrap();
+    let truth: Vec<f64> =
+        (0..batch.len()).map(|k| run.table(Kind::Plant).unwrap().get("t_in_c", k, 0).unwrap()).collect();
+    let mut fit = |lasting: f64| {
+        let mut drift = 0.0;
+        let values = truth.iter().map(|t| {
+            drift = lasting * drift + (1.0 - lasting * lasting).sqrt() * 0.2 * noise.normal();
+            t + drift
+        });
+        let sensor = Sensor::new(Kind::Plant, "t_in_c", 0, values.collect(), 0.2);
+        net.calibrate(&batch, &[sensor], &groups[..1], &Options::default()).unwrap().factors[0].clone()
+    };
+    let (white, red) = (fit(0.0), fit(0.95));
+    assert!((white.value - 1.0).abs() < 3.0 * white.std_error, "{white:?}");
+    assert!((red.value - 1.0).abs() < 3.0 * red.std_error, "{red:?}");
+    assert!(red.std_error > 3.0 * white.std_error, "{white:?} {red:?}");
+}
+
+/// A first guess so far off that the readings hardly react to the factor is not a verdict on the
+/// factor.
+#[test]
+fn a_weak_start_is_not_refused() {
+    let Town { net, groups } = town([1.0; 3]);
+    let batch = schedule(1, 1, false, 1.0);
+    let run = net.solve_batch(&batch, &Options::default()).unwrap();
+    let values = (0..DAY).map(|k| run.table(Kind::Plant).unwrap().get("t_in_c", k, 0).unwrap()).collect();
+    let mut poor = net.clone();
+    for id in &groups[0].ids {
+        poor.pipes[*id].heat_loss.0 *= 0.02;
+    }
+    let sensor = Sensor::new(Kind::Plant, "t_in_c", 0, values, 1.0);
+    let fit = poor.calibrate(&batch, &[sensor], &groups[..1], &Options::default()).unwrap();
+    assert!((fit.factors[0].value - 50.0).abs() < 0.5, "{:?}", fit.factors);
 }
 
 #[test]

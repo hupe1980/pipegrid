@@ -1,5 +1,64 @@
 # Changelog
 
+## 0.10.0 (2026-12-28)
+
+### Breaking changes
+
+- `Sink.mass_flow` is `Sink.demand`, a mass flow or power; `Feed` and `Source` have a `fluid`.
+  `Solution::feed` returns an `ExternalFlow` (was `FeedResult`).
+- `Fluid::linear_gas` takes the normal density and the K number instead of the molar mass and
+  the compressibility factor. In JSON and Python a gas of your own has
+  `normal_density_kg_per_m3` and `k_number_linear_bar` instead of `molar_mass_g_per_mol` and
+  `compressibility_linear_bar`.
+- Water below its vapour pressure is an error, no longer a result. A supply search stays below
+  the temperature at which it boils.
+- Profiles: a `NaN` where no other control of the same choice is set is an error, not skipped,
+  and so is a profile without elements.
+- Supply search: a scenario that no supply temperature serves reports
+  `SetBy::Infeasible` (Python `"infeasible"`) instead of `SetBy::ReturnTemperature`
+  (`"return"`). A `supply_c` profile on a searched plant is refused.
+- Validation refuses pressures below vacuum, a roughness above 5 % of the diameter, tolerances
+  that are not positive and iteration limits of 0.
+- pandapipes circulation pumps of type `t`, which fix no pressure, are refused.
+- Python: unknown solver options and values that are not numbers raise an error.
+
+### Added
+
+- `Solution::route_to` and `route_from`: junctions, distance, pressure and temperature along the
+  way of the water, for a pressure diagram. Python has them too.
+- Python: `net.update("pipes", 4, inner_diameter_mm=100)` changes fields of an element. Rust:
+  `Network::replace_json`.
+- Python: printing a table shows its first rows, and an unknown column names the existing ones.
+- Several gases in one network: `Feed::delivering`, `Source::delivering`, `Solution::gas`,
+  Python `fluid=` and `solution.gas(junction)`. Every pipe has the properties of the gas in it.
+  Junction tables of a gas have the hydrogen fraction, superior calorific value, Wobbe index
+  and relative density.
+- Gas customers in power: `Sink::with_power`, `power_kw` in JSON, Python and profiles.
+  `Solution::sink` and `Solution::source`.
+- `Fluid::calorific_value`, `wobbe_index`, `relative_density` and `fraction`.
+- Stop a batch, search or calibration with `Cancel` and `Batch::cancel_on`; in Python with
+  Ctrl-C.
+- Python: profile data frames with element ids or names as columns, masked arrays, `copy()`
+  and pickling of networks, a constant pump `lift_bar`, a single table name for `keep`.
+- `Network::from_json` also reads pandapipes files. `Network::names` lists the names of a kind.
+
+### Fixed
+
+- pandapipes gases with a pressure-dependent compressibility (`hgas`, `lgas` and others) were
+  0.2 % too dense, so normal volume flows and velocities were 0.2 % too low: the
+  compressibility at normal conditions was left out. Results match pandapipes 0.19.
+- pandapipes heat transfer coefficients refer to a pipe's outer surface. Insulated pipes from
+  the standard types lost too little heat.
+- Transport delays: a junction whose flow stops within a step has the mean temperature over the
+  step.
+- Calibration stops only when the next step is small against the standard errors, widens them
+  when misfits persist over time, and says which factor the readings cannot tell.
+- A feed out of service has no pressure or temperature in the results.
+
+### Changed
+
+- The reference results come from pandapipes 0.19.0, and gas densities are compared too.
+
 ## 0.9.0 (2026-12-24)
 
 ### Breaking changes

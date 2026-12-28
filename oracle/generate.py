@@ -139,6 +139,19 @@ def heat_ring(control: str):
     return net
 
 
+def insulated_pipes():
+    """Pre-insulated standard pipes: the heat transfer coefficient refers to the outer diameter,
+    7 to 12 % above the inner one."""
+    net = pp.create_empty_network(fluid="water")
+    j = [pp.create_junction(net, pn_bar=6, tfluid_k=353.15) for _ in range(4)]
+    pp.create_ext_grid(net, j[0], p_bar=6, t_k=353.15)
+    for a, b, std_type in zip(j, j[1:], ("ISOPLUS_DRE100_1x", "ISOPLUS_DRE80_STD", "ISOPLUS_DRE50_2x")):
+        pp.create_pipe(net, a, b, std_type=std_type, length_km=0.8, k_mm=0.05, text_k=283.15)
+    for junction, mdot in ((j[2], 0.8), (j[3], 0.6)):
+        pp.create_sink(net, junction, mdot_kg_per_s=mdot)
+    return net
+
+
 def schutterwald_heat_case() -> None:
     from pandapipes.networks import schutterwald_heat
 
@@ -171,6 +184,7 @@ def main() -> None:
     examples()
     for control in ("treturn", "deltat", "mdot"):
         save(f"heat_ring_{control}", heat_ring(control), "bidirectional", None)
+    save("insulated_pipes", insulated_pipes(), "bidirectional", None)
     schutterwald_heat_case()
     schutterwald_water()
     schutterwald_gas()

@@ -25,13 +25,14 @@ def test_endpoints(ambient: float, idle: bool, served: bool) -> None:
         assert "32.87" in str(curve.errors[0])
 
 
-def test_no_targets_still_requires_a_solve() -> None:
+def test_no_targets_finds_where_the_network_works() -> None:
     net = pipegrid.Network()
     s, r = net.junctions(2)
     net.plant(r, s, supply_pressure_bar=6, lift_bar=3, supply_c=80)
     net.consumer(s, r, heat_kw=100, return_c=55)
     curve = net.lowest_supply(scenarios=1, floor_c=50, ceiling_c=80)
-    assert isinstance(curve.errors[0], pipegrid.InfeasibleError)
+    assert curve.set_by[0] == "infeasible"
+    assert 55 < curve.supply_c[0] < 56
 
 
 def test_plant_selection_rejects_fractional_ids(ring: pipegrid.Network) -> None:

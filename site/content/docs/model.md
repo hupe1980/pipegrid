@@ -1,6 +1,6 @@
 +++
 title = "Network model and units"
-description = "Look up junctions, pipes, plants, consumer controls, JSON fields and result columns."
+description = "Elements, units, JSON format and result columns of a district heating or gas network: pipes, valves, pumps, plants, consumers, feeds and sinks."
 weight = 20
 +++
 
@@ -17,7 +17,7 @@ Every element can be named and taken out of service.
 | Pump | suction → discharge | lift as a quadratic in volume flow | |
 | Plant | inlet (return) → outlet (supply) | supply pressure, supply temperature, and a pressure lift or a mass flow | |
 | Feed | junction | pressure, and for a liquid the temperature | |
-| Sink | junction | mass flow drawn | |
+| Sink | junction | mass flow drawn, or for a gas the power | |
 | Source | junction | mass flow fed in; optionally its temperature | enters at its junction's temperature |
 | Consumer | inlet (supply) → outlet (return) | heat demand, and a temperature drop, a return temperature or a mass flow | no required supply temperature or differential pressure ([supply temperature](@/docs/supply-temperature.md)) |
 
@@ -47,8 +47,8 @@ capacity depending on temperature. `Fluid::constant(ρ, μ, c_p)` and `Fluid::cu
 other liquids; each property is constant, linear in temperature or a table.
 
 `Fluid::mixture` takes a gas analysis in mole fractions; `Fluid::methane()` and
-`Fluid::hydrogen()` are the pure gases. `Fluid::ideal_gas` and `Fluid::linear_gas`
-(pandapipes' model) take other gases. See [Gas networks](@/docs/gas.md).
+`Fluid::hydrogen()` are the pure gases. `Fluid::ideal_gas` and `Fluid::linear_gas` (normal
+density and a K number linear in the pressure) take other gases. See [Gas networks](@/docs/gas.md).
 
 ## Units
 
@@ -84,9 +84,11 @@ In JSON and in the result tables the unit is part of the field name: `pressure_b
   `density_kg_per_m3`, `viscosity_pa_s` and `heat_capacity_j_per_kgk`, each a number,
   `{"linear_k": [value at 0 K, change per K]}` or `{"table_c": [[°C, value], …]}`, a gas
   analysis such as `{"composition": {"methane": 0.8, "hydrogen": 0.2}}`, or a gas object with
-  `molar_mass_g_per_mol` and `viscosity_pa_s` and optionally
-  `compressibility_linear_bar: [z0, slope]`.
+  `normal_density_kg_per_m3` and `viscosity_pa_s` and optionally
+  `k_number_linear_bar: [k0, slope]`.
 - A feed's `temperature_c` is required for a liquid and left out for a gas.
+- A feed or source of a gas network may have a `fluid` of its own, a gas analysis. A sink has
+  exactly one of `mdot_kg_per_s` and `power_kw`; `power_kw` needs a gas analysis.
 - A pump's `lift_bar` is `[a0, a1, a2]`: lift in bar for a volume flow `V` in m³/h,
   `a0 + a1·V + a2·V²`.
 - A plant has exactly one of `lift_bar` and `mdot_kg_per_s`; a consumer exactly one of
@@ -124,7 +126,8 @@ for pipes and valves and the differential pressure available across a consumer.
 
 A gas network's tables leave out the heat columns (`t_in_c`, `t_out_c`, `heat_loss_kw`, and
 `t_c` of feeds, sinks and sources) and add `vdot_norm_m3_per_h`, the flow as volume at 0 °C
-and 1.01325 bar, after `mdot_kg_per_s` in pipes, feeds, sinks and sources.
+and 1.01325 bar, after `mdot_kg_per_s` in pipes, feeds, sinks and sources. Feeds, sinks and
+sources also have `power_kw`, junctions the [quality of their gas](@/docs/gas.md#results).
 
 ## Options
 

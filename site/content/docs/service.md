@@ -69,11 +69,11 @@ and `["violated"]` count **consumers per hour**, with −1 on failure. The
 
 ## Check a year from CSV
 
-Download [check_schedule.py](https://raw.githubusercontent.com/hupe1980/pipegrid/v0.9.0/python/examples/check_schedule.py)
+Download [check_schedule.py](https://raw.githubusercontent.com/hupe1980/pipegrid/v0.10.0/python/examples/check_schedule.py)
 and install the matching Python package.
 
 ```sh
-python -m pip install pipegrid==0.9.0
+python -m pip install pipegrid==0.10.0
 python check_schedule.py network.json --list-plants
 python check_schedule.py network.json schedule.csv --plant 0
 python check_schedule.py network.json schedule.csv --plant 0 --summary
@@ -175,5 +175,5 @@ Use a [batch](@/docs/time-series.md) without a table selection.
 Only consumers in service drawing positive heat participate. Circulation alone imposes
 no target. Counts use each hour's profiled requirements. A missing target contributes
 no measurement. For ties, the first hour and then the first consumer win, both zero-based.
-The two minima can belong to different stations. A deficit identifies a symptom and
-does not by itself establish which pipe to replace.
+The two minima can belong to different stations. To see which pipe causes a shortfall, draw the
+[pressure diagram](@/docs/pressure-diagram.md).

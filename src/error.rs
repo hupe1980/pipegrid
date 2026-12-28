@@ -206,6 +206,8 @@ pub enum Error {
         /// The step that failed.
         step: usize,
     },
+    /// The caller stopped the work ([`crate::Batch::cancel_on`]).
+    Cancelled,
 }
 
 impl Error {
@@ -221,6 +223,7 @@ impl Error {
             Error::Unsupplied { .. } => "unsupplied",
             Error::Infeasible { .. } => "infeasible",
             Error::Interrupted { .. } => "interrupted",
+            Error::Cancelled => "cancelled",
         }
     }
 
@@ -296,6 +299,7 @@ impl fmt::Display for Error {
                 )
             }
             Error::Infeasible { element, message, fix } => write!(f, "{element}: {message}; {fix}"),
+            Error::Cancelled => f.write_str("cancelled"),
             Error::Interrupted { step } => write!(
                 f,
                 "step {step} failed, so the water in the pipes is unknown from there on; fix that step first"

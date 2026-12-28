@@ -256,16 +256,16 @@ wheels = [
 
 [[package]]
 name = "pandapipes"
-version = "0.18.0"
+version = "0.19.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "matplotlib" },
     { name = "pandapower" },
     { name = "shapely" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/56/3f/8fca6e7f1c56587d5fcc44957abd717ef61d8304333fc850d28129c4437c/pandapipes-0.18.0.tar.gz", hash = "sha256:bb744782334b7c0e13410b30cc50536084ccdcffbb1203e8ad4818568fa7f4a6", size = 1452074, upload-time = "2026-11-16T23:47:07.633Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/ab/49/49720f5909f37c3f053a2aefca19980a3e4fb62cc90bbbb0f357bebee049/pandapipes-0.19.0.tar.gz", hash = "sha256:8d8684bd9d1a7903e855b6faed50c1b3c69ba877b055f9063f0df3482912154b", size = 1469535, upload-time = "2026-12-21T23:27:15.167Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/fe/4d/2df037aaa3cc0bc2c64a4e04c94aa917384a4eda8bf483790a836dd39e11/pandapipes-0.18.0-py3-none-any.whl", hash = "sha256:82008c15abbbf16886f0314e20f2989f335e5c858aab4baaf477324ed122c23d", size = 1689665, upload-time = "2026-11-16T23:47:06.101Z" },
+    { url = "https://files.pythonhosted.org/packages/c7/d7/8d4129d6cc2312d0bcc940dbce0cce6a66b8144867e1bd160f14dbe226d2/pandapipes-0.19.0-py3-none-any.whl", hash = "sha256:f52b3ca1e418af9535607dc4c7533cb6bd3ebbc68ae6e471dc0dd0719ac55fec", size = 1708344, upload-time = "2026-12-21T23:27:13.919Z" },
 ]
 
 [[package]]
@@ -385,7 +385,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "numpy", specifier = ">=2" },
-    { name = "pandapipes", specifier = "==0.18.0" },
+    { name = "pandapipes", specifier = "==0.19.0" },
 ]
 
 [[package]]

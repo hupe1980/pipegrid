@@ -5,8 +5,9 @@
 //! Heijde, B. et al. (2017), Energy Conversion and Management 151:158–169,
 //! doi:10.1016/j.enconman.2017.08.072). A pipe holds [`Parcel`]s whose temperature along the
 //! pipe is `base + swing·exp(−e)`, `e` linear in position. Cooling towards surroundings at
-//! `T_a` with rate `k = U′·L/(M·c_p)`, splitting and entering all keep that form, so nothing is
-//! discretised in space or time.
+//! `T_a` with rate `k = U′·L/(M·c_p)`, splitting and entering all keep that form, so a pipe is
+//! not discretised in space or time. Where streams meet, and where one pipe hands over to the
+//! next, the water passes on as its mean over the step.
 //!
 //! The flow-weighted mean temperature leaving during a step is affine in the entering one,
 //! `T_out = a·T_in + b`, the form of a steady element ([`super::thermal`]). With constant
@@ -20,7 +21,7 @@ use std::collections::VecDeque;
 use crate::math::{exp, exp_m1};
 
 /// Parcels a pipe may hold. Beyond it, the neighbours that differ least merge.
-const MAX_PARCELS: usize = 128;
+const MAX_PARCELS: usize = 512;
 
 /// Water in order from the pipe's `from` end to its `to` end.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -261,9 +262,11 @@ impl Water {
         })
     }
 
-    /// The temperature at the `from` or `to` end of pipe `i`; `None` for a pipe without volume.
-    pub(crate) fn end(&self, i: usize, to: bool) -> Option<f64> {
-        self.pipes.get(i)?.end(to)
+    /// The mean temperature over the next step of the water standing at the `from` or `to` end of
+    /// pipe `i`; `None` for a pipe without volume.
+    pub(crate) fn standing(&self, i: usize, to: bool, mv: Move) -> Option<f64> {
+        let c = self.pipes.get(i)?;
+        Some(mv.ambient + (c.end(to)? - mv.ambient) * mean_exp(0.0, mv.loss / c.mass * self.dt))
     }
 }
 
@@ -346,8 +349,8 @@ mod tests {
         let slow = Move { flow: 0.01, ambient: TA, loss: 0.0 };
         let mut c = Water::steady(1.0, [(100.0, slow, 320.0)].into_iter()).pipes.remove(0);
         let mut expected = 100.0 * 320.0;
-        for k in 0..5000 {
-            let t_in = if k < 2500 { 320.0 } else { 350.0 } + 0.1 * f64::from(k % 7);
+        for k in 0..12_000 {
+            let t_in = if k < 9500 { 320.0 } else { 350.0 } + 0.1 * f64::from(k % 7);
             let (a, b) = c.transfer(slow, 1.0);
             expected += 0.01 * (t_in - (a * t_in + b));
             c.advance(slow, t_in, 1.0);

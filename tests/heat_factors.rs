@@ -15,7 +15,7 @@ fn network() -> Network {
 #[test]
 fn shared_factors_start_from_base() {
     let net = network();
-    let batch = Batch::new(4).broadcast(Kind::Consumer, "heat_factor", &[1, 0], vec![0.5, 2., f64::NAN, 0.]);
+    let batch = Batch::new(4).broadcast(Kind::Consumer, "heat_factor", &[1, 0], vec![0.5, 2., 1., 0.]);
     let result = net.solve_batch(&batch, &Options::default()).unwrap();
     for (i, expected) in [175., 700., 350., 0.].into_iter().enumerate() {
         assert_eq!(result.summary(i).unwrap().consumer_heat, kw(expected));

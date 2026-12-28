@@ -72,13 +72,14 @@ mod math;
 mod model;
 mod pandapipes;
 mod results;
+mod route;
 mod service;
 mod solve;
 mod supply;
 pub mod units;
 mod validate;
 
-pub use batch::{BLOCK, Batch, BatchColumn, BatchSolution, BatchTable, Profile, Scenario};
+pub use batch::{BLOCK, Batch, BatchColumn, BatchSolution, BatchTable, Cancel, Profile, Scenario};
 pub use calibrate::{Calibration, Factor, Group, Quantity, Score, Sensor};
 pub use error::{ElementRef, Error, Kind, NotConverged, Problem, Stage};
 pub use fluid::{Fluid, Property};
@@ -86,11 +87,11 @@ pub use gerg::Component;
 pub use limits::Limits;
 pub use model::{
     Consumer, ConsumerControl, ConsumerId, Element, Feed, FeedId, Junction, JunctionId, Network, Pipe,
-    PipeId, Plant, PlantControl, PlantId, Pump, PumpCurve, PumpId, Sink, SinkId, Source, SourceId, Valve,
-    ValveId,
+    PipeId, Plant, PlantControl, PlantId, Pump, PumpCurve, PumpId, Sink, SinkDemand, SinkId, Source,
+    SourceId, Valve, ValveId,
 };
 pub use results::{
-    Column, ConsumerResult, FeedResult, JunctionResult, PipeResult, PlantResult, PumpResult, Report,
+    Column, ConsumerResult, ExternalFlow, JunctionResult, PipeResult, PlantResult, PumpResult, Report,
     Solution, Summary, TABLE_KINDS, Table, Values, ValveResult,
 };
 pub use service::{Coverage, Service, ServiceCheck, ServiceReport, ServiceStatus, Witness};
@@ -112,6 +113,8 @@ mod docs {
     struct TimeSeries;
     #[doc = include_str!("../site/content/docs/service.md")]
     struct ServiceGuide;
+    #[doc = include_str!("../site/content/docs/pressure-diagram.md")]
+    struct PressureDiagram;
     #[doc = include_str!("../site/content/docs/gas.md")]
     struct Gas;
     #[doc = include_str!("../site/content/docs/transport-delays.md")]

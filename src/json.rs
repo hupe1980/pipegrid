@@ -16,7 +16,7 @@ use crate::gerg::Component;
 use crate::limits::Limits;
 use crate::model::{
     Consumer, ConsumerControl, Feed, Junction, JunctionId, Network, Pipe, Plant, PlantControl, Pump,
-    PumpCurve, Sink, Source, Valve,
+    PumpCurve, Sink, SinkDemand, Source, Valve,
 };
 use crate::units::{
     JoulesPerMetreKelvin, Kelvin, KelvinDelta, KilogramsPerSecond, Metres, PA_PER_BAR, Pascals, Watts,
@@ -92,13 +92,39 @@ struct File {
     consumers: Vec<ConsumerJson>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 #[serde(untagged)]
 enum FluidJson {
     Name(String),
     Custom(CustomFluid),
     Mixture(MixtureJson),
     Gas(GasJson),
+}
+
+/// The form follows from the keys, so that an error names the field that is wrong.
+impl<'de> Deserialize<'de> for FluidJson {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<FluidJson, D::Error> {
+        use serde::de::Error as _;
+        let v = serde_json::Value::deserialize(d)?;
+        let has = |key: &str| v.get(key).is_some();
+        if let Some(name) = v.as_str() {
+            Ok(FluidJson::Name(name.to_owned()))
+        } else if has("composition") {
+            serde_json::from_value(v)
+                .map(FluidJson::Mixture)
+                .map_err(|e| D::Error::custom(format!("fluid: {e}")))
+        } else if has("normal_density_kg_per_m3") {
+            serde_json::from_value(v).map(FluidJson::Gas).map_err(|e| D::Error::custom(format!("fluid: {e}")))
+        } else if v.is_object() {
+            serde_json::from_value(v).map(FluidJson::Custom).map_err(|e| {
+                D::Error::custom(format!(
+                    "fluid: {e} (a liquid; a gas has \"composition\" or \"normal_density_kg_per_m3\")"
+                ))
+            })
+        } else {
+            Err(D::Error::custom("fluid: must be a name or an object"))
+        }
+    }
 }
 
 /// A real gas by its composition.
@@ -111,17 +137,17 @@ struct MixtureJson {
     composition: BTreeMap<String, f64>,
 }
 
-/// A gas of the user's own: ideal, or with a linear compressibility.
+/// A gas of the user's own by its normal density: ideal, or with a linear K number.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GasJson {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     name: Option<String>,
-    molar_mass_g_per_mol: f64,
+    normal_density_kg_per_m3: f64,
     viscosity_pa_s: f64,
-    /// `[z0, slope per bar]`: Z = z0 + slope·p with p absolute in bar.
+    /// `[k0, slope per bar]`: K = k0 + slope·p with p absolute in bar.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    compressibility_linear_bar: Option<[f64; 2]>,
+    k_number_linear_bar: Option<[f64; 2]>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -134,12 +160,33 @@ struct CustomFluid {
     heat_capacity_j_per_kgk: PropertyJson,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize)]
 #[serde(untagged)]
 enum PropertyJson {
     Constant(f64),
     Linear { linear_k: [f64; 2] },
     Table { table_c: Vec<[f64; 2]> },
+}
+
+impl<'de> Deserialize<'de> for PropertyJson {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<PropertyJson, D::Error> {
+        use serde::de::Error as _;
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Fields {
+            linear_k: Option<[f64; 2]>,
+            table_c: Option<Vec<[f64; 2]>>,
+        }
+        let v = serde_json::Value::deserialize(d)?;
+        if let Some(x) = v.as_f64() {
+            return Ok(PropertyJson::Constant(x));
+        }
+        match serde_json::from_value(v).map_err(D::Error::custom)? {
+            Fields { linear_k: Some(linear_k), table_c: None } => Ok(PropertyJson::Linear { linear_k }),
+            Fields { linear_k: None, table_c: Some(table_c) } => Ok(PropertyJson::Table { table_c }),
+            _ => Err(D::Error::custom("a property is a number, \"linear_k\" or \"table_c\"")),
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -229,6 +276,9 @@ struct FeedJson {
     pressure_bar: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     temperature_c: Option<f64>,
+    /// The gas it delivers, as the network's fluid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fluid: Option<FluidJson>,
     #[serde(default = "yes")]
     in_service: bool,
 }
@@ -239,7 +289,11 @@ struct SinkJson {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     name: Option<String>,
     junction: usize,
-    mdot_kg_per_s: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mdot_kg_per_s: Option<f64>,
+    /// On the superior calorific value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    power_kw: Option<f64>,
     #[serde(default = "yes")]
     in_service: bool,
 }
@@ -253,6 +307,9 @@ struct SourceJson {
     mdot_kg_per_s: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     temperature_c: Option<f64>,
+    /// The gas it delivers, as the network's fluid.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fluid: Option<FluidJson>,
     #[serde(default = "yes")]
     in_service: bool,
 }
@@ -289,7 +346,8 @@ fn c_to_k(c: f64) -> crate::units::Kelvin {
 const H: f64 = 3600.0;
 
 impl Network {
-    /// Load a network from pipegrid JSON with the default [`Limits`].
+    /// Load a network from pipegrid JSON with the default [`Limits`]. A file written by
+    /// pandapipes, told by its content, is read as by [`Network::from_pandapipes_json`].
     ///
     /// # Errors
     ///
@@ -305,6 +363,10 @@ impl Network {
     /// As [`Network::from_json`].
     pub fn from_json_with(text: &str, limits: &Limits) -> Result<Network, Error> {
         limits.check_bytes(text.len())?;
+        let head = text.as_bytes().get(..4096).unwrap_or(text.as_bytes());
+        if head.windows(15).any(|w| w == b"\"pandapipesNet\"") {
+            return Network::from_pandapipes_json_with(text, limits);
+        }
         let file: File = serde_json::from_str(text)
             .map_err(|e| Error::Parse { format: FORMAT, message: e.to_string() })?;
         if file.format != FORMAT || file.version != VERSION {
@@ -356,6 +418,61 @@ impl Network {
     /// alternative fields conflict (a consumer with both `dt_k` and `return_c`);
     /// [`Error::Unsupported`] for [`Kind::Network`] and [`Kind::Fluid`].
     pub fn add_json(&mut self, kind: Kind, element: &str) -> Result<usize, Error> {
+        let id = self.count(kind);
+        let mut one = Network::one_json(kind, id, element)?;
+        self.junctions.append(&mut one.junctions);
+        self.pipes.append(&mut one.pipes);
+        self.valves.append(&mut one.valves);
+        self.pumps.append(&mut one.pumps);
+        self.plants.append(&mut one.plants);
+        self.feeds.append(&mut one.feeds);
+        self.sinks.append(&mut one.sinks);
+        self.sources.append(&mut one.sources);
+        self.consumers.append(&mut one.consumers);
+        Ok(id)
+    }
+
+    /// Replace one element by a pipegrid JSON object, the form [`Self::add_json`] takes and
+    /// [`Self::element_json`] gives. On an error the network is unchanged.
+    ///
+    /// ```
+    /// use pipegrid::{Kind, Network};
+    /// let mut net = Network::new();
+    /// net.add_json(Kind::Junction, "{}")?;
+    /// net.replace_json(Kind::Junction, 0, r#"{"elevation_m": 4}"#)?;
+    /// assert!(net.element_json(Kind::Junction, 0)?.contains(r#""elevation_m":4"#));
+    /// assert!(net.replace_json(Kind::Junction, 1, "{}").is_err());
+    /// # Ok::<(), pipegrid::Error>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::add_json`], and [`Error::Unsupported`] if there is no element at `index`.
+    pub fn replace_json(&mut self, kind: Kind, index: usize, element: &str) -> Result<(), Error> {
+        /// Put the only element of `one` at `index`.
+        fn put<T>(all: &mut [T], index: usize, one: Vec<T>) {
+            if let (Some(old), Some(new)) = (all.get_mut(index), one.into_iter().next()) {
+                *old = new;
+            }
+        }
+        let one = Network::one_json(kind, index, element)?;
+        if index >= self.count(kind) {
+            return Err(no_element(kind, index));
+        }
+        put(&mut self.junctions, index, one.junctions);
+        put(&mut self.pipes, index, one.pipes);
+        put(&mut self.valves, index, one.valves);
+        put(&mut self.pumps, index, one.pumps);
+        put(&mut self.plants, index, one.plants);
+        put(&mut self.feeds, index, one.feeds);
+        put(&mut self.sinks, index, one.sinks);
+        put(&mut self.sources, index, one.sources);
+        put(&mut self.consumers, index, one.consumers);
+        Ok(())
+    }
+
+    /// A network of one element, which errors call `id`.
+    fn one_json(kind: Kind, id: usize, element: &str) -> Result<Network, Error> {
         fn parse<T: for<'de> Deserialize<'de>>(text: &str) -> Result<T, Error> {
             serde_json::from_str(text).map_err(|e| Error::Parse { format: FORMAT, message: e.to_string() })
         }
@@ -377,24 +494,14 @@ impl Network {
             }
         }
         let mut problems = Vec::new();
-        let mut one = build(file, &mut problems);
-        let id = self.count(kind);
-        if !problems.is_empty() {
-            for p in &mut problems {
-                p.element.index = id;
-            }
-            return Err(Error::Invalid(problems));
+        let one = build(file, &mut problems);
+        if problems.is_empty() {
+            return Ok(one);
         }
-        self.junctions.append(&mut one.junctions);
-        self.pipes.append(&mut one.pipes);
-        self.valves.append(&mut one.valves);
-        self.pumps.append(&mut one.pumps);
-        self.plants.append(&mut one.plants);
-        self.feeds.append(&mut one.feeds);
-        self.sinks.append(&mut one.sinks);
-        self.sources.append(&mut one.sources);
-        self.consumers.append(&mut one.consumers);
-        Ok(id)
+        for p in &mut problems {
+            p.element.index = id;
+        }
+        Err(Error::Invalid(problems))
     }
 
     /// One input element as a compact pipegrid JSON object, in the same units as
@@ -418,9 +525,7 @@ impl Network {
             Kind::Consumer => self.consumers.get(index).map(consumer_json).map(encode),
             Kind::Network | Kind::Fluid => None,
         }
-        .ok_or_else(|| Error::Unsupported {
-            what: format!("no {} element at index {index}", kind.as_str()),
-        })?
+        .ok_or_else(|| no_element(kind, index))?
     }
 
     /// The network as pipegrid JSON (pretty-printed).
@@ -428,6 +533,10 @@ impl Network {
     pub fn to_json(&self) -> String {
         serde_json::to_string_pretty(&write(self)).unwrap_or_default()
     }
+}
+
+fn no_element(kind: Kind, index: usize) -> Error {
+    Error::Unsupported { what: format!("no {} element at index {index}", kind.as_str()) }
 }
 
 fn property(p: PropertyJson) -> Property {
@@ -461,15 +570,15 @@ fn exactly_one(problems: &mut Vec<Problem>, e: ElementRef, fields: &'static str,
     }
 }
 
-#[allow(clippy::too_many_lines)]
-fn build(file: File, problems: &mut Vec<Problem>) -> Network {
-    let fluid = match file.fluid {
+/// A fluid, of the network or of `element`.
+fn read_fluid(json: FluidJson, element: &ElementRef, problems: &mut Vec<Problem>) -> Fluid {
+    match json {
         FluidJson::Name(name) if name == "water" => Fluid::water(),
         FluidJson::Name(name) if name == "methane" => Fluid::methane(),
         FluidJson::Name(name) if name == "hydrogen" => Fluid::hydrogen(),
         FluidJson::Name(name) => {
             problems.push(Problem {
-                element: ElementRef::new(Kind::Fluid, 0, None),
+                element: element.clone(),
                 field: "fluid",
                 rule: format!("names \"{}\", which is not built in", crate::error::escape(&name)),
                 fix: "use \"water\", \"methane\" or \"hydrogen\", or give the properties of your own".into(),
@@ -478,9 +587,8 @@ fn build(file: File, problems: &mut Vec<Problem>) -> Network {
         }
         FluidJson::Gas(g) => {
             let name = g.name.as_deref().unwrap_or("gas");
-            let (m, mu) = (g.molar_mass_g_per_mol * 1e-3, g.viscosity_pa_s);
-            let [z0, slope] = g.compressibility_linear_bar.unwrap_or([1.0, 0.0]);
-            Fluid::linear_gas(name, m, mu, z0, slope / PA_PER_BAR)
+            let [k0, slope] = g.k_number_linear_bar.unwrap_or([1.0, 0.0]);
+            Fluid::linear_gas(name, g.normal_density_kg_per_m3, g.viscosity_pa_s, k0, slope / PA_PER_BAR)
         }
         FluidJson::Mixture(g) => {
             let mut parts = Vec::new();
@@ -489,7 +597,7 @@ fn build(file: File, problems: &mut Vec<Problem>) -> Network {
                     parts.push((c, fraction));
                 } else {
                     problems.push(Problem {
-                        element: ElementRef::new(Kind::Fluid, 0, None),
+                        element: element.clone(),
                         field: "composition",
                         rule: format!("names \"{}\", which is not a component", crate::error::escape(&name)),
                         fix: format!("use {}", Component::ALL.map(Component::name).join(", ")),
@@ -504,7 +612,12 @@ fn build(file: File, problems: &mut Vec<Problem>) -> Network {
             property(c.viscosity_pa_s),
             property(c.heat_capacity_j_per_kgk),
         ),
-    };
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn build(file: File, problems: &mut Vec<Problem>) -> Network {
+    let fluid = read_fluid(file.fluid, &ElementRef::new(Kind::Fluid, 0, None), problems);
     let mut net = Network::with_fluid(fluid);
     net.ambient = c_to_k(file.ambient_c);
     net.junctions = file
@@ -582,31 +695,43 @@ fn build(file: File, problems: &mut Vec<Problem>) -> Network {
     net.feeds = file
         .feeds
         .into_iter()
-        .map(|f| Feed {
+        .enumerate()
+        .map(|(i, f)| Feed {
             junction: JunctionId(f.junction),
             pressure: Pascals(f.pressure_bar * PA_PER_BAR),
             temperature: f.temperature_c.map(c_to_k),
+            fluid: f
+                .fluid
+                .map(|x| read_fluid(x, &ElementRef::new(Kind::Feed, i, f.name.as_deref()), problems)),
             in_service: f.in_service,
             name: f.name,
         })
         .collect();
-    net.sinks = file
-        .sinks
-        .into_iter()
-        .map(|s| Sink {
+    for (i, s) in file.sinks.into_iter().enumerate() {
+        let e = ElementRef::new(Kind::Sink, i, s.name.as_deref());
+        let given = usize::from(s.mdot_kg_per_s.is_some()) + usize::from(s.power_kw.is_some());
+        exactly_one(problems, e, "mdot_kg_per_s, power_kw", given);
+        net.sinks.push(Sink {
             junction: JunctionId(s.junction),
-            mass_flow: KilogramsPerSecond(s.mdot_kg_per_s),
+            demand: match (s.mdot_kg_per_s, s.power_kw) {
+                (None, Some(p)) => SinkDemand::Power(Watts(p * 1e3)),
+                (m, _) => SinkDemand::MassFlow(KilogramsPerSecond(m.unwrap_or(0.0))),
+            },
             in_service: s.in_service,
             name: s.name,
-        })
-        .collect();
+        });
+    }
     net.sources = file
         .sources
         .into_iter()
-        .map(|s| Source {
+        .enumerate()
+        .map(|(i, s)| Source {
             junction: JunctionId(s.junction),
             mass_flow: KilogramsPerSecond(s.mdot_kg_per_s),
             temperature: s.temperature_c.map(c_to_k),
+            fluid: s
+                .fluid
+                .map(|x| read_fluid(x, &ElementRef::new(Kind::Source, i, s.name.as_deref()), problems)),
             in_service: s.in_service,
             name: s.name,
         })
@@ -638,13 +763,14 @@ fn build(file: File, problems: &mut Vec<Problem>) -> Network {
     net
 }
 
-fn write(net: &Network) -> File {
-    let fluid = match (net.fluid.properties(), net.fluid.gas_properties()) {
-        (_, Some(_)) if net.fluid == Fluid::methane() || net.fluid == Fluid::hydrogen() => {
-            FluidJson::Name(net.fluid.name().to_owned())
+/// A fluid as JSON has it.
+fn fluid_json(fluid: &Fluid) -> FluidJson {
+    match (fluid.properties(), fluid.gas_properties()) {
+        (_, Some(_)) if *fluid == Fluid::methane() || *fluid == Fluid::hydrogen() => {
+            FluidJson::Name(fluid.name().to_owned())
         }
         (_, Some(&Gas::Mixture(x))) => FluidJson::Mixture(MixtureJson {
-            name: Some(net.fluid.name().to_owned()),
+            name: Some(fluid.name().to_owned()),
             composition: Component::ALL
                 .iter()
                 .zip(x)
@@ -652,24 +778,27 @@ fn write(net: &Network) -> File {
                 .map(|(c, x)| (c.name().to_owned(), x))
                 .collect(),
         }),
-        (_, Some(&Gas::Linear { molar_mass, viscosity, z0, slope })) => FluidJson::Gas(GasJson {
-            name: Some(net.fluid.name().to_owned()),
-            molar_mass_g_per_mol: molar_mass * 1e3,
+        (_, Some(&Gas::Linear { normal_density, viscosity, k0, slope })) => FluidJson::Gas(GasJson {
+            name: Some(fluid.name().to_owned()),
+            normal_density_kg_per_m3: normal_density,
             viscosity_pa_s: viscosity,
-            compressibility_linear_bar: ((z0, slope) != (1.0, 0.0)).then_some([z0, slope * PA_PER_BAR]),
+            k_number_linear_bar: ((k0, slope) != (1.0, 0.0)).then_some([k0, slope * PA_PER_BAR]),
         }),
         (None, None) => FluidJson::Name("water".into()),
         (Some([(_, d), (_, v), (_, c)]), None) => FluidJson::Custom(CustomFluid {
-            name: Some(net.fluid.name().to_owned()),
+            name: Some(fluid.name().to_owned()),
             density_kg_per_m3: property_json(d),
             viscosity_pa_s: property_json(v),
             heat_capacity_j_per_kgk: property_json(c),
         }),
-    };
+    }
+}
+
+fn write(net: &Network) -> File {
     File {
         format: FORMAT.into(),
         version: VERSION,
-        fluid,
+        fluid: fluid_json(&net.fluid),
         ambient_c: net.ambient.celsius(),
         junctions: net.junctions.iter().map(junction_json).collect(),
         pipes: net.pipes.iter().map(pipe_json).collect(),
@@ -750,6 +879,7 @@ fn feed_json(f: &Feed) -> FeedJson {
         junction: f.junction.0,
         pressure_bar: f.pressure.0 / PA_PER_BAR,
         temperature_c: f.temperature.map(Kelvin::celsius),
+        fluid: f.fluid.as_ref().map(fluid_json),
         in_service: f.in_service,
     }
 }
@@ -758,7 +888,14 @@ fn sink_json(s: &Sink) -> SinkJson {
     SinkJson {
         name: s.name.clone(),
         junction: s.junction.0,
-        mdot_kg_per_s: s.mass_flow.0,
+        mdot_kg_per_s: match s.demand {
+            SinkDemand::MassFlow(m) => Some(m.0),
+            SinkDemand::Power(_) => None,
+        },
+        power_kw: match s.demand {
+            SinkDemand::MassFlow(_) => None,
+            SinkDemand::Power(p) => Some(p.0 / 1e3),
+        },
         in_service: s.in_service,
     }
 }
@@ -769,6 +906,7 @@ fn source_json(s: &Source) -> SourceJson {
         junction: s.junction.0,
         mdot_kg_per_s: s.mass_flow.0,
         temperature_c: s.temperature.map(Kelvin::celsius),
+        fluid: s.fluid.as_ref().map(fluid_json),
         in_service: s.in_service,
     }
 }

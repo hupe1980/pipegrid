@@ -45,7 +45,7 @@ def test_hydrogen_flows_faster_for_the_same_energy() -> None:
 
 
 def test_custom_gases() -> None:
-    ideal = {"molar_mass_g_per_mol": 17.36, "viscosity_pa_s": 1.08e-5}
+    ideal = {"normal_density_kg_per_m3": 0.7745, "viscosity_pa_s": 1.08e-5}
     analysis = {"composition": {"methane": 0.9, "ethane": 0.06, "nitrogen": 0.04}}
     p_ideal = _street(ideal).solve().junctions["p_bar"]
     p_real = _street(analysis).solve().junctions["p_bar"]

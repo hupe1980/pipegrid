@@ -53,10 +53,10 @@ Set `time_step_s` whenever temperatures change. A steady model blames
 
 | Check | What it tells you |
 |---|---|
-| `std_error` of a factor | How far the readings pin it down |
+| `std_error` of a factor | How far the readings pin it down, allowing for misses that last over several readings. A constant offset of a sensor or a wrong length shows only in the check below |
 | `misfit` | About 1: the model explains the readings to within the sensors' noise. Well above 1: something else is wrong |
 | `scores` | Bias, mean absolute, root mean square and largest error per sensor |
-| `InfeasibleError` | The readings cannot tell a group from the others, or its factor leaves 1/100 to 100 |
+| `InfeasibleError` | The readings hardly depend on a group or cannot tell it from the others, or its factor leaves 1/100 to 100 |
 
 Then test it on readings you kept back, from other weather if you can:
 

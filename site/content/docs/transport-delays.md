@@ -69,8 +69,9 @@ print(run.summary["stored_heat_kw"][10])  # heat going into the water in the pip
 ## Which time step should I use?
 
 Take the interval of your schedule, usually 5 to 60 minutes. Along a pipe the method has no
-discretisation error. Streams that meet at a junction mix as step means, which blurs a
-front by up to one step per junction. Halve the step to see the effect on your result.
+discretisation error. Water passes a junction as its mean over the step, which blurs a front
+by up to one step per junction, also between the segments of a pipe drawn in several pieces:
+draw a long pipe as one. Halve the step to see the effect on your result.
 
 ## What happens when cold water arrives?
 
@@ -86,5 +87,6 @@ wall, which slows a front. For steel take 3.9 MJ/(m³·K) times the wall's cross
 
 Transport delays apply to liquids. The lowest supply temperature search and independent
 scenarios are steady. The surroundings have a given temperature: heat stored in the ground
-is not modelled. See [how it is computed](@/docs/methods.md#transport-delays) and
+is not modelled. A pipe that takes more than 512 steps to flush keeps its heat but joins
+neighbouring steps of similar temperature. See [how it is computed](@/docs/methods.md#transport-delays) and
 [how it compares](@/docs/verification.md#transport-delays).

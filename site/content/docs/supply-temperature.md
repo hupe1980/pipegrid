@@ -1,12 +1,12 @@
 +++
 title = "Minimum supply temperature"
-description = "Find the lowest plant temperature that meets consumer targets and identify the limiting station each hour."
+description = "Find the lowest supply temperature of a district heating network that meets every consumer's targets, and the station that limits it each hour."
 weight = 25
 +++
 
 Use `lowest_supply` to find the lowest common plant temperature that meets
-consumer targets in each scenario. This assumes every higher setting through the
-ceiling also works. The search reports contradictory trials but cannot exclude
+consumer targets in each scenario. This assumes every higher setting also works, up to the
+ceiling or the temperature at which the water would boil. The search reports contradictory trials but cannot exclude
 disconnected feasible intervals. To test a specific setting, [check consumer service](@/docs/service.md).
 
 ## Rust
@@ -43,7 +43,7 @@ fn main() -> Result<(), Error> {
         let point = point.as_ref().map_err(Clone::clone)?;
         let by = match point.set_by {
             SetBy::Supply(c) => format!("supply of consumer {}", c.index()),
-            SetBy::ReturnTemperature(c) => format!("return control of consumer {}", c.index()),
+            SetBy::Infeasible(_) => "no feasible flow below".into(),
             SetBy::DifferentialPressure(c) => format!("dp of consumer {}", c.index()),
             SetBy::Floor => "the floor".into(),
         };
@@ -62,7 +62,7 @@ curve = net.lowest_supply(
     ceiling_c=95,
 )
 curve.supply_c  # °C per hour
-curve.set_by  # "supply", "dp", "return" or "floor"
+curve.set_by  # "supply", "dp", "infeasible" or "floor"
 curve.consumer  # the consumer that sets it, -1 at the floor
 report = curve.service()
 h = report.temperature.worst
@@ -77,13 +77,13 @@ Python builder, `.min_supply()` and `.min_dp()` in Rust. Profiles can set them p
 ## Which consumer limits the temperature?
 
 `set_by` describes the trial one tolerance **below** the answer, clamped to
-the floor. The consumer index identifies the station responsible.
+the floor. The consumer index identifies the station responsible, if one is.
 
 | Python | Rust | Meaning |
 |---|---|---|
 | `supply` | `Supply` | The inlet was colder than its minimum. |
 | `dp` | `DifferentialPressure` | Differential pressure fell below the target. |
-| `return` | `ReturnTemperature` | A station could not draw its heat at the fixed return temperature. |
+| `infeasible` | `Infeasible` | The network could not work at all: a station's supply fell to its fixed return temperature, or its flow needed more pressure than the plant holds. |
 | `floor` | `Floor` | The floor itself worked. |
 
 For the margins **at** the answer, use `curve.service()` in either language.
@@ -94,13 +94,24 @@ Read `curve.error(k)` for a failed search. Rust exposes `point.service` on succe
 The smallest margin at the chosen setting can belong to a different station.
 A failed search keeps its error and has no margins.
 
+## How low can the pump lift go?
+
+With one plant that holds a lift, every consumer's differential pressure follows the lift one to
+one, because the flows do not depend on it. One check gives the answer for every hour:
+
+```python
+import numpy as np
+
+study = net.check_service({"consumers": {"heat_kw": demand, "min_dp_bar": np.full(len(demand), 0.5)}})
+lift = net.element("plants", 0)["lift_bar"] - study.pressure["margin_bar"]  # bar per hour
+```
+
 ## What the answer means
 
 - **Served.** Every consumer that draws heat gets at least `min_supply_c` at its inlet and
   `min_dp_bar` across it. Consumers without requirements, without demand or out of service
-  impose nothing, even with fixed circulation.
-  Without any requirement the floor must still solve. Surroundings warmer than the water
-  can deliver a station temperature above the plant setting.
+  impose nothing. Without any requirement the answer is the lowest temperature the network can
+  work at.
 - **Within the tolerance.** The answer serves every consumer and the answer minus the
   tolerance (0.01 K by default) does not, unless it is the floor. The lower
   trial is clamped to the floor. Every answer comes from a converged solve.
@@ -109,8 +120,9 @@ A failed search keeps its error and has no margins.
 - **Plants.** The searched plants (default: all in service) supply the same temperature;
   `SupplySearch::plants` (Python `plants=`) names them, the others keep their own.
 - **Failures.** A scenario that the ceiling does not serve is an error naming the consumer
-  and its shortfall; it does not stop the others. Bad settings (floor above ceiling, a
-  tolerance below 10⁻⁶ K, unknown plants) are reported at once, before any solve.
+  and its shortfall, or the junction whose water would boil first; it does not stop the others.
+  Bad settings (floor above ceiling, a tolerance below 10⁻⁶ K, unknown plants) are reported at
+  once, before any solve.
 - **Steady state.** Each hour is a steady state: the curve is a lower bound for planning,
   not a setpoint schedule. To see what a schedule does with
   travel times, run it with a [time step](@/docs/transport-delays.md).

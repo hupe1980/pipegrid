@@ -20,23 +20,28 @@
 //! `ρ*` in place of `ρ`, so friction, line search and convexity carry over unchanged. The mean
 //! pressure is `p_m = ⅔·(p₁ + p₂ − p₁·p₂/(p₁ + p₂))` (Menon 2005, ch. 2), the weight of the gas
 //! column `2·p_m·ρ_m·g·Δz` (the first order of the exact exponential form, `dP/dz = −2·p·ρ·g`).
+//! Where feeds and sources deliver different gases, the loop also mixes them ([`quality`]).
 //! There is no temperature stage: the loop updates `Z`, `p_m` and `ρ_m` from the pressures
 //! until the pressures are within the pressure tolerance of the fixed point.
 
 pub(crate) mod hydraulic;
+pub(crate) mod quality;
 pub(crate) mod thermal;
 pub(crate) mod transport;
 
 use crate::error::{ElementRef, Error, Kind, NotConverged, Stage};
-use crate::model::{ConsumerControl, ConsumerId, JunctionId, Network, Pipe, PipeId, PlantControl};
+use crate::model::{
+    ConsumerControl, ConsumerId, JunctionId, Network, Pipe, PipeId, PlantControl, SinkDemand,
+};
 use crate::results::{
-    ConsumerResult, FeedResult, JunctionResult, PipeResult, PlantResult, PumpResult, Report, Solution,
+    ConsumerResult, ExternalFlow, JunctionResult, PipeResult, PlantResult, PumpResult, Report, Solution,
     Summary, ValveResult,
 };
 use crate::units::{
     CubicMetresPerSecond, Kelvin, KelvinDelta, KilogramsPerSecond, MetresPerSecond, Pascals, Watts,
 };
-use hydraulic::{Edge, Law};
+use hydraulic::{Column, Edge, Law};
+use quality::Blend;
 use thermal::Transfer;
 use transport::{Move, Water};
 
@@ -88,6 +93,7 @@ impl Network {
     ///
     /// As [`Network::solve`].
     pub fn solve_with(&self, options: &Options) -> Result<Solution, Error> {
+        crate::validate::options(options)?;
         crate::validate::validate(self)?;
         solve(self, options, None, None).map(|(solution, _)| solution)
     }
@@ -226,6 +232,8 @@ pub(crate) struct Start {
     t: Vec<f64>,
     /// Absolute pressures of a gas network (empty for a liquid).
     pa: Vec<f64>,
+    /// The gases' mass shares at every junction (empty where one gas enters).
+    shares: Vec<f64>,
     systems: Option<Box<Systems>>,
 }
 
@@ -237,6 +245,7 @@ impl Start {
             q: self.q.clone(),
             t: self.t.clone(),
             pa: self.pa.clone(),
+            shares: self.shares.clone(),
             systems: None,
         }
     }
@@ -295,6 +304,12 @@ pub(crate) fn fill(solution: &Solution, dt: f64) -> Water {
 /// Flows below this share of the largest one are round-off.
 const NOISE: f64 = 1e-12;
 
+/// Below this share of the largest flow a pipe between two gases holds some of both.
+const STANDING: f64 = 1e-6;
+
+/// A gas below this share of the best calorific value entering the network does not burn.
+const POOR: f64 = 0.01;
+
 /// Solve a validated network, from `start` when it fits the network. With `water` the result is
 /// the mean over one time step, and the water has moved on when the solve succeeds.
 #[allow(clippy::too_many_lines)]
@@ -308,7 +323,7 @@ pub(crate) fn solve(
     let fluid = &net.fluid;
     let ambient = net.ambient.0;
     // A gas network has the ground's temperature throughout.
-    let gas = fluid.gas_at(net.ambient);
+    let mut gas = Blend::new(net, start.as_ref().map(|s| s.shares.as_slice()));
     let stepping = water.is_some();
     // A consumer that may go short for a while instead of failing the step.
     let limited = |c: &crate::model::Consumer| stepping && c.max_flow.is_some();
@@ -335,8 +350,33 @@ pub(crate) fn solve(
         }
     }
     for s in net.sinks.iter().filter(|s| s.in_service) {
-        add(&mut s_base, s.junction.0, -s.mass_flow.0);
+        if let SinkDemand::MassFlow(m) = s.demand {
+            add(&mut s_base, s.junction.0, -m.0);
+        }
     }
+    // Gas customers that need power: their flow follows from the gas that reaches them. A gas
+    // poorer than this is not taken to its limit of ever more flow; the result is checked.
+    let customers: Vec<(usize, usize, f64)> = net
+        .sinks
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.in_service)
+        .filter_map(|(i, s)| match s.demand {
+            SinkDemand::Power(p) if p.0 > 0.0 => Some((i, s.junction.0, p.0)),
+            _ => None,
+        })
+        .collect();
+    let richest = gas.as_ref().map_or(0.0, Blend::richest);
+    if let (Some(&(i, _, _)), true) = (customers.first(), richest <= 0.0) {
+        return Err(does_not_burn(net, i));
+    }
+    let customer_flow = |gas: &Blend, j: usize, power: f64| {
+        if power == 0.0 {
+            return 0.0;
+        }
+        let local = &gas.junction(j).local;
+        power * local.normal_density / local.calorific_value.map_or(0.0, |h| h.0).max(POOR * richest)
+    };
     for s in net.sources.iter().filter(|s| s.in_service) {
         add(&mut s_base, s.junction.0, s.mass_flow.0);
     }
@@ -391,6 +431,9 @@ pub(crate) fn solve(
     for (j, s) in s_base.iter().enumerate() {
         add(&mut demand_at, j, s.abs());
     }
+    for &(_, j, _) in &customers {
+        add(&mut demand_at, j, 1.0);
+    }
     for c in net.consumers.iter().filter(|c| consumer_flows(c)) {
         add(&mut demand_at, c.inlet.0, 1.0);
         add(&mut demand_at, c.outlet.0, 1.0);
@@ -401,6 +444,11 @@ pub(crate) fn solve(
         if d > 0.0 && !supplied.get(j).copied().unwrap_or(false) {
             dead_roots.push(r);
             demand_kg_per_s += s_base.get(j).copied().unwrap_or(0.0).abs();
+        }
+    }
+    if let Some(blend) = &gas {
+        for &(_, j, power) in customers.iter().filter(|c| !supplied.get(c.1).copied().unwrap_or(false)) {
+            demand_kg_per_s += customer_flow(blend, j, power);
         }
     }
     for c in net.consumers.iter().filter(|c| consumer_flows(c)) {
@@ -563,6 +611,8 @@ pub(crate) fn solve(
     // Stagnant water reaches its surroundings: a junction nothing flows into takes the mean
     // ambient temperature of its pipes. Fluid properties are evaluated inside the fluid's
     // range: a stagnant junction may lie outside it without anything flowing there.
+    let range = fluid.range();
+    let props = |t: f64| Kelvin(range.map_or(t, |(lo, hi)| t.clamp(lo.0, hi.0)));
     let mut stagnant = vec![0.0; nj];
     let mut pipes_at = vec![0.0; nj];
     for &(f, to, of) in &active {
@@ -571,10 +621,11 @@ pub(crate) fn solve(
             _ => None,
         } {
             let ta = x.ambient.map_or(ambient, |v| v.0);
+            let mv = pipe_move(net, x, 0.0, props(ta));
             for (j, to_end) in [(f, false), (to, true)] {
                 // Over a time step a still junction has the temperature of the water beside it.
                 let beside = match (&water, of) {
-                    (Some(w), Of::Pipe(i)) => w.end(i, to_end),
+                    (Some(w), Of::Pipe(i)) => w.standing(i, to_end, mv),
                     _ => None,
                 };
                 add(&mut stagnant, j, beside.unwrap_or(ta));
@@ -586,8 +637,6 @@ pub(crate) fn solve(
         *s = if *n > 0.0 { *s / n } else { ambient };
     }
     let mut still = vec![false; nj];
-    let range = fluid.range();
-    let props = |t: f64| Kelvin(range.map_or(t, |(lo, hi)| t.clamp(lo.0, hi.0)));
 
     let mut changes = Vec::new();
     let mut hydraulic_iterations = 0;
@@ -603,21 +652,47 @@ pub(crate) fn solve(
         coupling += 1;
         // Laws from the current temperatures.
         edges.clear();
-        for &(f, to, of) in &active {
+        let largest = q.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+        for (b, &(f, to, of)) in active.iter().enumerate() {
             let tm = props(f64::midpoint(at(&t, f), at(&t, to)));
             let dz = net.junctions.get(to).map_or(0.0, |j| j.elevation.0)
                 - net.junctions.get(f).map_or(0.0, |j| j.elevation.0);
             // The density in the law and the elevation term: ρ and ρ·g·Δz for a liquid, less
             // the atmosphere's difference between the ends (the solve is in gauge pressure);
             // ρ* = M/(2·Z·R·T) and 2·p_m·ρ_m·g·Δz for a gas (in absolute pressure).
-            let (rho, c, mu) = if let Some(g) = &gas {
+            let mut column = None;
+            let (rho, c, mu) = if let Some(blend) = &gas {
+                let g = &blend.branch(f, to, at(&q, b)).gas;
                 let pm = mean_pressure(at(&pa, f), at(&pa, to));
                 let z = g.compressibility(pm);
                 if !(z.is_finite() && z > 0.0) {
-                    return Err(no_gas(fluid, edge_ref(net, of), pm, z));
+                    return Err(no_gas(
+                        &blend.branch(f, to, at(&q, b)).local.fluid,
+                        edge_ref(net, of),
+                        pm,
+                        z,
+                    ));
                 }
                 let rho_m = g.density(pm, z);
-                (rho_m / (2.0 * pm), 2.0 * pm * rho_m * G * dz, g.viscosity(pm, z))
+                let weight = |rho: f64| 2.0 * pm * rho * G * dz;
+                let mut c = weight(rho_m);
+                // Between two gases the column depends on the direction. Where the heavier gas is
+                // below, neither direction may be consistent: the pipe then almost stands still.
+                // Where the lighter one is, both may be: the present one stays. An ideal branch
+                // has no law to stand still in: it holds the gas of its present direction.
+                let ideal = hsys.ideal.get(b).copied().unwrap_or(false);
+                if dz != 0.0 && !ideal && !blend.same(f, to) {
+                    let end = |j: usize| {
+                        let g = &blend.junction(j).gas;
+                        weight(g.density(pm, g.compressibility(pm)))
+                    };
+                    let (entering, leaving) = (end(f), end(to));
+                    if entering > leaving {
+                        c = f64::midpoint(entering, leaving);
+                        column = Some(Column { half: (entering - leaving) / 2.0, band: STANDING * largest });
+                    }
+                }
+                (rho_m / (2.0 * pm), c, g.viscosity(pm, z))
             } else {
                 let rho = fluid.density(tm);
                 (rho, rho * G * dz + at(&atm, to) - at(&atm, f), fluid.viscosity(tm))
@@ -650,7 +725,7 @@ pub(crate) fn solve(
                     rho,
                 },
             };
-            edges.push(Edge { from: f, to, c, law });
+            edges.push(Edge { from: f, to, c, law, column });
         }
         // Consumer flows from the current temperatures. A consumer returning at a fixed
         // temperature draws more the colder its supply, and its supply cools the more slowly it
@@ -660,6 +735,11 @@ pub(crate) fn solve(
         // bounded to a factor of e² per step, else the plain update damped by half at each
         // turn. An iterate whose supply is not above the return asks for four times the flow.
         let mut s = s_base.clone();
+        if let Some(blend) = &gas {
+            for &(_, j, power) in &customers {
+                add(&mut s, j, -customer_flow(blend, j, power));
+            }
+        }
         for (i, c) in net.consumers.iter().enumerate() {
             let m = if consumer_flows(c) {
                 let t_in = at(&t, c.inlet.0);
@@ -741,7 +821,7 @@ pub(crate) fn solve(
             *inj = if fx.is_some() { *inj - sj } else { 0.0 };
         }
 
-        if gas.is_some() {
+        if let Some(blend) = &mut gas {
             // Absolute pressures from the squared ones; the change of the coupling.
             let mut change: f64 = 0.0;
             let mut worst = 0;
@@ -765,10 +845,30 @@ pub(crate) fn solve(
             }
             let error = fixed_point_distance(change, changes.last().copied());
             changes.push(change);
-            if coupling > 1 && error <= options.pressure_tolerance.0 {
+            // The gases follow the new flows.
+            let mixing = if blend.mixes() {
+                let flows = active.iter().zip(&q).map(|(&(f, to, _), &q)| (f, to, q));
+                Some(blend.mix(net, tsys, flows, &injection).map_err(|_| {
+                    singular("the gas mixtures cannot be computed", "report this network as a bug")
+                })?)
+            } else {
+                None
+            };
+            let settled = mixing.as_ref().is_none_or(quality::Change::settled);
+            if coupling > 1 && error <= options.pressure_tolerance.0 && settled {
                 break;
             }
             if coupling >= options.max_coupling_iterations {
+                if let Some(mixing) = mixing.filter(|_| error <= options.pressure_tolerance.0) {
+                    return Err(Error::NotConverged(Box::new(NotConverged {
+                        stage: Stage::Coupling,
+                        iterations: coupling,
+                        residual: mixing.largest.0,
+                        tolerance: mixing.limit,
+                        unit: "kg/s",
+                        worst: Some(junction_ref(net, mixing.largest.1)),
+                    })));
+                }
                 return Err(Error::NotConverged(Box::new(NotConverged {
                     stage: Stage::Coupling,
                     iterations: coupling,
@@ -918,6 +1018,15 @@ pub(crate) fn solve(
         }
     }
 
+    // Every gas customer gets a gas that burns.
+    if let Some(blend) = &gas {
+        for &(i, j, _) in &customers {
+            if blend.junction(j).local.calorific_value.is_none_or(|h| h.0 < POOR * richest) {
+                return Err(does_not_burn(net, i));
+            }
+        }
+    }
+
     // A gas's gauge pressures, and the compressibility model's range.
     if gas.is_some() {
         let limit = fluid.max_pressure();
@@ -953,6 +1062,21 @@ pub(crate) fn solve(
         if pj + at(&atm, j) < 0.0 {
             return Err(below_vacuum(net, j, pj + at(&atm, j)));
         }
+        // Flow of boiling water is outside the model.
+        if let Some(boil) = fluid.vapour_pressure(Kelvin(tj)).filter(|b| pj + at(&atm, j) < b.0) {
+            return Err(Error::Infeasible {
+                element: junction_ref(net, j),
+                message: format!(
+                    "{BOILS}: {:.3} bar absolute is below its vapour pressure of {:.3} bar at {:.2} °C",
+                    (pj + at(&atm, j)) / 1e5,
+                    boil.0 / 1e5,
+                    tj - 273.15
+                ),
+                fix:
+                    "raise the supply pressure, lower the temperature, enlarge the pipes or reduce the demand"
+                        .into(),
+            });
+        }
         let out_of_range = !still.get(j).copied().unwrap_or(false)
             && match range {
                 Some((lo, hi)) => tj < lo.0 - 1e-9 || tj > hi.0 + 1e-9,
@@ -987,7 +1111,6 @@ pub(crate) fn solve(
     let mut valves = vec![None; net.valves.len()];
     let mut pumps = vec![None; net.pumps.len()];
     let mut summary = Summary::default();
-    let rho_n = fluid.normal_density();
     let noise = NOISE * q.iter().fold(0.0_f64, |m, v| m.max(v.abs()));
     // Over a time step: per pipe its move and the temperature entering it.
     let mut moves: Vec<(Move, f64)> = if water.is_some() {
@@ -1006,7 +1129,8 @@ pub(crate) fn solve(
         let (up, down) = if qb >= 0.0 { (f, to) } else { (to, f) };
         let tm = props(f64::midpoint(at(&t, f), at(&t, to)));
         // A gas's density and viscosity at the mean pressure.
-        let (rho, mu) = if let Some(g) = &gas {
+        let local = gas.as_ref().map(|g| g.branch(f, to, qb));
+        let (rho, mu) = if let Some(g) = local.map(|x| &x.gas) {
             let pm = mean_pressure(at(&pa, f), at(&pa, to));
             let z = g.compressibility(pm);
             (g.density(pm, z), g.viscosity(pm, z))
@@ -1057,7 +1181,7 @@ pub(crate) fn solve(
                         heat_loss: Watts(heat_loss),
                         reynolds: re,
                         friction_factor: crate::friction::factor(re, x.roughness.0 / x.diameter.0),
-                        normal_volume_flow: gas.as_ref().map(|_| CubicMetresPerSecond(qb / rho_n)),
+                        normal_volume_flow: local.map(|x| CubicMetresPerSecond(qb / x.local.normal_density)),
                     });
                 }
             }
@@ -1159,23 +1283,50 @@ pub(crate) fn solve(
             exchange(src.junction.0, src.mass_flow.0, src.temperature);
         }
         for sink in net.sinks.iter().filter(|s| s.in_service) {
-            exchange(sink.junction.0, -sink.mass_flow.0, None);
+            if let SinkDemand::MassFlow(m) = sink.demand {
+                exchange(sink.junction.0, -m.0, None);
+            }
         }
     }
+    let is_supplied = |j: JunctionId| supplied.get(j.0).copied().unwrap_or(false);
     let feeds = net
         .feeds
         .iter()
-        .map(|f| {
-            (f.in_service && supplied.get(f.junction.0).copied().unwrap_or(false)).then(|| {
+        .enumerate()
+        .map(|(i, f)| {
+            (f.in_service && is_supplied(f.junction)).then(|| {
                 let m = at(&injection, f.junction.0);
                 if gas.is_none() {
                     exchange(f.junction.0, m, f.temperature);
                 }
-                FeedResult {
-                    mass_flow: KilogramsPerSecond(m),
-                    normal_volume_flow: gas.as_ref().map(|_| CubicMetresPerSecond(m / rho_n)),
-                }
+                // A feed takes the gas of its junction.
+                let of = gas.as_ref().map(|g| if m < 0.0 { g.junction(f.junction.0) } else { g.feed(i) });
+                ExternalFlow::new(m, of.map(|x| &x.local))
             })
+        })
+        .collect();
+    let sinks = net
+        .sinks
+        .iter()
+        .map(|x| {
+            (x.in_service && is_supplied(x.junction)).then(|| {
+                let of = gas.as_ref().map(|g| (g, &g.junction(x.junction.0).local));
+                let m = match (x.demand, of) {
+                    (SinkDemand::MassFlow(m), _) => m.0,
+                    (SinkDemand::Power(p), Some((g, _))) => customer_flow(g, x.junction.0, p.0),
+                    (SinkDemand::Power(_), None) => f64::NAN,
+                };
+                ExternalFlow::new(m, of.map(|x| x.1))
+            })
+        })
+        .collect();
+    let sources = net
+        .sources
+        .iter()
+        .enumerate()
+        .map(|(i, x)| {
+            (x.in_service && is_supplied(x.junction))
+                .then(|| ExternalFlow::new(x.mass_flow.0, gas.as_ref().map(|g| &g.source(i).local)))
         })
         .collect();
     summary.boundary_heat = gas.is_none().then_some(Watts(boundary + correction));
@@ -1248,7 +1399,11 @@ pub(crate) fn solve(
             }
         }
     }
-    let end = Start { branches, q, t, pa, systems: Some(systems) };
+    let mixes = gas.as_ref().is_some_and(Blend::mixes);
+    let (gases, gas_at) = gas.as_ref().map(Blend::results).unwrap_or_default();
+    let is_gas = gas.is_some();
+    let shares = gas.map(Blend::shares).unwrap_or_default();
+    let end = Start { branches, q, t, pa, shares, systems: Some(systems) };
     Ok((
         Solution {
             network: net.clone(),
@@ -1258,17 +1413,23 @@ pub(crate) fn solve(
             pumps,
             plants,
             feeds,
+            sinks,
+            sources,
+            gases,
+            gas_at,
             consumers,
             summary,
             report: Report {
                 version: env!("CARGO_PKG_VERSION"),
-                method: if gas.is_some() {
+                method: if mixes {
+                    "global gradient algorithm on squared pressures with exact line search; linear mixing system; fixed-point coupling of gas mixtures, compressibility and mean pressures"
+                } else if is_gas {
                     "global gradient algorithm on squared pressures with exact line search; fixed-point coupling of compressibility and mean pressures"
                 } else {
                     "global gradient algorithm with exact line search; linear temperature system; fixed-point coupling"
                 },
                 pressure_tolerance: options.pressure_tolerance.0,
-                temperature_tolerance: if gas.is_some() { f64::NAN } else { options.temperature_tolerance.0 },
+                temperature_tolerance: if is_gas { f64::NAN } else { options.temperature_tolerance.0 },
                 coupling_iterations: coupling,
                 hydraulic_iterations,
                 residuals,
@@ -1299,7 +1460,6 @@ fn mean_pressure(a: f64, b: f64) -> f64 {
     2.0 / 3.0 * (a + b - a * b / (a + b))
 }
 
-/// A junction whose absolute pressure `absolute` (Pa) is at or below vacuum.
 /// The mean pressure `p` of an element at which the gas has no compressibility factor.
 fn no_gas(fluid: &crate::fluid::Fluid, element: ElementRef, p: f64, z: f64) -> Error {
     let bar = p / 1e5;
@@ -1313,13 +1473,30 @@ fn no_gas(fluid: &crate::fluid::Fluid, element: ElementRef, p: f64, z: f64) -> E
     Error::Infeasible {
         element,
         message: format!(
-            "the compressibility factor of the {} would be {z:.4} at its mean pressure {bar:.3} bar",
+            "the K number of the {} would be {z:.4} at its mean pressure {bar:.3} bar",
             fluid.name()
         ),
-        fix: "check the gas's compressibility and the feed pressures".into(),
+        fix: "check the gas's K number and the feed pressures".into(),
     }
 }
 
+/// Sink `i` needs power, and the gas that reaches it has none.
+fn does_not_burn(net: &Network, i: usize) -> Error {
+    Error::Infeasible {
+        element: ElementRef::new(Kind::Sink, i, net.sinks.get(i).and_then(|x| x.name.as_deref())),
+        message: "it needs power, and the gas reaching it does not burn".into(),
+        fix: "check the compositions, or give the sink's mass flow".into(),
+    }
+}
+
+const BOILS: &str = "the water would boil";
+
+/// Whether a solve failed because its water is too hot for its pressure.
+pub(crate) fn boils(e: &Error) -> bool {
+    matches!(e, Error::Infeasible { message, .. } if message.starts_with(BOILS))
+}
+
+/// A junction whose absolute pressure `absolute` (Pa) is at or below vacuum.
 fn below_vacuum(net: &Network, j: usize, absolute: f64) -> Error {
     Error::Infeasible {
         element: junction_ref(net, j),

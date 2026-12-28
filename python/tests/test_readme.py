@@ -7,6 +7,7 @@ import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import numpy as np
 import pytest
@@ -92,6 +93,11 @@ def test_the_supply_temperature_guide_runs() -> None:
     namespace: dict[str, object] = {"net": net, "demand": demand}
     for block in _blocks(guide):
         exec(compile(block, str(guide), "exec"), namespace)
+    # With the lift the guide computes, the worst consumer gets exactly what it needs.
+    again = net.solve_batch(
+        {"consumers": {"heat_kw": demand}, "plants": {"lift_bar": namespace["lift"]}}
+    )
+    assert again.consumers["dp_bar"].min(axis=1) == pytest.approx(0.5, abs=1e-6)
     curve = namespace["curve"]
     assert isinstance(curve, pipegrid.SupplyCurve)
     assert curve.failed == 0 and set(curve.consumer) == {1}
@@ -105,7 +111,8 @@ def test_the_gas_guide_runs(capsys: pytest.CaptureFixture[str]) -> None:
     assert isinstance(namespace["solution"], pipegrid.Solution)
     # The numbers the guide quotes.
     out = capsys.readouterr().out
-    assert "(4.6, 3.82)" in out and "(5.58, 4.83)" in out
+    assert "(4.52, 3.79)" in out and "(5.43, 4.76)" in out
+    assert "[0.    0.343 0.343]" in out and "[14.79 13.54 13.54]" in out
 
 
 def test_service_guide_runs() -> None:
@@ -142,3 +149,24 @@ def test_the_calibration_guide_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert isinstance(fit, pipegrid.Calibration)
     assert fit.factors["street"].value == pytest.approx(1.6, abs=0.02)
     assert (tmp_path / "calibrated.json").exists()
+
+
+def test_the_pressure_diagram_is_current(capsys: pytest.CaptureFixture[str]) -> None:
+    """The guide prints what it says, and its chart shows the solved pressures."""
+    guide = ROOT / "site" / "content" / "docs" / "pressure-diagram.md"
+    namespace: dict[str, Any] = {}
+    blocks = [b for b in _blocks(guide) if "matplotlib" not in b]
+    for block in blocks:
+        exec(compile(block, str(guide), "exec"), namespace)
+    said = re.findall(r"^print.*  # (.*)$", "\n".join(blocks), re.MULTILINE)
+    assert capsys.readouterr().out.splitlines() == said
+    chart = ROOT / "site" / "templates" / "components" / "pressure_diagram.html"
+    shown = re.findall(
+        r"<title>(\w+), ([\d,]+) m: ([\d.]+) bar</title>", chart.read_text(encoding="utf-8")
+    )
+    solved = [
+        (line, f"{d:,.0f}", f"{p:.2f}")
+        for line, route in (("Supply", namespace["there"]), ("Return", namespace["home"]))
+        for d, p in zip(route["distance_m"], route["p_bar"], strict=True)
+    ]
+    assert shown == solved

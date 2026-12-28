@@ -33,7 +33,7 @@ pub(crate) struct Transfer {
 /// The fixed structure of the temperature system over the supplied junctions.
 pub(crate) struct System {
     /// Junction → row.
-    pub row: Vec<Option<usize>>,
+    row: Vec<Option<usize>>,
     pattern: Pattern,
     entries: usize,
     /// (row, column, entry position) of the possible couplings (both directions of every
@@ -59,6 +59,80 @@ impl System {
         entries.extend(off);
         let pattern = Pattern::new(n, &entries)?;
         Ok(System { row, pattern, entries: entries.len(), lookup })
+    }
+
+    /// The row of junction `j`; `None` when unsupplied.
+    pub(crate) fn row(&self, j: usize) -> Option<usize> {
+        self.row.get(j).copied().flatten()
+    }
+
+    /// The number of rows.
+    pub(crate) fn size(&self) -> usize {
+        self.row.iter().flatten().count()
+    }
+
+    /// Where the matrix holds what row `down` takes from row `up`.
+    fn entry(&self, down: usize, up: usize) -> Option<usize> {
+        if down == up {
+            return Some(down);
+        }
+        let i = self.lookup.binary_search_by_key(&(down, up), |&(a, b, _)| (a, b)).ok()?;
+        self.lookup.get(i).map(|x| x.2)
+    }
+
+    /// A balance `Σ inflow · (x_j − x_up) = 0` for every row, still without a flow.
+    pub(crate) fn rows(&self) -> Rows<'_> {
+        Rows { sys: self, values: vec![0.0; self.entries] }
+    }
+}
+
+/// Balances of a quantity that junctions mix by mass, the same matrix for every right-hand side.
+pub(crate) struct Rows<'a> {
+    sys: &'a System,
+    values: Vec<f64>,
+}
+
+impl Rows<'_> {
+    /// `mass` flows from junction `up` to junction `down`.
+    pub(crate) fn flow(&mut self, up: usize, down: usize, mass: f64) {
+        if let (Some(d), Some(u)) = (self.sys.row(down), self.sys.row(up)) {
+            self.inflow(d, mass);
+            if let Some(k) = self.sys.entry(d, u) {
+                add(&mut self.values, k, -mass);
+            }
+        }
+    }
+
+    /// `mass` enters row `r` from outside.
+    pub(crate) fn inflow(&mut self, r: usize, mass: f64) {
+        add(&mut self.values, r, mass);
+    }
+
+    /// Solve for every right-hand side (what enters from outside), in place.
+    pub(crate) fn solve(mut self, rhs: &mut [Vec<f64>]) -> Result<(), Singular> {
+        // Each row divided by its diagonal: junctions with little flow weigh as much as others.
+        let n = self.sys.size();
+        let diagonal: Vec<f64> = self.values.iter().take(n).copied().collect();
+        let scale = |r: usize| diagonal.get(r).copied().unwrap_or(f64::NAN);
+        for (r, v) in self.values.iter_mut().take(n).enumerate() {
+            *v /= scale(r);
+        }
+        for &(down, _, k) in &self.sys.lookup {
+            if let Some(v) = self.values.get_mut(k) {
+                *v /= scale(down);
+            }
+        }
+        let factor = self.sys.pattern.factor(&self.values)?;
+        for rhs in rhs {
+            for (r, v) in rhs.iter_mut().enumerate() {
+                *v /= scale(r);
+            }
+            factor.solve_vec(rhs);
+            if !rhs.iter().all(|v| v.is_finite()) {
+                return Err(Singular);
+            }
+        }
+        Ok(())
     }
 }
 
@@ -135,14 +209,7 @@ pub(crate) fn solve(
         let t0 = tr.a * t.get(tr.up).copied().unwrap_or(f64::NAN) + tr.b;
         let (h0, c0) = lin(t0);
         let w = tr.mass * c0 * tr.a / x;
-        if rd == ru {
-            add(&mut values, rd, -w);
-        } else if let Some(&(_, _, k)) = sys
-            .lookup
-            .binary_search_by_key(&(rd, ru), |&(a, b, _)| (a, b))
-            .ok()
-            .and_then(|i| sys.lookup.get(i))
-        {
+        if let Some(k) = sys.entry(rd, ru) {
             add(&mut values, k, -w);
         }
         add(&mut rhs, rd, tr.mass * (h0 - c0 * t0 + c0 * tr.b) / x);

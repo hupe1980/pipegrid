@@ -1,6 +1,6 @@
 +++
-title = "Python and NumPy"
-description = "Simulate district heating or gas networks in Python. Inspect a single hour or export results to NumPy, pandas or Polars."
+title = "Python guide"
+description = "Simulate district heating and gas networks in Python: build or load a network, solve it, try variants and read results in NumPy, pandas or Polars."
 weight = 60
 +++
 
@@ -38,15 +38,26 @@ method returns the new element's id, its row in the result table.
 | `junctions(n)` | | `elevation_m` |
 | `pipe(from_, to)` | `length_m`, `inner_diameter_mm` | `roughness_mm`, `heat_loss_w_per_mk`, `ambient_c`, `loss_coefficient`, `wall_capacity_j_per_mk` |
 | `valve(from_, to)` | `diameter_mm` | `loss_coefficient`, `open` |
-| `pump(from_, to)` | `lift_bar=(a0, a1, a2)`, `V` in m³/h | |
+| `pump(from_, to)` | `lift_bar`: a constant or `(a0, a1, a2)`, `V` in m³/h | |
 | `plant(inlet, outlet)` | `supply_pressure_bar`, `supply_c`, one of `lift_bar`, `mdot_kg_per_s` | |
-| `feed(junction)` | `pressure_bar`, `temperature_c` | |
-| `sink(junction)` | `mdot_kg_per_s` | |
-| `source(junction)` | `mdot_kg_per_s` | `temperature_c` |
+| `feed(junction)` | `pressure_bar`, `temperature_c` (liquids) | `fluid` (gases) |
+| `sink(junction)` | one of `mdot_kg_per_s`, `power_kw` (gases) | |
+| `source(junction)` | `mdot_kg_per_s` | `temperature_c` (liquids), `fluid` (gases) |
 | `consumer(inlet, outlet)` | `heat_kw`, one of `dt_k`, `return_c`, `mdot_kg_per_s` | `min_supply_c`, `min_dp_bar`, `max_mdot_kg_per_s` |
 
 All elements take `name`. All except junctions take `in_service`. `solve()` takes `pressure_tolerance_pa`,
 `temperature_tolerance_k`, `max_iterations` and `max_coupling_iterations`.
+
+## How do I try a variant?
+
+```python
+variant = net.copy()
+variant.update("pipes", 0, inner_diameter_mm=125)
+variant.update("consumers", 0, dt_k=30)  # replaces return_c
+```
+
+`update` names fields as `element` does and leaves the others alone. `None` takes one back to
+its default.
 
 ## Load and save
 
@@ -55,6 +66,7 @@ net = pipegrid.load("network.json")  # pipegrid JSON or pandapipes JSON, told by
 net = pipegrid.loads(text)  # the same from a string
 net = pipegrid.from_pandapipes(pp_net)  # a pandapipes network object
 net.save("network.json")  # pipegrid JSON
+variant = net.copy()  # independent of net; networks also pickle
 ```
 
 `load` takes only a path and `loads` only text, so a string from elsewhere is never opened
@@ -83,32 +95,33 @@ solution.summary["heat_loss_kw"]
 solution.summary["heat_residual_kw"]  # heat surplus after demand and losses
 solution.report["hydraulic_iterations"]
 solution.service().status  # check targets on this liquid solution
+print(solution.consumers)  # the first ten rows
 ```
 
 A `Table` maps column names to arrays; the columns are those of the
 [result tables](@/docs/model.md). `NaN` marks a value that does not exist, such as the
 pressure of an unsupplied junction. `solution.tables()` gives all of them by name.
 
-Use [`net.check_service()`](@/docs/service.md) to check a fixed schedule. Inspect
-`status`, then `errors`, before interpreting the worst temperature or pressure margin.
-Pass a one-dimensional array to share a profile across selected elements without
-allocating repeated columns. For example, `{"consumers": {"heat_factor": [1, 0.5]}}`
-runs at full then half demand. For individual inputs use a scenario-by-element
-matrix. Supply `id` as a vector of unique non-negative integers. The scenario limit is
-checked before packing the values for Rust.
+`solution.route_to(junction)` and `route_from(junction)` list the way of the water for a
+[pressure diagram](@/docs/pressure-diagram.md).
 
-For unordered cases, pass `independent=True` to `solve_batch`, `check_service`
-or `lowest_supply`. The [batch guide](@/docs/time-series.md#should-i-use-independent-scenarios)
-explains how starting points affect meshed networks.
+## Profiles
 
-Use `net.batch_output_bytes(profiles, columns={"junctions": ["p_bar"]})` to forecast
-retained numeric bytes and pass the same selection to `solve_batch`.
+| Call | Purpose |
+|---|---|
+| `net.solve_batch(profiles)` | [Many scenarios at once](@/docs/time-series.md); with `time_step_s`, [transport delays](@/docs/transport-delays.md) |
+| `net.check_service(profiles)` | [Temperature and pressure margins](@/docs/service.md) of a fixed schedule |
+| `net.lowest_supply(profiles, …)` | [Lowest supply temperature](@/docs/supply-temperature.md) of each scenario |
+| `net.calibrate(profiles, …)` | [Fit the network to sensors](@/docs/calibration.md) |
 
-`net.solve_batch` solves many scenarios at once ([time series](@/docs/time-series.md)) and
-`net.lowest_supply` finds the lowest supply temperature of each
-([supply temperature](@/docs/supply-temperature.md)). `time_step_s` adds
-[transport delays](@/docs/transport-delays.md) and `net.calibrate` fits the network to
-[sensors](@/docs/calibration.md).
+A profile maps a table and a field to values: `{"consumers": {"heat_factor": [1, 0.5]}}` runs at
+full, then half demand. A vector is shared by the elements, a matrix has one column per element,
+and a data frame names them in its columns, by id or name. `"id"` selects elements. A missing
+value (`NaN`, `None`, a mask) is an error that names the scenario.
+
+`independent=True` starts [every scenario on its own](@/docs/time-series.md#should-i-use-independent-scenarios).
+`net.batch_output_bytes(profiles, columns={"junctions": ["p_bar"]})` tells what a batch will keep
+in memory.
 
 For liquids, [check the heat balance](@/docs/methods.md#how-do-i-check-the-heat-balance)
 with `boundary_heat_kw` and `heat_residual_kw`. Both are `None` for gas and
@@ -147,4 +160,5 @@ Every failure is a subclass of `pipegrid.Error` (itself a `ValueError`): `ParseE
 `InterruptedSeriesError` (with `step`). The
 message is the crate's, with control characters escaped.
 
-Parsing and solving release the GIL, so other threads keep running.
+Parsing and solving release the GIL, so other threads keep running. Ctrl-C stops a batch, a
+search or a calibration.

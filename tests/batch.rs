@@ -125,14 +125,48 @@ fn threads_do_not_change_a_bit() {
 }
 
 #[test]
-fn nan_keeps_the_network_value() {
+fn gaps_are_named_instead_of_filled() {
     let net = ring();
-    let batch = Batch::new(2).set(Kind::Consumer, "heat_kw", &[0], vec![f64::NAN, 300.0]);
-    let b = net.solve_batch(&batch, &Options::default()).unwrap();
-    let heat = b.table(Kind::Consumer).unwrap();
-    assert!((heat.get("heat_kw", 0, 0).unwrap() - 150.0).abs() < 1e-6 * 150.0);
-    assert!((heat.get("heat_kw", 1, 0).unwrap() - 300.0).abs() < 1e-6 * 300.0);
-    assert_eq!(batch.network(&net, 0).unwrap(), net);
+    let nan = f64::NAN;
+    let message = |batch: &Batch| net.batch_output_bytes(batch).unwrap_err().to_string();
+    let gap = Batch::new(3).set(Kind::Consumer, "heat_kw", &[1, 0], vec![1., 1., 1., nan, 1., 1.]);
+    let text = message(&gap);
+    assert!(text.contains("consumer 0") && text.contains("heat_kw has no value in scenario 1"), "{text}");
+    assert!(text.contains("set heat_factor there"), "{text}");
+    let text = message(&Batch::new(2).broadcast(Kind::Network, "ambient_c", &[0], vec![nan, 8.]));
+    assert!(text.contains("ambient_c has no value in scenario 0; fill the gap"), "{text}");
+    // A choice of controls needs one of them in every scenario, for every element.
+    let drops = Batch::new(3).broadcast(Kind::Consumer, "dt_k", &[0, 1, 2], vec![20., nan, nan]);
+    let text = message(&drops.clone().broadcast(Kind::Consumer, "return_c", &[2, 1, 0], vec![nan, 45., nan]));
+    assert!(text.contains("dt_k has no value in scenario 2"), "{text}");
+    let text = message(&drops.clone().broadcast(Kind::Consumer, "return_c", &[0, 2], vec![nan, 45., 45.]));
+    assert!(text.contains("consumer 1: `profile` dt_k has no value in scenario 1"), "{text}");
+    net.batch_output_bytes(&drops.broadcast(Kind::Consumer, "return_c", &[2, 1, 0], vec![nan, 45., 45.]))
+        .unwrap();
+    // A profile of nothing is a mistake.
+    let text = message(&Batch::new(1).broadcast(Kind::Consumer, "heat_kw", &[], vec![3.]));
+    assert!(text.contains("consumer heat_kw names no element"), "{text}");
+}
+
+/// A cancelled run ends with its own error, from another thread too.
+#[test]
+fn a_run_can_be_cancelled() {
+    let net = ring();
+    for step in [None, Some(std::time::Duration::from_secs(60))] {
+        let stop = pipegrid::Cancel::new();
+        let mut batch = Batch::new(200_000).cancel_on(&stop);
+        if let Some(step) = step {
+            batch = batch.time_step(step);
+        }
+        let run = std::thread::scope(|scope| {
+            let run = scope.spawn(|| net.solve_batch(&batch, &Options::default()));
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            stop.cancel();
+            run.join().unwrap()
+        });
+        assert_eq!(run.unwrap_err(), Error::Cancelled);
+        assert_eq!(net.check_service(&batch, &Options::default()).unwrap_err(), Error::Cancelled);
+    }
 }
 
 #[test]
@@ -190,19 +224,19 @@ fn profile_problems_are_reported_together() {
 #[test]
 fn wild_values_never_panic() {
     let net = ring();
-    let wild = [f64::INFINITY, -f64::INFINITY, f64::NAN, -1e300, 1e300, 0.0, -0.0, f64::MIN_POSITIVE];
+    let wild = [f64::INFINITY, -f64::INFINITY, -1e300, 1e300, 0.0, -0.0, f64::MIN_POSITIVE];
     let n = wild.len() * 20;
-    // Every tenth scenario keeps the network's values and must solve.
-    let values = |offset: usize| {
-        (0..n).map(|k| if k % 10 == 0 { f64::NAN } else { wild[(k + offset) % wild.len()] }).collect()
+    // Every tenth scenario is ordinary and must solve.
+    let values = |offset: usize, ordinary: f64| {
+        (0..n).map(|k| if k % 10 == 0 { ordinary } else { wild[(k + offset) % wild.len()] }).collect()
     };
     let batch = Batch::new(n)
-        .set(Kind::Consumer, "heat_kw", &[0], values(0))
-        .set(Kind::Consumer, "mdot_kg_per_s", &[1], values(1))
-        .set(Kind::Plant, "supply_c", &[0], values(2))
-        .set(Kind::Plant, "lift_bar", &[0], values(3))
-        .set(Kind::Network, "ambient_c", &[0], values(4))
-        .set(Kind::Pipe, "ambient_c", &[3], values(5))
+        .set(Kind::Consumer, "heat_kw", &[0], values(0, 150.0))
+        .set(Kind::Consumer, "mdot_kg_per_s", &[1], values(1, 1.0))
+        .set(Kind::Plant, "supply_c", &[0], values(2, 80.0))
+        .set(Kind::Plant, "lift_bar", &[0], values(3, 3.0))
+        .set(Kind::Network, "ambient_c", &[0], values(4, 10.0))
+        .set(Kind::Pipe, "ambient_c", &[3], values(5, 8.0))
         .threads(4);
     let b = net.solve_batch(&batch, &Options::default()).unwrap();
     assert_eq!(b.len(), n);
@@ -323,7 +357,7 @@ fn pressure_forecast_and_empty_gas_tables() {
 fn shared_profiles_match_dense_rows() {
     let net = ring();
     let mut values = vec![100.0; BLOCK + 2];
-    values[1] = f64::NAN;
+    values[1] = 150.0;
     values[BLOCK] = -1.0;
     let ids = [2, 0];
     let dense = Batch::new(values.len())
@@ -351,10 +385,6 @@ fn shared_profiles_match_dense_rows() {
         }
     }
     assert!(run(&Batch::new(0).broadcast(Kind::Consumer, "heat_kw", &ids, vec![])).is_empty());
-    assert_eq!(
-        columns(&run(&Batch::new(1).broadcast(Kind::Consumer, "heat_kw", &[], vec![3.]))),
-        columns(&run(&Batch::new(1)))
-    );
     let bad = Batch::new(2).broadcast(Kind::Pipe, "in_service", &ids, vec![1., 2.]);
     assert!(net.batch_output_bytes(&bad).unwrap_err().to_string().contains("scenario 1"));
     let short = Batch::new(2).broadcast(Kind::Consumer, "heat_kw", &ids, vec![1.]);
@@ -368,7 +398,7 @@ fn return_control_confirms_the_temperature_on_a_mesh() {
     let mut net = ring();
     net.fluid = Fluid::constant(988.0, 0.00055, 4180.0);
     let batch = Batch::new(2)
-        .broadcast(Kind::Consumer, "heat_kw", &[2, 0], vec![100.0, f64::NAN])
+        .broadcast(Kind::Consumer, "heat_kw", &[2, 0], vec![100.0, 150.0])
         .columns(&[(Kind::Junction, "t_c")]);
     let temperatures = |options: Options| {
         let run = net.solve_batch(&batch, &options).unwrap();
@@ -386,7 +416,7 @@ fn independent_cases_match_standalone_solves() {
     net.consumers[1].min_supply = Some(celsius(78.4));
     let options = Options::default();
     let mut values = vec![100.0; BLOCK + 2];
-    values[1] = f64::NAN;
+    values[1] = 150.0;
     values[BLOCK] = -1.;
     let series = Batch::new(values.len()).broadcast(Kind::Consumer, "heat_kw", &[2, 0], values);
     let warm = net.check_service(&series, &options).unwrap();

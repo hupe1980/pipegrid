@@ -1,4 +1,4 @@
-from typing import Any, final
+from typing import Any, TypeAlias, final
 
 __all__ = [
     "MAX_BYTES",
@@ -73,121 +73,70 @@ class InterruptedSeriesError(Error):
 
     step: int
 
+_RawProfile: TypeAlias = tuple[str, str, list[int] | None, bool, bytes]
+_RawBatch: TypeAlias = tuple[int, list[_RawProfile], int | None, bool, float | None, int | None]
+_RawOptions: TypeAlias = tuple[float | None, float | None, int | None, int | None]
+_Sensor: TypeAlias = tuple[str, str, int, bytes, float]
+_Score: TypeAlias = tuple[int, float, float, float, int, float]
+
 @final
 class Network:
     @staticmethod
     def from_json(
         text: str, max_bytes: int | None = None, max_elements: int | None = None
     ) -> Network: ...
-    @staticmethod
-    def from_pandapipes_json(
-        text: str, max_bytes: int | None = None, max_elements: int | None = None
-    ) -> Network: ...
+    def copy(self) -> Network: ...
     def add(self, kind_name: str, element: str) -> int: ...
+    def replace(self, table: str, index: int, element: str) -> None: ...
     def element_json(self, table: str, index: int) -> str: ...
+    def names(self, table: str) -> list[str | None]: ...
     def to_json(self) -> str: ...
     def __len__(self) -> int: ...
     def check_scenarios(self, count: int, maximum: int | None) -> None: ...
     def count(self, kind_name: str) -> int: ...
+    def batch_output_bytes(
+        self,
+        raw: _RawBatch,
+        keep: list[str] | None = None,
+        columns: list[tuple[str, str]] | None = None,
+    ) -> int: ...
+    def check_service(self, raw: _RawBatch, solver: _RawOptions) -> ServiceReport: ...
     def solve_batch(
         self,
-        scenarios: int,
-        profiles: list[tuple[str, str, list[int] | None, bool, bytes]],
+        raw: _RawBatch,
+        solver: _RawOptions,
         keep: list[str] | None = None,
         columns: list[tuple[str, str]] | None = None,
         max_output_bytes: int | None = None,
-        threads: int | None = None,
-        independent: bool = False,
-        time_step_s: float | None = None,
-        max_scenarios: int | None = None,
-        pressure_tolerance_pa: float | None = None,
-        temperature_tolerance_k: float | None = None,
-        max_iterations: int | None = None,
-        max_coupling_iterations: int | None = None,
     ) -> BatchSolution: ...
-    def check_service(
-        self,
-        scenarios: int,
-        profiles: list[tuple[str, str, list[int] | None, bool, bytes]],
-        threads: int | None = None,
-        independent: bool = False,
-        time_step_s: float | None = None,
-        max_scenarios: int | None = None,
-        pressure_tolerance_pa: float | None = None,
-        temperature_tolerance_k: float | None = None,
-        max_iterations: int | None = None,
-        max_coupling_iterations: int | None = None,
-    ) -> ServiceReport: ...
-    def batch_output_bytes(
-        self,
-        scenarios: int,
-        profiles: list[tuple[str, str, list[int] | None, bool, bytes]],
-        keep: list[str] | None = None,
-        columns: list[tuple[str, str]] | None = None,
-        max_scenarios: int | None = None,
-    ) -> int: ...
     def score(
-        self,
-        scenarios: int,
-        profiles: list[tuple[str, str, list[int] | None, bool, bytes]],
-        sensors: list[tuple[str, str, int, bytes, float]],
-        threads: int | None = None,
-        time_step_s: float | None = None,
-        max_scenarios: int | None = None,
-        pressure_tolerance_pa: float | None = None,
-        temperature_tolerance_k: float | None = None,
-        max_iterations: int | None = None,
-        max_coupling_iterations: int | None = None,
-    ) -> list[tuple[int, float, float, float, int, float]]: ...
+        self, raw: _RawBatch, sensors: list[_Sensor], solver: _RawOptions
+    ) -> list[_Score]: ...
     def calibrate(
         self,
-        scenarios: int,
-        profiles: list[tuple[str, str, list[int] | None, bool, bytes]],
-        sensors: list[tuple[str, str, int, bytes, float]],
+        raw: _RawBatch,
+        sensors: list[_Sensor],
         groups: list[tuple[str, str, list[int]]],
-        threads: int | None = None,
-        time_step_s: float | None = None,
-        max_scenarios: int | None = None,
-        pressure_tolerance_pa: float | None = None,
-        temperature_tolerance_k: float | None = None,
-        max_iterations: int | None = None,
-        max_coupling_iterations: int | None = None,
-    ) -> tuple[
-        Network,
-        list[tuple[float, float]],
-        list[tuple[int, float, float, float, int, float]],
-        float,
-        int,
-    ]: ...
+        solver: _RawOptions,
+    ) -> tuple[Network, list[tuple[float, float]], list[_Score], float, int]: ...
     def lowest_supply(
         self,
-        scenarios: int,
-        profiles: list[tuple[str, str, list[int] | None, bool, bytes]],
+        raw: _RawBatch,
+        solver: _RawOptions,
         floor_c: float,
         ceiling_c: float,
         tolerance_k: float | None = None,
         plants: list[int] | None = None,
-        threads: int | None = None,
-        independent: bool = False,
-        max_scenarios: int | None = None,
-        pressure_tolerance_pa: float | None = None,
-        temperature_tolerance_k: float | None = None,
-        max_iterations: int | None = None,
-        max_coupling_iterations: int | None = None,
     ) -> SupplyCurve: ...
-    def solve(
-        self,
-        pressure_tolerance_pa: float | None = None,
-        temperature_tolerance_k: float | None = None,
-        max_iterations: int | None = None,
-        max_coupling_iterations: int | None = None,
-    ) -> Solution: ...
+    def solve(self, solver: _RawOptions) -> Solution: ...
 
 @final
 class Solution:
     def service(self) -> ServiceReport: ...
+    def gas(self, junction: int) -> dict[str, float] | None: ...
     def table(self, name: str) -> list[tuple[str, str, Any]]: ...
-    def summary(self) -> dict[str, Any]: ...
+    def route(self, junction: int, from_: bool, /) -> list[tuple[str, str, Any]] | None: ...
+    def summary(self) -> list[tuple[str, str, bytes]]: ...
     def report(self) -> dict[str, Any]: ...
 
 @final

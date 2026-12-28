@@ -1,5 +1,5 @@
 +++
-title = "Getting started"
+title = "Getting started in Rust"
 description = "Install pipegrid, build a district-heating network in Rust or load one from JSON, solve it and read pressures, flows and temperatures."
 weight = 10
 +++
@@ -79,7 +79,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 ```
 
-[The model](@/docs/model.md) describes the JSON format; [From pandapipes](@/docs/pandapipes.md)
+[The model](@/docs/model.md) describes the JSON format; [Import pandapipes networks](@/docs/pandapipes.md)
 what is read from a pandapipes file.
 
 ## Results
@@ -114,8 +114,10 @@ assert_eq!(err.problems().len(), 2);
 |---|---|
 | `Invalid` | the network has problems; each names element, field, rule and fix |
 | `Unsupplied` | a part of the network with demand has no pressure reference |
-| `Infeasible` | the network cannot work as specified: a return temperature above the supply, a pressure below vacuum, two fixed pressures joined without loss |
+| `Infeasible` | the network cannot work as specified: a return temperature above the supply, a pressure below vacuum or at which the water would boil, two fixed pressures joined without loss |
 | `NotConverged` | a stage missed its tolerance; names the stage, iteration, residual and worst element |
+| `Interrupted` | an earlier step of a series with a time step failed, so this one has no start |
+| `Cancelled` | a batch, search or calibration was stopped from outside |
 | `Parse`, `Limit`, `Unsupported` | a file cannot be read, is too large, or uses a component pipegrid does not model |
 
 A part of the network without demand and without a pressure reference is not an error:

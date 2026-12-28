@@ -1,6 +1,5 @@
 """Reordering alternatives must preserve the evidence for each decision."""
 
-import numpy as np
 import pytest
 
 import pipegrid
@@ -16,7 +15,7 @@ def test_reorder() -> None:
             net.pipe(a, b, length_m=250, inner_diameter_mm=100, heat_loss_w_per_mk=0.25)
         if i < 4:
             net.consumer(s[j], r[j], heat_kw=150, return_c=45, min_supply_c=78.4)
-    for values in ([100.0, np.nan, -1.0], [-1.0, np.nan, 100.0]):
+    for values in ([100.0, 150.0, -1.0], [-1.0, 150.0, 100.0]):
         profiles = {"consumers": {"id": [2, 0], "heat_kw": values}}
         results = net.solve_batch(profiles, independent=True, keep=["junctions"], threads=1)
         report = net.check_service(profiles, independent=True, threads=2)

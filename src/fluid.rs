@@ -20,13 +20,16 @@
 //! [`Fluid::linear_gas`] take constants of your own.
 
 use crate::gerg::{Component, DenseViscosity, Fractions, Isotherm, dilute_viscosity};
-use crate::units::{ATMOSPHERE, Kelvin, Pascals, ZERO_CELSIUS};
+use crate::units::{ATMOSPHERE, JoulesPerCubicMetre, Kelvin, Pascals, ZERO_CELSIUS};
 
 /// The molar gas constant, J/(mol·K) (exact in the SI since 2019).
 pub const R: f64 = 8.314_462_618;
 
 /// Normal conditions of a gas's normal volume: 0 °C and 1.01325 bar (DIN 1343).
 pub const NORMAL: (Kelvin, Pascals) = (Kelvin(ZERO_CELSIUS), Pascals(ATMOSPHERE));
+
+/// Density of dry air at [`NORMAL`], kg/m³ (ISO 6976:2016).
+pub(crate) const AIR: f64 = 1.292_923;
 
 /// Temperature range of a gas network's ground temperature, kelvin.
 const GAS_RANGE: (f64, f64) = (ZERO_CELSIUS - 20.0, ZERO_CELSIUS + 50.0);
@@ -116,14 +119,13 @@ fn interpolate(points: &[(f64, f64)], t: f64) -> f64 {
 /// How a gas's compressibility factor and viscosity depend on pressure and temperature.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Gas {
-    /// `Z = z0 + slope·p` with `p` absolute in Pa (pandapipes' and STANET's gas model); 1 for an
-    /// ideal gas.
+    /// A normal density and the K number `K = Z/Z_n = k0 + slope·p` with `p` absolute in Pa.
     Linear {
-        /// kg/mol.
-        molar_mass: f64,
+        /// kg/m³ at [`NORMAL`].
+        normal_density: f64,
         /// Pa·s.
         viscosity: f64,
-        z0: f64,
+        k0: f64,
         slope: f64,
     },
     /// The GERG equation of state, with the mole fractions as given.
@@ -134,9 +136,13 @@ impl Gas {
     /// The gas at `t`, ready for many pressures.
     pub fn at(&self, t: Kelvin) -> GasAt {
         match *self {
-            Gas::Linear { molar_mass, viscosity, z0, slope } => {
-                GasAt { t: t.0, molar_mass, viscosity, law: GasLaw::Linear { z0, slope } }
-            }
+            // ρ = p·M/(K·R·T) with M = ρ_n·R·T_n/p_n is ρ_n·(p/p_n)·(T_n/T)/K.
+            Gas::Linear { normal_density, viscosity, k0, slope } => GasAt {
+                t: t.0,
+                molar_mass: normal_density * R * NORMAL.0.0 / NORMAL.1.0,
+                viscosity,
+                law: GasLaw::Linear { k0, slope },
+            },
             Gas::Mixture(given) => {
                 let sum: f64 = given.iter().sum();
                 let x = given.map(|v| v / sum);
@@ -153,7 +159,7 @@ impl Gas {
 
 #[derive(Clone, Debug)]
 enum GasLaw {
-    Linear { z0: f64, slope: f64 },
+    Linear { k0: f64, slope: f64 },
     Mixture(Box<(Isotherm, DenseViscosity)>),
 }
 
@@ -162,7 +168,7 @@ enum GasLaw {
 pub(crate) struct GasAt {
     /// K.
     t: f64,
-    /// kg/mol.
+    /// kg/mol; for a linear gas the one an ideal gas of its normal density has.
     pub molar_mass: f64,
     /// Pa·s at low pressure.
     viscosity: f64,
@@ -170,10 +176,11 @@ pub(crate) struct GasAt {
 }
 
 impl GasAt {
-    /// Compressibility factor at `p` Pa absolute; `NaN` where a mixture has no gas state.
+    /// Compressibility factor (K number of a linear gas) at `p` Pa absolute; `NaN` where a
+    /// mixture has no gas state.
     pub fn compressibility(&self, p: f64) -> f64 {
         match &self.law {
-            GasLaw::Linear { z0, slope } => z0 + slope * p,
+            GasLaw::Linear { k0, slope } => k0 + slope * p,
             GasLaw::Mixture(m) => m.0.compressibility(p),
         }
     }
@@ -311,15 +318,23 @@ impl Fluid {
     /// `viscosity` (Pa·s, at every temperature).
     #[must_use]
     pub fn ideal_gas(name: &str, molar_mass: f64, viscosity: f64) -> Fluid {
-        Fluid::linear_gas(name, molar_mass, viscosity, 1.0, 0.0)
+        let normal_density = NORMAL.1.0 * molar_mass / (R * NORMAL.0.0);
+        Fluid::linear_gas(name, normal_density, viscosity, 1.0, 0.0)
     }
 
-    /// A gas whose compressibility factor is linear in the absolute pressure,
-    /// `Z = z0 + slope·p` (`slope` per Pa), at every temperature: the model of pandapipes and
-    /// STANET. Molar mass in kg/mol, viscosity in Pa·s.
+    /// A gas given by its density at normal conditions (kg/m³ at 0 °C and 1.01325 bar), its
+    /// dynamic viscosity (Pa·s) and a K number linear in the absolute pressure,
+    /// `K = Z/Z_n = k0 + slope·p` (`slope` per Pa), at every temperature: STANET's gas model.
+    /// Its density is `ρ = ρ_n·(p/p_n)·(T_n/T)/K` (Cerbe, G. & Lendt, B. (2017), Grundlagen der
+    /// Gastechnik, Hanser, ch. 1).
     #[must_use]
-    pub fn linear_gas(name: &str, molar_mass: f64, viscosity: f64, z0: f64, slope: f64) -> Fluid {
-        Fluid::gas(name, Gas::Linear { molar_mass, viscosity, z0, slope })
+    pub fn linear_gas(name: &str, normal_density: f64, viscosity: f64, k0: f64, slope: f64) -> Fluid {
+        Fluid::gas(name, Gas::Linear { normal_density, viscosity, k0, slope })
+    }
+
+    /// What several gases mix to, with mole fractions that add up to 1.
+    pub(crate) fn blend(x: Fractions) -> Fluid {
+        Fluid::gas("mixture", Gas::Mixture(x))
     }
 
     fn gas(name: &str, gas: Gas) -> Fluid {
@@ -340,7 +355,8 @@ impl Fluid {
         }
     }
 
-    /// A gas's molar mass in kg/mol; `None` for a liquid.
+    /// A gas's molar mass in kg/mol; `None` for a liquid. A [`Fluid::linear_gas`] has the one of
+    /// an ideal gas of its normal density.
     #[must_use]
     pub fn molar_mass(&self) -> Option<f64> {
         self.gas_at(NORMAL.0).map(|g| g.molar_mass)
@@ -352,7 +368,8 @@ impl Fluid {
     }
 
     /// A gas's compressibility factor `Z` at absolute pressure `pressure` and temperature `t`;
-    /// 1 for an ideal gas, `NaN` for a liquid and where a mixture has no gas state.
+    /// 1 for an ideal gas, the K number of a [`Fluid::linear_gas`], `NaN` for a liquid and where a
+    /// mixture has no gas state.
     #[must_use]
     pub fn compressibility(&self, pressure: Pascals, t: Kelvin) -> f64 {
         self.gas_at(t).map_or(f64::NAN, |g| g.compressibility(pressure.0))
@@ -375,11 +392,66 @@ impl Fluid {
     /// A gas's density at normal conditions (0 °C, 1.01325 bar), kg/m³; `NaN` for a liquid.
     #[must_use]
     pub fn normal_density(&self) -> f64 {
-        self.gas_density(NORMAL.1, NORMAL.0)
+        match self.gas_properties() {
+            Some(&Gas::Linear { normal_density, .. }) => normal_density,
+            _ => self.gas_density(NORMAL.1, NORMAL.0),
+        }
+    }
+
+    /// The mole fraction of `component`; 0 in a liquid and in a gas without a composition.
+    #[must_use]
+    pub fn fraction(&self, component: Component) -> f64 {
+        self.fractions().and_then(|x| x.get(component as usize).copied()).unwrap_or(0.0)
+    }
+
+    /// A gas's mole fractions, scaled to 1.
+    pub(crate) fn fractions(&self) -> Option<Fractions> {
+        match self.gas_properties()? {
+            Gas::Linear { .. } => None,
+            Gas::Mixture(given) => {
+                let sum: f64 = given.iter().sum();
+                Some(given.map(|v| v / sum))
+            }
+        }
+    }
+
+    /// The superior calorific value: the heat of burning a normal cubic metre with the water
+    /// condensed (ISO 6976:2016; combustion at 25 °C, volume at 0 °C and 1.01325 bar). `None`
+    /// without a composition.
+    ///
+    /// ```
+    /// use pipegrid::Fluid;
+    /// let h = Fluid::methane().calorific_value().unwrap();
+    /// assert!((h.kwh_per_m3() - 11.06).abs() < 0.01);
+    /// ```
+    #[must_use]
+    pub fn calorific_value(&self) -> Option<JoulesPerCubicMetre> {
+        self.calorific_value_at(self.normal_density())
+    }
+
+    /// [`Fluid::calorific_value`] with the normal density already known.
+    pub(crate) fn calorific_value_at(&self, normal_density: f64) -> Option<JoulesPerCubicMetre> {
+        let x = self.fractions()?;
+        let volume = crate::gerg::molar_mass(&x) / normal_density;
+        Some(JoulesPerCubicMetre(crate::gerg::combustion(&x) / volume))
+    }
+
+    /// The density relative to dry air, both at normal conditions (air 1.292923 kg/m³,
+    /// ISO 6976:2016). `None` for a liquid.
+    #[must_use]
+    pub fn relative_density(&self) -> Option<f64> {
+        self.is_gas().then(|| self.normal_density() / AIR)
+    }
+
+    /// The superior Wobbe index, calorific value over the root of the relative density: gases of
+    /// the same index give a burner the same power. `None` without a composition.
+    #[must_use]
+    pub fn wobbe_index(&self) -> Option<JoulesPerCubicMetre> {
+        Some(JoulesPerCubicMetre(self.calorific_value()?.0 / self.relative_density()?.sqrt()))
     }
 
     /// The highest absolute pressure of a gas's compressibility model: 350 bar for a mixture,
-    /// `None` for an ideal or linear gas (whose `Z` is checked to stay positive) or a liquid.
+    /// `None` for an ideal or linear gas (whose `K` is checked to stay positive) or a liquid.
     #[must_use]
     pub fn max_pressure(&self) -> Option<Pascals> {
         match self.gas_properties()? {
@@ -410,6 +482,25 @@ impl Fluid {
             Kind::Gas(_) => Some((Kelvin(GAS_RANGE.0), Kelvin(GAS_RANGE.1))),
             Kind::Custom { .. } => None,
         }
+    }
+
+    /// The absolute pressure below which water boils at `t`; `None` for a liquid not named
+    /// "water", whose vapour pressure is not known, and for a gas. Saturation pressure of IAPWS-IF97, eq. 30
+    /// (Wagner, W. et al. (2000), The IAPWS Industrial Formulation 1997, J. Eng. Gas Turbines
+    /// Power 122(1):150–184, doi:10.1115/1.483186).
+    #[must_use]
+    pub fn vapour_pressure(&self, t: Kelvin) -> Option<Pascals> {
+        if self.is_gas() || self.name != "water" {
+            return None;
+        }
+        // The range of the equation: the triple point to the critical point.
+        let t = t.0.clamp(273.15, 647.096);
+        let x = t - 0.238_555_575_678_49 / (t - 650.175_348_447_98);
+        let a = x * x + 1_167.052_145_276_7 * x - 724_213.167_032_06;
+        let b = -17.073_846_940_092 * x * x + 12_020.824_702_47 * x - 3_232_555.032_233_3;
+        let c = 14.915_108_613_53 * x * x - 4_823.265_736_159_1 * x + 405_113.405_420_57;
+        let root = 2.0 * c / (-b + (b * b - 4.0 * a * c).sqrt());
+        Some(Pascals(1e6 * root * root * root * root))
     }
 
     /// Density in kg/m³ at `t` (for a gas: at 1.01325 bar absolute).
@@ -547,6 +638,16 @@ mod tests {
         assert!(rel(w.density(celsius(80.0)), 971.79) < 2e-4);
         assert!(rel(w.viscosity(celsius(80.0)), 0.3544e-3) < 2e-3);
         assert!(rel(w.heat_capacity(celsius(80.0)), 4196.4) < 1e-3);
+    }
+
+    #[test]
+    fn vapour_pressure_matches_iapws() {
+        // The verification values of IAPWS-IF97, table 35 (300 K), and the normal boiling point.
+        let w = Fluid::water();
+        let p = |t| w.vapour_pressure(t).unwrap().0;
+        assert!((p(Kelvin(300.0)) / 3_536.589_41 - 1.0).abs() < 1e-8);
+        assert!((p(Kelvin(373.124)) / 101_325.0 - 1.0).abs() < 1e-3);
+        assert!(Fluid::constant(1000.0, 1e-3, 4180.0).vapour_pressure(Kelvin(300.0)).is_none());
     }
 
     #[test]

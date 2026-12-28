@@ -7,7 +7,7 @@ import pipegrid
 
 
 def test_shared(ring: pipegrid.Network) -> None:
-    values = np.array([100.0, 0.0, np.nan, 0.0, 120.0])[::2]
+    values = np.array([100.0, 0.0, 110.0, 0.0, 120.0])[::2]
     shared = {"consumers": {"id": [2, 0], "heat_kw": values}}
     dense = {"consumers": {"id": [2, 0], "heat_kw": np.repeat(values[:, None], 2, axis=1)}}
     assert ring.batch_output_bytes(shared, max_scenarios=3) == ring.batch_output_bytes(dense)

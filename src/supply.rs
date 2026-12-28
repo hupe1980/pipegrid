@@ -26,7 +26,7 @@ use crate::error::{ElementRef, Error, Kind, NotConverged, Problem, Stage};
 use crate::model::{ConsumerId, Network, PlantId};
 use crate::results::{Solution, Summary};
 use crate::service::{Service, ServiceReport, eligible};
-use crate::solve::{Options, Start, solve};
+use crate::solve::{Options, Start, boils, solve};
 use crate::units::{Kelvin, KelvinDelta, ZERO_CELSIUS};
 
 /// The most solves one scenario's search may take before it ends in an error.
@@ -164,6 +164,26 @@ impl SupplySearch {
     }
 }
 
+impl SupplySearch {
+    /// A profile that sets the supply temperature the search sets too.
+    fn check_profiles(&self, batch: &Batch) -> Result<(), Error> {
+        let moves = |id: usize| self.plants.as_ref().is_none_or(|p| p.contains(&PlantId(id)));
+        let problems: Vec<Problem> = batch
+            .profiles()
+            .iter()
+            .filter(|p| p.kind == Kind::Plant && p.field == "supply_c")
+            .flat_map(|p| p.ids.iter().copied().filter(|&id| moves(id)))
+            .map(|id| Problem {
+                element: ElementRef::new(Kind::Plant, id, None),
+                field: "supply_c",
+                rule: "has a profile, but the search sets it".into(),
+                fix: "drop the profile, or name only the other plants to search".into(),
+            })
+            .collect();
+        if problems.is_empty() { Ok(()) } else { Err(Error::Invalid(problems)) }
+    }
+}
+
 /// What sets a scenario's lowest supply temperature.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SetBy {
@@ -171,8 +191,10 @@ pub enum SetBy {
     Floor,
     /// This consumer's required supply temperature.
     Supply(ConsumerId),
-    /// The lower trial could not operate this consumer at its fixed return temperature.
-    ReturnTemperature(ConsumerId),
+    /// A tolerance lower the network cannot be operated at all, such as a consumer whose supply
+    /// falls to its fixed return temperature, or a flow whose pressure drop exceeds what the
+    /// plant holds: the consumer at fault, if it is one.
+    Infeasible(Option<ConsumerId>),
     /// This consumer's minimum differential pressure.
     DifferentialPressure(ConsumerId),
 }
@@ -309,10 +331,13 @@ impl Network {
         }
         let fields = batch.check(self)?;
         search.check(self)?;
+        crate::validate::options(options)?;
+        search.check_profiles(batch)?;
         let points = crate::batch::run_blocks(batch, |first, end| {
             let (mut start, mut hint): (Option<Start>, Option<f64>) = (None, None);
             (first..end)
                 .map(|k| {
+                    batch.live()?;
                     let net = batch.apply(self, &fields, k);
                     let result = crate::validate::validate(&net)
                         .and_then(|()| Hour::new(&net, search, options, &mut start, hint).search());
@@ -329,6 +354,7 @@ impl Network {
         .into_iter()
         .flatten()
         .collect();
+        batch.live()?;
         Ok(SupplyCurve {
             network: self.clone(),
             batch: batch.clone(),
@@ -362,13 +388,18 @@ struct Trial {
     /// requirement, `NaN` when the trial gave no value.
     margin_t: f64,
     margin_p: f64,
-    /// Summary and checks from the same solve, or the return-control failure.
+    /// Summary and checks from the same solve, or why the network cannot work at `t`.
     outcome: Result<(Summary, Service), Error>,
 }
 
 impl Trial {
     fn served(&self) -> bool {
         self.margin_t >= 0.0 && self.margin_p >= 0.0
+    }
+
+    /// Too hot for the pressure: the one failure that a lower temperature cures.
+    fn boils(&self) -> bool {
+        self.outcome.as_ref().is_err_and(boils)
     }
 }
 
@@ -434,7 +465,7 @@ impl<'a> Hour<'a> {
         let at = self.evaluate(t)?;
         if at.served() {
             self.lowest_served = Some(self.lowest_served.map_or(t, |hi| hi.min(t)));
-        } else {
+        } else if !at.boils() {
             self.highest_miss = Some(self.highest_miss.map_or(t, |lo| lo.max(t)));
         }
         if matches!((self.highest_miss, self.lowest_served), (Some(lo), Some(hi)) if lo >= hi) {
@@ -456,25 +487,17 @@ impl<'a> Hour<'a> {
             Err(_) if had => solve(&self.net, self.options, None, None),
             r => r,
         };
-        let solution =
-            match result {
-                Ok((solution, end)) => {
-                    *self.start = Some(end);
-                    solution
-                }
-                // A consumer that cannot work at this temperature is not served by it.
-                Err(e) => {
-                    let Error::Infeasible { element, .. } = &e else { return Err(e) };
-                    if element.kind != Kind::Consumer
-                        || !self.net.consumers.get(element.index).is_some_and(|c| {
-                            matches!(c.control, crate::ConsumerControl::ReturnTemperature(_))
-                        })
-                    {
-                        return Err(e);
-                    }
-                    return Ok(Trial { t, margin_t: f64::NAN, margin_p: f64::NAN, outcome: Err(e) });
-                }
-            };
+        let solution = match result {
+            Ok((solution, end)) => {
+                *self.start = Some(end);
+                solution
+            }
+            // A network that cannot work at this temperature is not served by it.
+            Err(e @ Error::Infeasible { .. }) => {
+                return Ok(Trial { t, margin_t: f64::NAN, margin_p: f64::NAN, outcome: Err(e) });
+            }
+            Err(e) => return Err(e),
+        };
         let service = solution.service()?;
         let temp = service.temperature.worst;
         let dp = service.pressure.worst;
@@ -495,7 +518,9 @@ impl<'a> Hour<'a> {
     /// What a trial that does not serve says: its temperature shortfall first.
     fn set_by(&self, lo: &Trial) -> Result<SetBy, Error> {
         match &lo.outcome {
-            Err(Error::Infeasible { element, .. }) => Ok(SetBy::ReturnTemperature(ConsumerId(element.index))),
+            Err(Error::Infeasible { element, .. }) => {
+                Ok(SetBy::Infeasible((element.kind == Kind::Consumer).then_some(ConsumerId(element.index))))
+            }
             Err(e) => Err(e.clone()),
             Ok((_, checks)) => {
                 if let Some(w) = checks.temperature.worst.filter(|w| w.margin.0 < 0.) {
@@ -529,7 +554,9 @@ impl<'a> Hour<'a> {
         let (floor, ceiling, tol) = (self.search.floor.0, self.search.ceiling.0, self.search.tolerance.0);
         if !self.net.consumers.iter().any(eligible) {
             let at = self.trial(floor)?;
-            return self.point(&at, SetBy::Floor);
+            if at.served() {
+                return self.point(&at, SetBy::Floor);
+            }
         }
         // A useful first estimate, never a feasibility bound. Surroundings or
         // another source can raise the temperature above the plant setting.
@@ -551,21 +578,21 @@ impl<'a> Hour<'a> {
                     return self.point(&at, self.set_by(&below)?);
                 }
                 served = Some(below);
-            } else {
+            } else if !at.boils() {
                 unserved = Some(at);
             }
         }
         let ceil = if let Some(at) = served {
             at
         } else {
-            let at = self.trial(ceiling)?;
+            let mut at = self.trial(ceiling)?;
+            if at.boils() {
+                at = self.below_boiling(unserved.as_ref().map_or(lowest, |lo| lo.t), at)?;
+            }
             if !at.served() {
-                // Keep the measured ceiling shortfall if the floor itself is physically
-                // impossible. Numerical failures and contradictory evidence must surface.
-                match self.trial(floor) {
-                    Ok(_) | Err(Error::Infeasible { .. }) => return Err(self.unserved(&at)),
-                    Err(e) => return Err(e),
-                }
+                // Numerical failures and contradictory evidence must surface.
+                self.trial(floor)?;
+                return Err(self.unserved(&at));
             }
             at
         };
@@ -608,6 +635,28 @@ impl<'a> Hour<'a> {
             return Err(self.unresolved());
         }
         self.point(&hi, self.set_by(&lo)?)
+    }
+
+    /// A temperature that serves between `lo` and a ceiling at which the water boils. Too cold
+    /// and too hot close in on it from both sides.
+    fn below_boiling(&mut self, lo: f64, boiling: Trial) -> Result<Trial, Error> {
+        let (mut lo, mut hi) = (lo, boiling);
+        let at = self.trial(lo)?;
+        if at.served() || at.boils() {
+            return Ok(at);
+        }
+        while hi.t - lo > self.search.tolerance.0 {
+            let at = self.trial(f64::midpoint(lo, hi.t))?;
+            if at.served() {
+                return Ok(at);
+            }
+            if at.boils() {
+                hi = at;
+            } else {
+                lo = at.t;
+            }
+        }
+        Ok(hi)
     }
 
     /// The boundary between `lo` (whose `margin` is negative or unknown) and `hi` (non-negative)

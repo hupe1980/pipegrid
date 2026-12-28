@@ -190,3 +190,20 @@ fn one_element_uses_file_units_and_ids() {
         assert!(net.element_json(kind, i).is_err());
     }
 }
+
+/// Hot water at too low a pressure boils, which the model does not cover: an error, not a number.
+#[test]
+fn boiling_water_is_an_error() {
+    let supply = |pressure: f64| {
+        let mut net = Network::new();
+        let [a, b] = net.junctions();
+        net.add(Feed::new(a, bar(pressure), celsius(120.0)));
+        net.add(Pipe::new(a, b, m(100.0), mm(80.0)));
+        net.add(Sink::new(b, kg_per_s(1.0)));
+        net.solve()
+    };
+    // Water boils at 120 °C below 1.987 bar absolute, 0.973 bar gauge.
+    assert!(supply(1.1).is_ok());
+    let e = supply(0.9).unwrap_err();
+    assert!(matches!(e, Error::Infeasible { .. }) && e.to_string().contains("boil"), "{e}");
+}

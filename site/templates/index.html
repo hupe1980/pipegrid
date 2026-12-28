@@ -6,6 +6,15 @@
 <script type="application/ld+json">
 {
   "@context": "https://schema.org",
+  "@type": "WebSite",
+  "name": {{ config.title | json_encode | safe }},
+  "url": {{ (config.base_url ~ "/") | json_encode | safe }},
+  "description": {{ config.description | json_encode | safe }}
+}
+</script>
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
   "@type": "FAQPage",
   "mainEntity": [
     {%- for item in section.extra.faq %}
@@ -45,6 +54,21 @@
       {%- endfor %}
     </dl>
     <p class="note"><a href="{{ get_url(path='@/docs/verification.md') }}">Verification and benchmarks →</a></p>
+  </div>
+</section>
+
+<section class="wrap" aria-labelledby="diagram">
+  <div class="split">
+    <div>
+      <h2 id="diagram" class="section-title">See which pipe costs you the pressure</h2>
+      <p>The last house needs 0.5 bar and gets 0.35. Two calls list the way from the plant and back, and one 65 mm pipe turns out to take more than half of the pump lift.</p>
+      <pre><code>there = solution.route_to(house_inlet)
+home = solution.route_from(house_outlet)
+there["p_bar"] - home["p_bar"]
+# 2.00  1.89  1.82  0.68  0.49  0.35</code></pre>
+      <p><a href="{{ get_url(path='@/docs/pressure-diagram.md') }}">Draw a pressure diagram →</a></p>
+    </div>
+    {{ <pressure_diagram /> }}
   </div>
 </section>
 

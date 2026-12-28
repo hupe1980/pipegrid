@@ -70,7 +70,7 @@ fn check_closed(net: &Network, batch: &Batch, curve: &SupplyCurve) {
         assert_eq!(curve.solution(k).unwrap().summary(), &point.summary, "hour {k}");
         match point.set_by {
             SetBy::Floor => assert_eq!(point.supply, curve.search().floor, "hour {k}"),
-            SetBy::ReturnTemperature(_) => assert!(at(point.supply.0 - tol).is_none()),
+            SetBy::Infeasible(_) => assert!(at(point.supply.0 - tol).is_none()),
             SetBy::Supply(c) => {
                 let below = at(point.supply.0 - tol);
                 let need = scenario.consumers[c.index()].min_supply.unwrap().0;
@@ -129,7 +129,7 @@ fn stations_without_demand_or_out_of_service_impose_nothing() {
     let net = line([55.0, 60.0, 80.0]);
     // The 80 °C station draws nothing in even hours, and is out of service in hour 1.
     let demand: Vec<f64> = (0..6).map(|h| if h % 2 == 0 { 0.0 } else { 100.0 }).collect();
-    let flag: Vec<f64> = (0..6).map(|h| if h == 1 { 0.0 } else { f64::NAN }).collect();
+    let flag: Vec<f64> = (0..6).map(|h| if h == 1 { 0.0 } else { 1.0 }).collect();
     let batch = Batch::new(6).set(Kind::Consumer, "heat_kw", &[2], demand).set(
         Kind::Consumer,
         "in_service",
@@ -294,8 +294,7 @@ fn an_hour_without_a_plant_says_so_and_a_plain_solve_ignores_requirements() {
 #[test]
 fn wild_values_never_panic() {
     let net = line([55.0, 60.0, 65.0]);
-    let wild =
-        [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1e300, 1e300, 0.0, -0.0, f64::MIN_POSITIVE, 70.0];
+    let wild = [f64::INFINITY, f64::NEG_INFINITY, -1e300, 1e300, 0.0, -0.0, f64::MIN_POSITIVE, 70.0];
     let n = wild.len() * wild.len();
     let mut supply = Vec::new();
     let mut dp = Vec::new();
@@ -359,14 +358,45 @@ fn ambient_gain_and_idle_circulation_do_not_exclude_a_served_floor() {
     }
 }
 
+/// A return line warmer than the floor: the pressure drop explodes on the way down, long before
+/// the station's inlet meets its fixed return temperature. The search goes round it.
 #[test]
-fn a_failed_floor_is_never_an_empty_success() {
+fn trials_the_network_cannot_carry_are_not_served() {
+    let mut net = Network::new();
+    let [s, a, b, r] = net.junctions();
+    net.add(Plant::with_lift(r, s, bar(6.0), bar(2.0), celsius(80.0)));
+    net.add(Pipe::new(s, a, m(800.0), mm(80.0)).heat_loss(w_per_mk(0.25)));
+    net.add(Pipe::new(b, r, m(800.0), mm(80.0)).heat_loss(w_per_mk(0.25)));
+    net.add(Consumer::with_return_temperature(a, b, kw(200.0), celsius(42.0)).min_dp(bar(0.3)));
+    let expected = run(&net, &Batch::new(1), &SupplySearch::new(celsius(52.0), celsius(95.0))).supply(0);
+    assert!((expected.unwrap().celsius() - 53.53).abs() < 0.02, "{expected:?}");
+    for floor in [45.0, 48.0, 50.0] {
+        let curve = run(&net, &Batch::new(1), &SupplySearch::new(celsius(floor), celsius(95.0)));
+        assert!((curve.supply(0).unwrap().0 - expected.unwrap().0).abs() <= TOL, "floor {floor}");
+        check_closed(&net, &Batch::new(1), &curve);
+    }
+}
+
+/// Without requirements the lowest temperature is the one the network can work at.
+#[test]
+fn a_floor_that_cannot_work_is_searched_from() {
     let mut net = line([60.; 3]);
     for c in &mut net.consumers {
         c.min_supply = None;
         c.control = pipegrid::ConsumerControl::ReturnTemperature(celsius(55.));
     }
-    assert!(matches!(run(&net, &Batch::new(1), &search()).error(0), Some(Error::Infeasible { .. })));
+    let curve = run(&net, &Batch::new(1), &search());
+    let point = curve.point(0).unwrap().as_ref().unwrap();
+    assert!(point.supply.celsius() > 55.0 && matches!(point.set_by, SetBy::Infeasible(_)), "{point:?}");
+    check_closed(&net, &Batch::new(1), &curve);
+}
+
+#[test]
+fn a_profile_of_the_searched_temperature_is_refused() {
+    let net = line([55., 60., 65.]);
+    let batch = Batch::new(2).set(Kind::Plant, "supply_c", &[0], vec![80.0, 90.0]);
+    let err = net.lowest_supply(&batch, &search(), &Options::default()).unwrap_err();
+    assert!(err.to_string().contains("plant 0: `supply_c` has a profile"), "{err}");
 }
 
 #[test]
@@ -405,7 +435,7 @@ fn return_limit_is_not_a_temperature_target() {
     let home = net.add(Consumer::with_return_temperature(s, r, kw(1.), celsius(55.)).min_dp(bar(1.)));
     let curve = run(&net, &Batch::new(1), &search());
     let point = curve.point(0).unwrap().as_ref().unwrap();
-    assert_eq!(point.set_by, SetBy::ReturnTemperature(home));
+    assert_eq!(point.set_by, SetBy::Infeasible(Some(home)));
     assert_eq!(point.service.temperature.checked, 0);
     assert_eq!(point.service.pressure.worst.unwrap().margin, bar(2.));
     assert_eq!(point.service, curve.solution(0).unwrap().service().unwrap());
@@ -431,4 +461,30 @@ fn service_matches_accepted_replay() {
             assert_eq!(curve.point(k).unwrap().as_ref().unwrap().service, at);
         }
     }
+}
+
+/// A ceiling at which the water boils does not hide the settings below it, whatever hour came
+/// before; and where the consumers need more than that, the error says so.
+#[test]
+fn a_boiling_ceiling_is_searched_from_below() {
+    let mut net = Network::new();
+    let [s0, s1, r1, r0] = net.junctions();
+    net.add(Plant::with_lift(r0, s0, bar(2.0), bar(1.8), celsius(80.0)));
+    net.add(Pipe::new(s0, s1, m(500.0), mm(80.0)).heat_loss(w_per_mk(0.3)));
+    net.add(Pipe::new(r1, r0, m(500.0), mm(80.0)).heat_loss(w_per_mk(0.3)));
+    net.add(Consumer::with_temperature_drop(s1, r1, kw(200.0), k(25.0)).min_supply(celsius(60.0)));
+    let answer = |net: &Network, floor: f64, ceiling: f64| {
+        let search = SupplySearch::new(celsius(floor), celsius(ceiling));
+        net.lowest_supply(&Batch::new(3), &search, &Options::default()).unwrap()
+    };
+    let low = answer(&net, 50.0, 90.0);
+    for (a, b) in low.points().iter().zip(answer(&net, 50.0, 145.0).points()) {
+        let (a, b) = (a.as_ref().unwrap(), b.as_ref().unwrap());
+        assert!((a.supply.0 - b.supply.0).abs() <= TOL, "{a:?} {b:?}");
+    }
+    let floor = answer(&net, 79.0, 145.0);
+    assert_eq!(floor.points()[0].as_ref().unwrap().set_by, SetBy::Floor);
+    net.consumers[0].min_supply = Some(celsius(140.0));
+    let e = answer(&net, 50.0, 145.0).points()[0].as_ref().unwrap_err().to_string();
+    assert!(e.contains("boil"), "{e}");
 }

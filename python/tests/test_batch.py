@@ -56,8 +56,10 @@ def test_threads_do_not_change_a_bit(ring: pipegrid.Network) -> None:
             np.testing.assert_array_equal(values, every.table(name)[column])
 
 
-def test_ids_and_nan_keep_the_network(ring: pipegrid.Network) -> None:
-    b = ring.solve_batch({"consumers": {"id": [1], "heat_kw": [math.nan, 300.0]}})
+def test_ids_leave_the_others_alone(ring: pipegrid.Network) -> None:
+    with pytest.raises(pipegrid.InvalidNetworkError, match="heat_kw has no value in scenario 0"):
+        ring.solve_batch({"consumers": {"id": [1], "heat_kw": [math.nan, 300.0]}})
+    b = ring.solve_batch({"consumers": {"id": [1], "heat_kw": [200.0, 300.0]}})
     heat = b.consumers["heat_kw"]
     assert heat[0, 1] == pytest.approx(200, rel=1e-6)
     assert heat[1, 1] == pytest.approx(300, rel=1e-6)

@@ -13,7 +13,7 @@ minify_html = true
 internal_level = "error"
 
 [markdown]
-insert_anchor_links = "heading"
+insert_anchor_links = "right"
 smart_punctuation = false
 bottom_footnotes = true
 
@@ -25,7 +25,7 @@ dark_theme = "ayu-dark"
 [extra]
 repository = "https://github.com/hupe1980/pipegrid"
 crate_name = "pipegrid"
-version = "0.9.0"
+version = "0.10.0"
 crates_io = "https://crates.io/crates/pipegrid"
 docs_rs = "https://docs.rs/pipegrid"
 license = "MIT OR Apache-2.0"

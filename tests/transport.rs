@@ -259,6 +259,10 @@ fn standing_water_cools_towards_the_ground() {
     assert_eq!(run.failed(), 0);
     let t = column(&run, Kind::Junction, "t_c", 1);
     let rate = 0.3 * 1500.0 / (mass(1500.0, 0.1) * CP);
+    // The mean over the first hour, from the temperature the flow left there.
+    let cooled = rate * 3600.0;
+    let first = 10.0 + (t[0] - 10.0) * (1.0 - (-cooled).exp()) / cooled;
+    assert!((t[1] - first).abs() < 1e-6, "{} against {first}", t[1]);
     for k in 2..50 {
         let expected = 10.0 + (t[1] - 10.0) * (-rate * 3600.0 * (k - 1) as f64).exp();
         assert!((t[k] - expected).abs() < 1e-6, "hour {k}: {} against {expected}", t[k]);

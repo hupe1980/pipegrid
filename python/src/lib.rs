@@ -9,13 +9,14 @@
 use pipegrid::prelude::{KelvinDelta, Pascals};
 use pipegrid::units::celsius;
 use pipegrid::{
-    Batch, BatchSolution as RsBatchSolution, ElementRef, Error as RsError, Group, Kind, Limits,
-    Network as RsNetwork, Options, PlantId, Quantity, Score, Sensor, SetBy, Solution as RsSolution, Summary,
-    SupplyCurve as RsSupplyCurve, SupplySearch, Values,
+    Batch, BatchSolution as RsBatchSolution, Cancel, Component, ElementRef, Error as RsError, Group,
+    JunctionId, Kind, Limits, Network as RsNetwork, Options, PlantId, Quantity, Score, Sensor, SetBy,
+    Solution as RsSolution, Summary, SupplyCurve as RsSupplyCurve, SupplySearch, Table, Values,
 };
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
 
-use pyo3::exceptions::{PyIndexError, PyKeyError, PyValueError};
+use pyo3::exceptions::{PyIndexError, PyKeyError, PyRuntimeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 
@@ -175,19 +176,50 @@ fn to_py(py: Python<'_>, e: &RsError) -> PyErr {
     }
 }
 
-fn options(
-    pressure_tolerance_pa: Option<f64>,
-    temperature_tolerance_k: Option<f64>,
-    max_iterations: Option<u32>,
-    max_coupling_iterations: Option<u32>,
-) -> Options {
+/// Solver settings as they cross: pressure tolerance in Pa, temperature tolerance in K, hydraulic
+/// and coupling iteration limits; `None` keeps the crate's default.
+type RawOptions = (Option<f64>, Option<f64>, Option<u32>, Option<u32>);
+
+fn options((pressure, temperature, iterations, couplings): RawOptions) -> Options {
     let d = Options::default();
     Options {
-        pressure_tolerance: pressure_tolerance_pa.map_or(d.pressure_tolerance, Pascals),
-        temperature_tolerance: temperature_tolerance_k.map_or(d.temperature_tolerance, KelvinDelta),
-        max_iterations: max_iterations.unwrap_or(d.max_iterations),
-        max_coupling_iterations: max_coupling_iterations.unwrap_or(d.max_coupling_iterations),
+        pressure_tolerance: pressure.map_or(d.pressure_tolerance, Pascals),
+        temperature_tolerance: temperature.map_or(d.temperature_tolerance, KelvinDelta),
+        max_iterations: iterations.unwrap_or(d.max_iterations),
+        max_coupling_iterations: couplings.unwrap_or(d.max_coupling_iterations),
     }
+}
+
+/// Run `f` on `batch` without the GIL. Signals are looked at while it runs: Ctrl-C cancels the
+/// batch and raises `KeyboardInterrupt`.
+fn run<T: Send>(
+    py: Python<'_>,
+    batch: Batch,
+    f: impl FnOnce(&Batch) -> Result<T, RsError> + Send,
+) -> PyResult<T> {
+    let cancel = Cancel::new();
+    let batch = &batch.cancel_on(&cancel);
+    py.detach(|| {
+        std::thread::scope(|scope| {
+            let (done, finished) = mpsc::channel();
+            scope.spawn(move || done.send(f(batch)));
+            loop {
+                match finished.recv_timeout(Duration::from_millis(50)) {
+                    Ok(result) => return result.map_err(|e| Python::attach(|py| to_py(py, &e))),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if let Err(signal) = Python::attach(|py| py.check_signals()) {
+                            cancel.cancel();
+                            return Err(signal);
+                        }
+                    }
+                    // The worker panicked: the scope reports it.
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err(PyRuntimeError::new_err("the solver stopped unexpectedly"));
+                    }
+                }
+            }
+        })
+    })
 }
 
 fn f64_bytes<'py>(py: Python<'py>, values: impl IntoIterator<Item = f64>) -> Bound<'py, PyBytes> {
@@ -196,6 +228,28 @@ fn f64_bytes<'py>(py: Python<'py>, values: impl IntoIterator<Item = f64>) -> Bou
 
 fn i64_bytes<'py>(py: Python<'py>, values: impl IntoIterator<Item = i64>) -> Bound<'py, PyBytes> {
     PyBytes::new(py, &values.into_iter().flat_map(i64::to_le_bytes).collect::<Vec<u8>>())
+}
+
+/// A column of a table: name, dtype, and bytes for numbers and flags or a list for text.
+type RawTableColumn<'py> = (&'static str, &'static str, Bound<'py, PyAny>);
+
+fn raw_table<'py>(py: Python<'py>, table: &Table) -> PyResult<Vec<RawTableColumn<'py>>> {
+    table
+        .columns
+        .iter()
+        .map(|c| {
+            let (dtype, payload) = match &c.values {
+                Values::F64(v) => ("f8", f64_bytes(py, v.iter().copied()).into_any()),
+                Values::I64(v) => ("i8", i64_bytes(py, v.iter().copied()).into_any()),
+                Values::Bool(v) => (
+                    "bool",
+                    PyBytes::new(py, &v.iter().map(|x| u8::from(*x)).collect::<Vec<u8>>()).into_any(),
+                ),
+                Values::Text(v) => ("str", PyList::new(py, v.iter().map(Option::as_deref))?.into_any()),
+            };
+            Ok((c.name, dtype, payload))
+        })
+        .collect()
 }
 
 /// An element id as a table value; -1 for none.
@@ -207,16 +261,12 @@ fn id(i: Option<usize>) -> i64 {
 /// little-endian f64 values).
 type RawProfile<'a> = (String, String, Option<Vec<usize>>, bool, Bound<'a, PyBytes>);
 
-/// A batch of `scenarios` from raw profiles.
-fn batch(
-    net: &RsNetwork,
-    scenarios: usize,
-    profiles: Vec<RawProfile<'_>>,
-    threads: Option<usize>,
-    independent: bool,
-    time_step_s: Option<f64>,
-    max_scenarios: Option<u64>,
-) -> PyResult<Batch> {
+/// A batch as it crosses: scenarios, profiles, threads, independent, time step in s, scenario
+/// limit.
+type RawBatch<'a> = (usize, Vec<RawProfile<'a>>, Option<usize>, bool, Option<f64>, Option<u64>);
+
+fn batch(net: &RsNetwork, raw: RawBatch<'_>) -> PyResult<Batch> {
+    let (scenarios, profiles, threads, independent, time_step_s, max_scenarios) = raw;
     let mut batch = Batch::new(scenarios);
     for (kind_name, field, ids, shared, bytes) in profiles {
         let k = profile_kind(&kind_name)?;
@@ -352,13 +402,31 @@ mod _native {
         m.add("MAX_ELEMENTS", d.elements)
     }
 
-    /// A network being built or loaded.
-    #[pyclass(module = "pipegrid._native")]
-    struct Network(RsNetwork);
+    /// A network being built or loaded. A solve works on a snapshot, so another thread may go on
+    /// building; elements are copied only then.
+    #[pyclass(module = "pipegrid._native", frozen)]
+    struct Network(Mutex<Arc<RsNetwork>>);
+
+    impl Network {
+        fn new(net: RsNetwork) -> Network {
+            Network(Mutex::new(Arc::new(net)))
+        }
+
+        /// Change the network. The lock is free again when this returns: making a Python
+        /// exception releases the GIL, and a thread that then waited here would hold it.
+        fn change<T>(&self, change: impl FnOnce(&mut RsNetwork) -> T) -> T {
+            let mut net = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+            change(Arc::make_mut(&mut net))
+        }
+
+        fn get(&self) -> Arc<RsNetwork> {
+            self.0.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        }
+    }
 
     #[pymethods]
     impl Network {
-        /// A network from pipegrid JSON text.
+        /// A network from pipegrid or pandapipes JSON text.
         #[staticmethod]
         #[pyo3(signature = (text, max_bytes=None, max_elements=None))]
         fn from_json(
@@ -368,47 +436,47 @@ mod _native {
             max_elements: Option<u64>,
         ) -> PyResult<Network> {
             let l = limits(max_bytes, max_elements);
-            py.detach(|| RsNetwork::from_json_with(text, &l)).map(Network).map_err(|e| to_py(py, &e))
+            py.detach(|| RsNetwork::from_json_with(text, &l)).map(Network::new).map_err(|e| to_py(py, &e))
         }
 
-        /// A network from pandapipes JSON text.
-        #[staticmethod]
-        #[pyo3(signature = (text, max_bytes=None, max_elements=None))]
-        fn from_pandapipes_json(
-            py: Python<'_>,
-            text: &str,
-            max_bytes: Option<u64>,
-            max_elements: Option<u64>,
-        ) -> PyResult<Network> {
-            let l = limits(max_bytes, max_elements);
-            py.detach(|| RsNetwork::from_pandapipes_json_with(text, &l))
-                .map(Network)
-                .map_err(|e| to_py(py, &e))
+        fn copy(&self) -> Network {
+            Network(Mutex::new(self.get()))
         }
 
         /// Add one element given as a pipegrid JSON object; returns its id.
-        fn add(&mut self, py: Python<'_>, kind_name: &str, element: &str) -> PyResult<usize> {
+        fn add(&self, py: Python<'_>, kind_name: &str, element: &str) -> PyResult<usize> {
             let k = kind(kind_name)?;
-            self.0.add_json(k, element).map_err(|e| to_py(py, &e))
+            self.change(|net| net.add_json(k, element)).map_err(|e| to_py(py, &e))
+        }
+
+        /// Replace one element by a pipegrid JSON object.
+        fn replace(&self, py: Python<'_>, table: &str, index: usize, element: &str) -> PyResult<()> {
+            let k = table_kind(table)?;
+            self.change(|net| net.replace_json(k, index, element)).map_err(|e| to_py(py, &e))
         }
 
         /// One normalized input record, before any scenario overrides.
         fn element_json(&self, py: Python<'_>, table: &str, index: usize) -> PyResult<String> {
-            self.0.element_json(table_kind(table)?, index).map_err(|e| to_py(py, &e))
+            self.get().element_json(table_kind(table)?, index).map_err(|e| to_py(py, &e))
+        }
+
+        /// The name of every element of a table.
+        fn names(&self, table: &str) -> PyResult<Vec<Option<String>>> {
+            Ok(self.get().names(table_kind(table)?).into_iter().map(|n| n.map(str::to_owned)).collect())
         }
 
         /// The network as pipegrid JSON.
         fn to_json(&self) -> String {
-            self.0.to_json()
+            self.get().to_json()
         }
 
         fn __len__(&self) -> usize {
-            self.0.len()
+            self.get().len()
         }
 
         /// The number of elements of a table's kind (1 for `network`).
         fn count(&self, kind_name: &str) -> PyResult<usize> {
-            Ok(self.0.count(profile_kind(kind_name)?))
+            Ok(self.get().count(profile_kind(kind_name)?))
         }
 
         fn check_scenarios(&self, py: Python<'_>, count: usize, maximum: Option<u64>) -> PyResult<()> {
@@ -419,138 +487,74 @@ mod _native {
             limits.check_scenarios(count).map_err(|e| to_py(py, &e))
         }
 
-        #[pyo3(signature=(scenarios,profiles,keep=None,columns=None,max_scenarios=None))]
+        #[pyo3(signature = (raw, keep=None, columns=None))]
         fn batch_output_bytes(
             &self,
             py: Python<'_>,
-            scenarios: usize,
-            profiles: Vec<RawProfile<'_>>,
+            raw: RawBatch<'_>,
             keep: Option<Vec<String>>,
             columns: Option<Selection>,
-            max_scenarios: Option<u64>,
         ) -> PyResult<u64> {
-            let b = output(
-                batch(&self.0, scenarios, profiles, None, false, None, max_scenarios)?,
-                keep,
-                columns,
-            )?;
-            py.detach(|| self.0.batch_output_bytes(&b)).map_err(|e| to_py(py, &e))
+            let net = self.get();
+            let b = output(batch(&net, raw)?, keep, columns)?;
+            py.detach(|| net.batch_output_bytes(&b)).map_err(|e| to_py(py, &e))
         }
 
-        #[pyo3(signature=(scenarios,profiles,threads=None,independent=false,time_step_s=None,max_scenarios=None,pressure_tolerance_pa=None,temperature_tolerance_k=None,max_iterations=None,max_coupling_iterations=None))]
-        #[allow(clippy::too_many_arguments)]
         fn check_service(
             &self,
             py: Python<'_>,
-            scenarios: usize,
-            profiles: Vec<RawProfile<'_>>,
-            threads: Option<usize>,
-            independent: bool,
-            time_step_s: Option<f64>,
-            max_scenarios: Option<u64>,
-            pressure_tolerance_pa: Option<f64>,
-            temperature_tolerance_k: Option<f64>,
-            max_iterations: Option<u32>,
-            max_coupling_iterations: Option<u32>,
+            raw: RawBatch<'_>,
+            solver: RawOptions,
         ) -> PyResult<ServiceReport> {
-            let b = batch(&self.0, scenarios, profiles, threads, independent, time_step_s, max_scenarios)?;
-            let o = options(
-                pressure_tolerance_pa,
-                temperature_tolerance_k,
-                max_iterations,
-                max_coupling_iterations,
-            );
-            py.detach(|| self.0.check_service(&b, &o)).map(ServiceReport).map_err(|e| to_py(py, &e))
+            let net = self.get();
+            run(py, batch(&net, raw)?, |b| net.check_service(b, &options(solver))).map(ServiceReport)
         }
 
-        /// Solve `scenarios` variants of the network. A profile is (kind, field, ids or `None`
-        /// for every element, shared flag, scenario-major little-endian f64 values).
-        #[pyo3(signature = (scenarios, profiles, keep=None, columns=None, max_output_bytes=None, threads=None, independent=false, time_step_s=None, max_scenarios=None, pressure_tolerance_pa=None, temperature_tolerance_k=None, max_iterations=None, max_coupling_iterations=None))]
-        #[allow(clippy::too_many_arguments)]
+        /// Solve the scenarios of a batch.
+        #[pyo3(signature = (raw, solver, keep=None, columns=None, max_output_bytes=None))]
         fn solve_batch(
             &self,
             py: Python<'_>,
-            scenarios: usize,
-            profiles: Vec<RawProfile<'_>>,
+            raw: RawBatch<'_>,
+            solver: RawOptions,
             keep: Option<Vec<String>>,
             columns: Option<Selection>,
             max_output_bytes: Option<u64>,
-            threads: Option<usize>,
-            independent: bool,
-            time_step_s: Option<f64>,
-            max_scenarios: Option<u64>,
-            pressure_tolerance_pa: Option<f64>,
-            temperature_tolerance_k: Option<f64>,
-            max_iterations: Option<u32>,
-            max_coupling_iterations: Option<u32>,
         ) -> PyResult<BatchSolution> {
-            let mut batch = output(
-                batch(&self.0, scenarios, profiles, threads, independent, time_step_s, max_scenarios)?,
-                keep,
-                columns,
-            )?;
+            let net = self.get();
+            let mut b = output(batch(&net, raw)?, keep, columns)?;
             if let Some(limit) = max_output_bytes {
-                batch = batch.max_output_bytes(limit);
+                b = b.max_output_bytes(limit);
             }
-            let o = options(
-                pressure_tolerance_pa,
-                temperature_tolerance_k,
-                max_iterations,
-                max_coupling_iterations,
-            );
-            let net = &self.0;
-            py.detach(|| net.solve_batch(&batch, &o)).map(BatchSolution).map_err(|e| to_py(py, &e))
+            run(py, b, |b| net.solve_batch(b, &options(solver))).map(BatchSolution)
         }
 
         /// The error of a schedule per sensor.
-        #[pyo3(signature = (scenarios, profiles, sensors, threads=None, time_step_s=None, max_scenarios=None, pressure_tolerance_pa=None, temperature_tolerance_k=None, max_iterations=None, max_coupling_iterations=None))]
-        #[allow(clippy::too_many_arguments)]
         fn score(
             &self,
             py: Python<'_>,
-            scenarios: usize,
-            profiles: Vec<RawProfile<'_>>,
+            raw: RawBatch<'_>,
             sensors: Vec<RawSensor<'_>>,
-            threads: Option<usize>,
-            time_step_s: Option<f64>,
-            max_scenarios: Option<u64>,
-            pressure_tolerance_pa: Option<f64>,
-            temperature_tolerance_k: Option<f64>,
-            max_iterations: Option<u32>,
-            max_coupling_iterations: Option<u32>,
+            solver: RawOptions,
         ) -> PyResult<Vec<RawScore>> {
-            let b = batch(&self.0, scenarios, profiles, threads, false, time_step_s, max_scenarios)?;
+            let net = self.get();
             let sensors = read_sensors(sensors)?;
-            let o = options(
-                pressure_tolerance_pa,
-                temperature_tolerance_k,
-                max_iterations,
-                max_coupling_iterations,
-            );
-            let scores = py.detach(|| self.0.score(&b, &sensors, &o)).map_err(|e| to_py(py, &e))?;
+            let scores = run(py, batch(&net, raw)?, |b| net.score(b, &sensors, &options(solver)))?;
             Ok(scores.iter().map(raw_score).collect())
         }
 
         /// Fit one factor per group: the corrected network, (value, standard error) per group,
         /// the scores, the misfit and the iterations.
-        #[pyo3(signature = (scenarios, profiles, sensors, groups, threads=None, time_step_s=None, max_scenarios=None, pressure_tolerance_pa=None, temperature_tolerance_k=None, max_iterations=None, max_coupling_iterations=None))]
-        #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+        #[allow(clippy::type_complexity)]
         fn calibrate(
             &self,
             py: Python<'_>,
-            scenarios: usize,
-            profiles: Vec<RawProfile<'_>>,
+            raw: RawBatch<'_>,
             sensors: Vec<RawSensor<'_>>,
             groups: Vec<(String, String, Vec<usize>)>,
-            threads: Option<usize>,
-            time_step_s: Option<f64>,
-            max_scenarios: Option<u64>,
-            pressure_tolerance_pa: Option<f64>,
-            temperature_tolerance_k: Option<f64>,
-            max_iterations: Option<u32>,
-            max_coupling_iterations: Option<u32>,
+            solver: RawOptions,
         ) -> PyResult<(Network, Vec<(f64, f64)>, Vec<RawScore>, f64, u32)> {
-            let b = batch(&self.0, scenarios, profiles, threads, false, time_step_s, max_scenarios)?;
+            let net = self.get();
             let sensors = read_sensors(sensors)?;
             let groups = groups
                 .into_iter()
@@ -568,15 +572,9 @@ mod _native {
                     Ok(Group { name, quantity, ids })
                 })
                 .collect::<PyResult<Vec<_>>>()?;
-            let o = options(
-                pressure_tolerance_pa,
-                temperature_tolerance_k,
-                max_iterations,
-                max_coupling_iterations,
-            );
-            let c = py.detach(|| self.0.calibrate(&b, &sensors, &groups, &o)).map_err(|e| to_py(py, &e))?;
+            let c = run(py, batch(&net, raw)?, |b| net.calibrate(b, &sensors, &groups, &options(solver)))?;
             Ok((
-                Network(c.network),
+                Network::new(c.network),
                 c.factors.iter().map(|f| (f.value, f.std_error)).collect(),
                 c.scores.iter().map(raw_score).collect(),
                 c.misfit,
@@ -585,26 +583,19 @@ mod _native {
         }
 
         /// The lowest supply temperature of every scenario between `floor_c` and `ceiling_c`.
-        #[pyo3(signature = (scenarios, profiles, floor_c, ceiling_c, tolerance_k=None, plants=None, threads=None, independent=false, max_scenarios=None, pressure_tolerance_pa=None, temperature_tolerance_k=None, max_iterations=None, max_coupling_iterations=None))]
+        #[pyo3(signature = (raw, solver, floor_c, ceiling_c, tolerance_k=None, plants=None))]
         #[allow(clippy::too_many_arguments)]
         fn lowest_supply(
             &self,
             py: Python<'_>,
-            scenarios: usize,
-            profiles: Vec<RawProfile<'_>>,
+            raw: RawBatch<'_>,
+            solver: RawOptions,
             floor_c: f64,
             ceiling_c: f64,
             tolerance_k: Option<f64>,
             plants: Option<Vec<usize>>,
-            threads: Option<usize>,
-            independent: bool,
-            max_scenarios: Option<u64>,
-            pressure_tolerance_pa: Option<f64>,
-            temperature_tolerance_k: Option<f64>,
-            max_iterations: Option<u32>,
-            max_coupling_iterations: Option<u32>,
         ) -> PyResult<SupplyCurve> {
-            let batch = batch(&self.0, scenarios, profiles, threads, independent, None, max_scenarios)?;
+            let net = self.get();
             let mut search = SupplySearch::new(celsius(floor_c), celsius(ceiling_c));
             if let Some(t) = tolerance_k {
                 search = search.tolerance(KelvinDelta(t));
@@ -612,40 +603,28 @@ mod _native {
             if let Some(p) = plants {
                 search = search.plants(&p.into_iter().map(PlantId::from_index).collect::<Vec<_>>());
             }
-            let o = options(
-                pressure_tolerance_pa,
-                temperature_tolerance_k,
-                max_iterations,
-                max_coupling_iterations,
-            );
-            let net = &self.0;
-            py.detach(|| net.lowest_supply(&batch, &search, &o)).map(SupplyCurve).map_err(|e| to_py(py, &e))
+            run(py, batch(&net, raw)?, |b| net.lowest_supply(b, &search, &options(solver))).map(SupplyCurve)
         }
 
-        /// Solve; `None` keeps the crate's default.
-        #[pyo3(signature = (pressure_tolerance_pa=None, temperature_tolerance_k=None, max_iterations=None, max_coupling_iterations=None))]
-        fn solve(
-            &self,
-            py: Python<'_>,
-            pressure_tolerance_pa: Option<f64>,
-            temperature_tolerance_k: Option<f64>,
-            max_iterations: Option<u32>,
-            max_coupling_iterations: Option<u32>,
-        ) -> PyResult<Solution> {
-            let o = options(
-                pressure_tolerance_pa,
-                temperature_tolerance_k,
-                max_iterations,
-                max_coupling_iterations,
-            );
-            let net = &self.0;
-            py.detach(|| net.solve_with(&o)).map(Solution).map_err(|e| to_py(py, &e))
+        fn solve(&self, py: Python<'_>, solver: RawOptions) -> PyResult<Solution> {
+            let net = self.get();
+            py.detach(|| net.solve_with(&options(solver))).map(Solution).map_err(|e| to_py(py, &e))
         }
     }
 
     /// A converged steady state.
     #[pyclass(module = "pipegrid._native", frozen)]
     struct Solution(RsSolution);
+
+    impl Solution {
+        /// An `IndexError` for a junction that does not exist.
+        fn known(&self, junction: usize) -> PyResult<()> {
+            if junction < self.0.network().junctions.len() {
+                return Ok(());
+            }
+            Err(PyIndexError::new_err(format!("there is no junction {junction}")))
+        }
+    }
 
     #[pymethods]
     impl Solution {
@@ -654,60 +633,44 @@ mod _native {
             Ok(ServiceReport(pipegrid::ServiceReport::from_hours(vec![Ok(service)])))
         }
 
-        /// One table as (column, dtype, payload) triples: bytes for numbers and flags, a list
-        /// for text.
-        fn table<'py>(
-            &self,
-            py: Python<'py>,
-            name: &str,
-        ) -> PyResult<Vec<(&'static str, &'static str, Bound<'py, PyAny>)>> {
-            let t = py.detach(|| table_kind(name).map(|k| self.0.table(k)))?;
-            t.columns
-                .iter()
-                .map(|c| {
-                    let (dtype, payload) = match &c.values {
-                        Values::F64(v) => (
-                            "f8",
-                            PyBytes::new(py, &v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())
-                                .into_any(),
-                        ),
-                        Values::I64(v) => (
-                            "i8",
-                            PyBytes::new(py, &v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>())
-                                .into_any(),
-                        ),
-                        Values::Bool(v) => (
-                            "bool",
-                            PyBytes::new(py, &v.iter().map(|x| u8::from(*x)).collect::<Vec<u8>>()).into_any(),
-                        ),
-                        Values::Text(v) => {
-                            ("str", PyList::new(py, v.iter().map(Option::as_deref))?.into_any())
-                        }
-                    };
-                    Ok((c.name, dtype, payload))
-                })
-                .collect()
+        /// The mole fractions at a junction, without the components that are absent.
+        fn gas<'py>(&self, py: Python<'py>, junction: usize) -> PyResult<Option<Bound<'py, PyDict>>> {
+            self.known(junction)?;
+            let Some(gas) = self.0.gas(JunctionId::from_index(junction)) else { return Ok(None) };
+            if gas.calorific_value().is_none() {
+                return Ok(None);
+            }
+            let out = PyDict::new(py);
+            for c in Component::ALL {
+                let x = gas.fraction(c);
+                if x > 0.0 {
+                    out.set_item(c.name(), x)?;
+                }
+            }
+            Ok(Some(out))
         }
 
-        /// The planner's summary, units in the keys.
-        fn summary<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
-            let s = self.0.summary();
-            let d = PyDict::new(py);
-            d.set_item("plant_heat_kw", s.plant_heat.kw())?;
-            d.set_item("consumer_heat_kw", s.consumer_heat.kw())?;
-            d.set_item("heat_loss_kw", s.heat_loss.kw())?;
-            d.set_item("stored_heat_kw", s.stored_heat.kw())?;
-            d.set_item("unmet_heat_kw", s.unmet_heat.kw())?;
-            d.set_item("boundary_heat_kw", s.boundary_heat.map(pipegrid::units::Watts::kw))?;
-            d.set_item("heat_residual_kw", s.heat_residual().map(pipegrid::units::Watts::kw))?;
-            d.set_item("pump_power_kw", s.pump_power.kw())?;
-            d.set_item("worst_consumer", s.worst_consumer.map(|(id, _)| id.index()))?;
-            d.set_item("worst_consumer_dp_bar", s.worst_consumer.map(|(_, p)| p.bar()))?;
-            d.set_item("max_velocity_pipe", s.max_velocity.map(|(id, _)| id.index()))?;
-            d.set_item("max_velocity_m_per_s", s.max_velocity.map(|(_, v)| v.0))?;
-            d.set_item("min_pressure_junction", s.min_pressure.map(|(id, _)| id.index()))?;
-            d.set_item("min_pressure_bar", s.min_pressure.map(|(_, p)| p.bar()))?;
-            Ok(d)
+        /// One table as (column, dtype, payload) triples.
+        fn table<'py>(&self, py: Python<'py>, name: &str) -> PyResult<Vec<RawTableColumn<'py>>> {
+            raw_table(py, &py.detach(|| table_kind(name).map(|k| self.0.table(k)))?)
+        }
+
+        /// The route to a junction, or from it; `None` if it is unsupplied.
+        fn route<'py>(
+            &self,
+            py: Python<'py>,
+            junction: usize,
+            from: bool,
+        ) -> PyResult<Option<Vec<RawTableColumn<'py>>>> {
+            self.known(junction)?;
+            let id = JunctionId::from_index(junction);
+            let route = py.detach(|| if from { self.0.route_from(id) } else { self.0.route_to(id) });
+            route.map(|t| raw_table(py, &t)).transpose()
+        }
+
+        /// The planner's summary, as one row of [`BatchSolution::summary`].
+        fn summary<'py>(&self, py: Python<'py>) -> Vec<RawColumn<'py>> {
+            summary_columns(py, &[Some(self.0.summary())])
         }
 
         /// How the solution was computed.
@@ -946,16 +909,15 @@ mod _native {
                 p.map(|p| match p.set_by {
                     SetBy::Floor => "floor",
                     SetBy::Supply(_) => "supply",
-                    SetBy::ReturnTemperature(_) => "return",
+                    SetBy::Infeasible(_) => "infeasible",
                     SetBy::DifferentialPressure(_) => "dp",
                 })
             });
             let consumer = points.iter().map(|p| {
                 id(p.and_then(|p| match p.set_by {
-                    SetBy::Supply(c) | SetBy::ReturnTemperature(c) | SetBy::DifferentialPressure(c) => {
-                        Some(c.index())
-                    }
-                    _ => None,
+                    SetBy::Supply(c) | SetBy::DifferentialPressure(c) => Some(c.index()),
+                    SetBy::Infeasible(c) => c.map(pipegrid::ConsumerId::index),
+                    SetBy::Floor => None,
                 }))
             });
             let mut columns = vec![

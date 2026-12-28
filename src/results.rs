@@ -5,13 +5,19 @@
 //! of the network. Tables carry every element of a kind in id order, units in the column
 //! names (`p_bar`, `t_c`, `mdot_kg_per_s`, `heat_kw`), and `NaN` where a value does not exist.
 //! A gas network's tables leave out the heat columns and add the normal volume flow,
-//! `vdot_norm_m3_per_h` (0 °C, 1.01325 bar), to pipes, feeds, sinks and sources.
+//! `vdot_norm_m3_per_h` (0 °C, 1.01325 bar), to pipes, feeds, sinks and sources, and its power
+//! on the superior calorific value to the last three. Junctions have the quality of their gas.
 
 use core::fmt::Write as _;
 
 use crate::error::Kind;
-use crate::model::{ConsumerId, FeedId, JunctionId, Network, PipeId, PlantId, PumpId, ValveId};
-use crate::units::{CubicMetresPerSecond, Kelvin, KilogramsPerSecond, MetresPerSecond, Pascals, Watts};
+use crate::fluid::Fluid;
+use crate::model::{
+    ConsumerId, FeedId, JunctionId, Network, PipeId, PlantId, PumpId, SinkId, SourceId, ValveId,
+};
+use crate::units::{
+    CubicMetresPerSecond, JoulesPerCubicMetre, Kelvin, KilogramsPerSecond, MetresPerSecond, Pascals, Watts,
+};
 
 /// Pressure and temperature at a supplied junction.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -84,13 +90,47 @@ pub struct PlantResult {
     pub pump_power: Watts,
 }
 
-/// What a feed delivers.
+/// What a feed or source delivers, or a sink draws.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct FeedResult {
-    /// Mass flow delivered into the network (negative: taken from it).
+pub struct ExternalFlow {
+    /// Mass flow (negative: a feed takes from the network).
     pub mass_flow: KilogramsPerSecond,
     /// A gas's flow as volume at normal conditions (0 °C, 1.01325 bar); `None` for a liquid.
     pub normal_volume_flow: Option<CubicMetresPerSecond>,
+    /// The power of a gas given by its composition, on the superior calorific value.
+    pub power: Option<Watts>,
+}
+
+impl ExternalFlow {
+    /// `m` kg/s of `gas`, or of a liquid.
+    pub(crate) fn new(m: f64, gas: Option<&LocalGas>) -> ExternalFlow {
+        ExternalFlow {
+            mass_flow: KilogramsPerSecond(m),
+            normal_volume_flow: gas.map(|g| CubicMetresPerSecond(m / g.normal_density)),
+            power: gas.and_then(|g| g.calorific_value.map(|h| Watts(m / g.normal_density * h.0))),
+        }
+    }
+}
+
+/// A gas somewhere in the network, with what its tables show.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct LocalGas {
+    pub fluid: Fluid,
+    /// kg/m³.
+    pub normal_density: f64,
+    /// Superior.
+    pub calorific_value: Option<JoulesPerCubicMetre>,
+}
+
+impl LocalGas {
+    pub fn new(fluid: Fluid) -> LocalGas {
+        let normal_density = fluid.normal_density();
+        LocalGas { calorific_value: fluid.calorific_value_at(normal_density), normal_density, fluid }
+    }
+
+    fn relative_density(&self) -> f64 {
+        self.normal_density / crate::fluid::AIR
+    }
 }
 
 /// Operating point of a consumer.
@@ -182,7 +222,12 @@ pub struct Solution {
     pub(crate) valves: Vec<Option<ValveResult>>,
     pub(crate) pumps: Vec<Option<PumpResult>>,
     pub(crate) plants: Vec<Option<PlantResult>>,
-    pub(crate) feeds: Vec<Option<FeedResult>>,
+    pub(crate) feeds: Vec<Option<ExternalFlow>>,
+    pub(crate) sinks: Vec<Option<ExternalFlow>>,
+    pub(crate) sources: Vec<Option<ExternalFlow>>,
+    /// The distinct gases at the junctions, and which one each junction has; empty for a liquid.
+    pub(crate) gases: Vec<LocalGas>,
+    pub(crate) gas_at: Vec<usize>,
     pub(crate) consumers: Vec<Option<ConsumerResult>>,
     pub(crate) summary: Summary,
     pub(crate) report: Report,
@@ -199,6 +244,10 @@ impl Solution {
             pumps: vec![None; net.pumps.len()],
             plants: vec![None; net.plants.len()],
             feeds: vec![None; net.feeds.len()],
+            sinks: vec![None; net.sinks.len()],
+            sources: vec![None; net.sources.len()],
+            gases: Vec::new(),
+            gas_at: Vec::new(),
             consumers: vec![None; net.consumers.len()],
             summary: Summary::default(),
             report: Report {
@@ -258,8 +307,45 @@ impl Solution {
 
     /// A feed's result.
     #[must_use]
-    pub fn feed(&self, id: FeedId) -> Option<&FeedResult> {
+    pub fn feed(&self, id: FeedId) -> Option<&ExternalFlow> {
         self.feeds.get(id.0).and_then(Option::as_ref)
+    }
+
+    /// A sink's result.
+    #[must_use]
+    pub fn sink(&self, id: SinkId) -> Option<&ExternalFlow> {
+        self.sinks.get(id.0).and_then(Option::as_ref)
+    }
+
+    /// A source's result.
+    #[must_use]
+    pub fn source(&self, id: SourceId) -> Option<&ExternalFlow> {
+        self.sources.get(id.0).and_then(Option::as_ref)
+    }
+
+    /// The gas at a junction: the mixture of what flows into it. `None` if unsupplied and in a
+    /// liquid network.
+    ///
+    /// ```
+    /// use pipegrid::{Component, prelude::*};
+    /// let mut net = Network::with_fluid(Fluid::methane());
+    /// let [plant, town] = net.junctions();
+    /// net.add(Feed::gas(plant, bar(0.5)));
+    /// net.add(Source::new(plant, kg_per_s(0.001)).delivering(Fluid::hydrogen()));
+    /// net.add(Pipe::new(plant, town, m(500.0), mm(80.0)));
+    /// net.add(Sink::with_power(town, kw(1000.0)));
+    /// let gas = net.solve()?.gas(town).unwrap().clone();
+    /// assert!((gas.fraction(Component::Hydrogen) - 0.33).abs() < 0.01);
+    /// # Ok::<(), Error>(())
+    /// ```
+    #[must_use]
+    pub fn gas(&self, id: JunctionId) -> Option<&Fluid> {
+        self.local_gas(id.0).map(|g| &g.fluid)
+    }
+
+    fn local_gas(&self, j: usize) -> Option<&LocalGas> {
+        self.junctions.get(j)?.as_ref()?;
+        self.gases.get(*self.gas_at.get(j)?)
     }
 
     /// A consumer's result.
@@ -421,9 +507,11 @@ impl Table {
 }
 
 mod tables {
-    use super::{Column, Solution, Table, Values};
+    use super::{Column, ExternalFlow, LocalGas, Solution, Table, Values};
     use crate::error::Kind;
+    use crate::gerg::Component;
     use crate::model::PlantControl;
+    use crate::units::{CubicMetresPerSecond, JoulesPerCubicMetre, Watts};
 
     const NAN: f64 = f64::NAN;
 
@@ -461,34 +549,58 @@ mod tables {
 
     pub(super) fn build(s: &Solution, kind: Kind) -> Table {
         let mut table = liquid(s, kind);
-        let net = &s.network;
-        if !net.fluid.is_gas() {
+        if !s.network.fluid.is_gas() {
             return table;
         }
-        // A gas: no heat columns; the normal volume flow.
-        let rho_n = net.fluid.normal_density();
-        let per_h = |m: f64| m / rho_n * 3600.0;
-        let vdot: Option<Values> = match kind {
-            Kind::Pipe => Some(f(&s.pipes, |r| {
-                r.normal_volume_flow.map_or(NAN, crate::units::CubicMetresPerSecond::m3_per_h)
-            })),
-            Kind::Feed => Some(f(&s.feeds, |r| {
-                r.normal_volume_flow.map_or(NAN, crate::units::CubicMetresPerSecond::m3_per_h)
-            })),
-            Kind::Sink => Some(Values::F64(
-                net.sinks.iter().map(|x| if x.in_service { per_h(x.mass_flow.0) } else { NAN }).collect(),
-            )),
-            Kind::Source => Some(Values::F64(
-                net.sources.iter().map(|x| if x.in_service { per_h(x.mass_flow.0) } else { NAN }).collect(),
-            )),
-            _ => None,
-        };
+        // A gas: no heat columns; its normal volume flow, power and quality.
         table.columns = without(table.columns, &["t_in_c", "t_out_c", "heat_loss_kw"]);
-        if matches!(kind, Kind::Feed | Kind::Sink | Kind::Source) {
-            table.columns = without(table.columns, &["t_c"]);
-        }
-        if let Some(v) = vdot {
-            insert_after(&mut table.columns, "mdot_kg_per_s", col("vdot_norm_m3_per_h", v));
+        let external = |rows: &[Option<ExternalFlow>], columns: &mut Vec<Column>| {
+            *columns = without(core::mem::take(columns), &["t_c"]);
+            let vdot = f(rows, |r| r.normal_volume_flow.map_or(NAN, CubicMetresPerSecond::m3_per_h));
+            insert_after(columns, "mdot_kg_per_s", col("vdot_norm_m3_per_h", vdot));
+            let power = f(rows, |r| r.power.map_or(NAN, Watts::kw));
+            insert_after(columns, "vdot_norm_m3_per_h", col("power_kw", power));
+        };
+        match kind {
+            Kind::Pipe => {
+                let vdot = f(&s.pipes, |r| r.normal_volume_flow.map_or(NAN, CubicMetresPerSecond::m3_per_h));
+                insert_after(&mut table.columns, "mdot_kg_per_s", col("vdot_norm_m3_per_h", vdot));
+            }
+            Kind::Feed => external(&s.feeds, &mut table.columns),
+            Kind::Sink => external(&s.sinks, &mut table.columns),
+            Kind::Source => external(&s.sources, &mut table.columns),
+            Kind::Junction => {
+                let quality = |get: &dyn Fn(&LocalGas) -> f64| {
+                    let of: Vec<f64> = s.gases.iter().map(get).collect();
+                    Values::F64(
+                        s.junctions
+                            .iter()
+                            .enumerate()
+                            .map(|(j, r)| r.and_then(|_| of.get(*s.gas_at.get(j)?).copied()).unwrap_or(NAN))
+                            .collect(),
+                    )
+                };
+                let kwh = |h: Option<JoulesPerCubicMetre>| h.map_or(NAN, JoulesPerCubicMetre::kwh_per_m3);
+                table.columns.extend([
+                    col(
+                        "hydrogen_fraction",
+                        quality(&|g| {
+                            if g.calorific_value.is_some() {
+                                g.fluid.fraction(Component::Hydrogen)
+                            } else {
+                                NAN
+                            }
+                        }),
+                    ),
+                    col("calorific_value_kwh_per_m3", quality(&|g| kwh(g.calorific_value))),
+                    col(
+                        "wobbe_index_kwh_per_m3",
+                        quality(&|g| kwh(g.calorific_value) / g.relative_density().sqrt()),
+                    ),
+                    col("relative_density", quality(&LocalGas::relative_density)),
+                ]);
+            }
+            _ => {}
         }
         table
     }
@@ -498,6 +610,10 @@ mod tables {
         let p_bar = |j: usize| s.junctions.get(j).and_then(Option::as_ref).map_or(NAN, |r| r.pressure.bar());
         let t_c =
             |j: usize| s.junctions.get(j).and_then(Option::as_ref).map_or(NAN, |r| r.temperature.celsius());
+        // A feed out of service holds neither pressure nor temperature.
+        let feeds = |get: &dyn Fn(&crate::model::Feed) -> f64| {
+            Values::F64(net.feeds.iter().zip(&s.feeds).map(|(x, r)| r.map_or(NAN, |_| get(x))).collect())
+        };
         match kind {
             Kind::Junction => Table {
                 name: "junctions",
@@ -588,16 +704,8 @@ mod tables {
                     col("name", names(net.feeds.iter().map(|x| &x.name))),
                     col("junction", j(net.feeds.iter().map(|x| x.junction.0))),
                     col("mdot_kg_per_s", f(&s.feeds, |r| r.mass_flow.0)),
-                    col("p_bar", Values::F64(net.feeds.iter().map(|x| x.pressure.bar()).collect())),
-                    col(
-                        "t_c",
-                        Values::F64(
-                            net.feeds
-                                .iter()
-                                .map(|x| x.temperature.map_or(NAN, crate::units::Kelvin::celsius))
-                                .collect(),
-                        ),
-                    ),
+                    col("p_bar", feeds(&|x| x.pressure.bar())),
+                    col("t_c", feeds(&|x| x.temperature.map_or(NAN, crate::units::Kelvin::celsius))),
                 ],
             },
             Kind::Sink => Table {
@@ -606,15 +714,7 @@ mod tables {
                     col("id", ids(net.sinks.len())),
                     col("name", names(net.sinks.iter().map(|x| &x.name))),
                     col("junction", j(net.sinks.iter().map(|x| x.junction.0))),
-                    col(
-                        "mdot_kg_per_s",
-                        Values::F64(
-                            net.sinks
-                                .iter()
-                                .map(|x| if x.in_service { x.mass_flow.0 } else { NAN })
-                                .collect(),
-                        ),
-                    ),
+                    col("mdot_kg_per_s", f(&s.sinks, |r| r.mass_flow.0)),
                     col("p_bar", Values::F64(net.sinks.iter().map(|x| p_bar(x.junction.0)).collect())),
                     col("t_c", Values::F64(net.sinks.iter().map(|x| t_c(x.junction.0)).collect())),
                 ],
@@ -625,15 +725,7 @@ mod tables {
                     col("id", ids(net.sources.len())),
                     col("name", names(net.sources.iter().map(|x| &x.name))),
                     col("junction", j(net.sources.iter().map(|x| x.junction.0))),
-                    col(
-                        "mdot_kg_per_s",
-                        Values::F64(
-                            net.sources
-                                .iter()
-                                .map(|x| if x.in_service { x.mass_flow.0 } else { NAN })
-                                .collect(),
-                        ),
-                    ),
+                    col("mdot_kg_per_s", f(&s.sources, |r| r.mass_flow.0)),
                     col("p_bar", Values::F64(net.sources.iter().map(|x| p_bar(x.junction.0)).collect())),
                     col(
                         "t_c",

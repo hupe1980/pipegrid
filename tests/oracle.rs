@@ -1,4 +1,4 @@
-//! pipegrid against pandapipes 0.18 and against the `OpenModelica` and STANET results that ship
+//! pipegrid against pandapipes 0.19 and against the `OpenModelica` and STANET results that ship
 //! with pandapipes' example networks. Fixtures: tests/data/oracle, written by
 //! oracle/generate.py (`just oracle`).
 //!
@@ -9,7 +9,9 @@
 //! - temperature within 0.05 K;
 //! - mass flow within 0.1 % of the largest flow, unless a pipe flows laminar: pandapipes'
 //!   Colebrook model applies Colebrook at every Reynolds number, pipegrid Hagen–Poiseuille
-//!   below 2000, and the flow split of a mesh follows.
+//!   below 2000, and the flow split of a mesh follows;
+//! - a gas's density, normal and at each pipe's mean pressure, within 0.01 %: a wrong one hides
+//!   in the pressure tolerance of a low-pressure network.
 //!
 //! Against `OpenModelica` and STANET, pipegrid must be no further off than pandapipes: by at
 //! most 1 mbar more in pressure (plus the same hydrostatic allowance), 0.1 K more in pipe
@@ -153,6 +155,27 @@ fn agrees_with_pandapipes_and_references() {
             fail(format!("mass flow off pandapipes by {dm:.3e} kg/s (largest flow {largest:.3} kg/s)"));
         }
 
+        if c.net.fluid.is_gas() {
+            // Density as mass flow over volume flow, so that a different flow split cancels.
+            let ratio = |m: Option<f64>, v: Option<f64>| Some(m? / v?).filter(|r| r.is_finite());
+            let (m, vs, ns) = (pp("pipe_mdot_kg_per_s"), pp("pipe_v_m_per_s"), pp("pipe_vdot_norm_m3_per_s"));
+            for i in 0..np {
+                let Some(r) = pipe(i).filter(|r| r.mass_flow.0.abs() > 1e-6 * largest) else { continue };
+                let area = std::f64::consts::PI / 4.0 * c.net[PipeId::from_index(i)].diameter.0.powi(2);
+                let normal = r.normal_volume_flow.map(|n| n.0);
+                for (what, ours, theirs) in [
+                    ("mean", ratio(mdot[i], v[i]).map(|x| x / area), ratio(m[i], vs[i]).map(|x| x / area)),
+                    ("normal", ratio(mdot[i], normal), ratio(m[i], ns[i])),
+                ] {
+                    if let (Some(a), Some(b)) = (ours, theirs) {
+                        if (a / b - 1.0).abs() > 1e-4 {
+                            fail(format!("pipe {i}: {what} density {a:.6} kg/m³, pandapipes {b:.6}"));
+                        }
+                    }
+                }
+            }
+        }
+
         let dp = worst(&p, &pp("p_bar"));
         let elevated =
             c.net.junctions.iter().any(|j| (j.elevation.0 - c.net.junctions[0].elevation.0).abs() > 0.0);
@@ -201,6 +224,22 @@ fn gas_compressors_are_refused() {
             "{name}: {e}"
         );
     }
+}
+
+/// pandapipes' circulation pumps of type "t" set a temperature and leave the pressure open.
+#[test]
+fn pumps_without_a_pressure_are_refused() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/oracle");
+    let v: Value =
+        serde_json::from_str(&std::fs::read_to_string(dir.join("heat_ring_deltat.json")).unwrap()).unwrap();
+    let text = v["network"].as_str().unwrap().replace("NaN", "null");
+    let mut net: Value = serde_json::from_str(&text).unwrap();
+    let frame = &mut net["_object"]["circ_pump_pressure"]["_object"];
+    let text = frame.as_str().unwrap();
+    assert!(text.contains("\"auto\"") || text.contains("\"pt\""), "{text}");
+    *frame = Value::String(text.replace("\"auto\"", "\"t\"").replace("\"pt\"", "\"t\""));
+    let e = Network::from_pandapipes_json(&net.to_string()).unwrap_err();
+    assert!(e.to_string().contains("of type \"t\""), "{e}");
 }
 
 /// A gas flows at one ground temperature: junction temperatures that differ are refused.

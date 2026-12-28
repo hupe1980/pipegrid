@@ -33,7 +33,10 @@ fn pandapipes(file: &str) -> Network {
 fn values(s: &Solution) -> Vec<f64> {
     let mut out = Vec::new();
     for kind in [Kind::Junction, Kind::Pipe] {
-        for c in s.table(kind).columns {
+        // The quality of a gas has a digest of its own.
+        let quality =
+            ["hydrogen_fraction", "relative_density", "calorific_value_kwh_per_m3", "wobbe_index_kwh_per_m3"];
+        for c in s.table(kind).columns.into_iter().filter(|c| !quality.contains(&c.name)) {
             if let pipegrid::Values::F64(v) = c.values {
                 out.extend(v);
             }
@@ -50,11 +53,11 @@ fn heat_network() {
     check("schutterwald heat", &values(&net.solve().unwrap()), 0x5f88_0fbd_c241_8e57);
 }
 
-/// The Schutterwald gas network: linear compressibility, the atmosphere by height.
+/// The Schutterwald gas network: a linear K number, the atmosphere by height.
 #[test]
 fn gas_network() {
     let net = pandapipes(include_str!("data/oracle/schutterwald_gas.json"));
-    check("schutterwald gas", &values(&net.solve().unwrap()), 0x296d_47a3_dd17_3bae);
+    check("schutterwald gas", &values(&net.solve().unwrap()), 0xf77b_60e2_a601_9329);
 }
 
 /// Natural gas with hydrogen at 70 bar: the GERG equation's powers, exponentials and root.
@@ -72,6 +75,27 @@ fn gas_mixture() {
     net.add(Pipe::new(a, b, m(2000.0), mm(100.0)));
     net.add(Sink::new(b, kg_per_s(2.5)));
     check("gas mixture", &values(&net.solve().unwrap()), 0x215b_3d8a_e5f6_1427);
+}
+
+/// Hydrogen met halfway in a loop: the mixing system, calorific values by mole.
+#[test]
+fn gas_quality() {
+    let parts = [(Component::Methane, 0.95), (Component::Ethane, 0.04), (Component::Nitrogen, 0.01)];
+    let mut net = Network::with_fluid(Fluid::mixture("natural gas", &parts));
+    let [a, b, c] = net.junctions();
+    net.add(Feed::gas(a, bar(0.8)));
+    net.add(Source::new(b, kg_per_s(0.002)).delivering(Fluid::hydrogen()));
+    for (x, y) in [(a, b), (b, c), (c, a)] {
+        net.add(Pipe::new(x, y, m(500.0), mm(80.0)));
+    }
+    net.add(Sink::with_power(c, kw(1500.0)));
+    let sol = net.solve().unwrap();
+    let mut all = values(&sol);
+    for j in [a, b, c] {
+        let gas = sol.gas(j).unwrap();
+        all.extend([gas.fraction(Component::Hydrogen), gas.wobbe_index().unwrap().0]);
+    }
+    check("gas quality", &all, 0x4ed4_3875_ebb9_7f7b);
 }
 
 /// A day of the lowest supply temperature on the Schutterwald heat network, every consumer

@@ -12,7 +12,7 @@ def test_return_limit() -> None:
     net.plant(r, s, supply_pressure_bar=6, supply_c=80, lift_bar=3)
     net.consumer(s, r, heat_kw=1, return_c=55, min_dp_bar=1)
     curve = net.lowest_supply(scenarios=1, floor_c=50, ceiling_c=80)
-    assert curve.set_by[0] == "return" and curve.consumer[0] == 0
+    assert curve.set_by[0] == "infeasible" and curve.consumer[0] == 0
     assert 55 < curve.supply_c[0] <= 55.01
     report = curve.service()
     assert report.status == "met" and report.temperature.checked == 0

@@ -19,13 +19,13 @@
 #![deny(clippy::indexing_slicing)]
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use crate::error::{ElementRef, Error, Kind, Problem};
 use crate::limits::Limits;
-use crate::model::{ConsumerControl, Network, PlantControl};
+use crate::model::{ConsumerControl, Network, PlantControl, SinkDemand};
 use crate::results::{Summary, TABLE_KINDS, Values};
 use crate::solve::transport::Water;
 use crate::solve::{Options, Start, fill, solve};
@@ -50,7 +50,8 @@ pub struct Profile {
     /// If true, every selected element uses `values[k]` in scenario `k`.
     pub broadcast: bool,
     /// Otherwise scenario-major: `values[k · ids.len() + i]` is element `ids[i]` in scenario `k`.
-    /// `NaN` skips this assignment. Flags are 0 or 1.
+    /// `NaN` leaves the element to another control of the same choice ([`Batch::set`]). Flags
+    /// are 0 or 1.
     pub values: Vec<f64>,
 }
 
@@ -73,6 +74,46 @@ pub struct Batch {
     pub(crate) independent: bool,
     pub(crate) time_step: Option<Duration>,
     pub(crate) limits: Limits,
+    cancel: Option<Cancel>,
+}
+
+/// Stops a running [`Batch`] from another thread: give it to [`Batch::cancel_on`], keep a clone.
+///
+/// ```
+/// use pipegrid::prelude::*;
+/// use pipegrid::{Batch, Cancel};
+/// let stop = Cancel::new();
+/// let year = Batch::new(8760).cancel_on(&stop);
+/// stop.cancel(); // from a signal handler, a closed window, a timeout
+/// assert_eq!(Network::new().solve_batch(&year, &Options::default()).unwrap_err(), Error::Cancelled);
+/// ```
+#[derive(Clone, Debug, Default)]
+pub struct Cancel(Arc<AtomicBool>);
+
+impl Cancel {
+    /// Not cancelled yet.
+    #[must_use]
+    pub fn new() -> Cancel {
+        Cancel::default()
+    }
+
+    /// Stop after the scenarios being solved; the call returns [`Error::Cancelled`].
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether [`cancel`](Cancel::cancel) was called.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// The same signal.
+impl PartialEq for Cancel {
+    fn eq(&self, other: &Cancel) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
 }
 
 impl Batch {
@@ -90,12 +131,18 @@ impl Batch {
             independent: false,
             time_step: None,
             limits: Limits::default(),
+            cancel: None,
         }
     }
 
     /// Set `field` of the elements `ids` per scenario; `values` is scenario-major
     /// (`scenarios · ids.len()` values). Each element can appear only once per field
-    /// across all profiles. Alternate controls must use disjoint non-NaN scenarios.
+    /// across all profiles.
+    ///
+    /// Of competing controls (`heat_kw` or `heat_factor`; `dt_k`, `return_c` or `mdot_kg_per_s`;
+    /// a plant's `lift_bar` or `mdot_kg_per_s`; a sink's `mdot_kg_per_s` or `power_kw`) exactly
+    /// one may be set per element and scenario, and `NaN` marks the others. Any other `NaN` is a
+    /// gap in the data and refused.
     ///
     /// For consumers, `heat_factor` multiplies each base heat demand by a finite,
     /// nonnegative factor (demand patterns in Rossman et al., 2020, EPANET 2.2
@@ -114,7 +161,7 @@ impl Batch {
     }
 
     /// Apply one value per scenario to all selected elements without expanding a matrix.
-    /// A `NaN` skips this assignment. The target rules of [`Self::set`] apply.
+    /// The rules of [`Self::set`] apply.
     #[must_use]
     pub fn broadcast(mut self, kind: Kind, field: &str, ids: &[usize], values: Vec<f64>) -> Batch {
         self.profiles.push(Profile {
@@ -216,6 +263,18 @@ impl Batch {
         self
     }
 
+    /// Stop when `cancel` says so. Every call that takes the batch then returns
+    /// [`Error::Cancelled`].
+    #[must_use]
+    pub fn cancel_on(mut self, cancel: &Cancel) -> Batch {
+        self.cancel = Some(cancel.clone());
+        self
+    }
+
+    pub(crate) fn live(&self) -> Result<(), Error> {
+        if self.cancel.as_ref().is_some_and(Cancel::is_cancelled) { Err(Error::Cancelled) } else { Ok(()) }
+    }
+
     /// Threads this batch may use.
     pub(crate) fn workers(&self) -> usize {
         let available = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
@@ -297,7 +356,7 @@ impl Batch {
             }
         }
         let mut fields = Vec::with_capacity(self.profiles.len());
-        for (n, p) in self.profiles.iter().enumerate() {
+        for p in &self.profiles {
             let at = |i: usize| ElementRef::new(p.kind, i, None);
             // A problem of the whole profile.
             let whole = |rule: String, fix: String| Problem {
@@ -310,7 +369,7 @@ impl Batch {
             if field.is_none() {
                 problems.push(whole(
                     format!(
-                        "profile {n} names \"{}\", which is not a field a {} profile can set",
+                        "names \"{}\", which is not a field a {} profile can set",
                         crate::error::escape(&p.field),
                         p.kind.as_str()
                     ),
@@ -318,13 +377,23 @@ impl Batch {
                 ));
             }
             fields.push(field.unwrap_or(Field::Ambient));
+            let label = format!("{} {}", p.kind.as_str(), crate::error::escape(&p.field));
+            if p.ids.is_empty() {
+                problems.push(whole(
+                    format!("{label} names no element"),
+                    "give the ids of its elements, or drop it".into(),
+                ));
+            }
             let count = net.count(p.kind);
             for &id in &p.ids {
                 if id >= count {
                     problems.push(Problem {
                         element: at(id),
                         field: "profile",
-                        rule: format!("profile {n} names it, but the network has {count}"),
+                        rule: format!(
+                            "{} names it, but the network has {count}",
+                            crate::error::escape(&p.field)
+                        ),
                         fix: "give ids of existing elements".into(),
                     });
                 }
@@ -334,8 +403,7 @@ impl Batch {
             if p.values.len() != expected {
                 problems.push(whole(
                     format!(
-                        "profile {n} ({}) has {} values, not scenarios × row width = {} × {} = {expected}",
-                        crate::error::escape(&p.field),
+                        "{label} has {} values, not scenarios × row width = {} × {} = {expected}",
                         p.values.len(),
                         self.scenarios,
                         width
@@ -349,11 +417,8 @@ impl Batch {
             } else if field == Some(Field::ConsumerHeatFactor) {
                 if let Some(i) = p.values.iter().position(|v| v.is_infinite() || *v < 0.) {
                     problems.push(whole(
-                        format!(
-                            "profile {n} (heat_factor) has an invalid multiplier in scenario {}",
-                            i / width
-                        ),
-                        "give a finite nonnegative factor or NaN to skip".into(),
+                        format!("{label} has an invalid multiplier in scenario {}", i / width),
+                        "give a finite nonnegative factor".into(),
                     ));
                 }
             } else if !p.ids.is_empty() && field.is_some_and(Field::is_flag) {
@@ -364,17 +429,20 @@ impl Batch {
                         element: at(p.ids.get(i % width).copied().unwrap_or(0)),
                         field: "profile",
                         rule: format!(
-                            "profile {n} ({}) holds {} in scenario {}, not a flag",
+                            "{} holds {} in scenario {}, not a flag",
                             crate::error::escape(&p.field),
                             p.values.get(i).copied().unwrap_or(f64::NAN),
                             i / width
                         ),
-                        fix: "give 0, 1 or NaN".into(),
+                        fix: "give 0 or 1".into(),
                     });
                 }
             }
         }
         self.check_targets(&fields, &mut problems);
+        if problems.is_empty() {
+            self.check_gaps(&fields, &mut problems);
+        }
         if problems.is_empty() { Ok(fields) } else { Err(Error::Invalid(problems)) }
     }
 
@@ -401,10 +469,11 @@ impl Batch {
                     problems.push(Problem {
                         element: ElementRef::new(p.kind, id, None),
                         field: "profile",
-                        rule: format!(
-                            "duplicate {} target at profile {n} position {col}, first at profile {prev} position {first}",
-                            p.field
-                        ),
+                        rule: if prev == n {
+                            format!("{} has a duplicate: ids {first} and {col} both name it", p.field)
+                        } else {
+                            format!("{} has a duplicate: two profiles set it", p.field)
+                        },
                         fix: "give each element only once per field".into(),
                     });
                     continue;
@@ -421,14 +490,65 @@ impl Batch {
                         problems.push(Problem {
                             element: ElementRef::new(p.kind, id, None),
                             field: "profile",
-                            rule: format!(
-                                "profile {prev} ({}) and profile {n} ({}) conflict in scenario {k}",
-                                q.field, p.field
-                            ),
+                            rule: format!("{} and {} conflict in scenario {k}", q.field, p.field),
                             fix: "set one of these fields per scenario and use NaN for the others".into(),
                         });
                     }
                 }
+            }
+        }
+    }
+
+    /// The first gap of every profile: a `NaN` where no other control of the element is set.
+    fn check_gaps(&self, fields: &[Field], problems: &mut Vec<Problem>) {
+        for (n, (p, field)) in self.profiles.iter().zip(fields).enumerate() {
+            if !p.values.iter().any(|v| v.is_nan()) {
+                continue;
+            }
+            // The competing profiles, and where each of their elements is.
+            let others: Vec<(&Profile, HashMap<usize, usize>)> = self
+                .profiles
+                .iter()
+                .zip(fields)
+                .enumerate()
+                .filter(|&(m, (q, other))| m != n && q.kind == p.kind && field.controls().contains(other))
+                .map(|(_, (q, _))| (q, q.ids.iter().enumerate().map(|(j, &id)| (id, j)).collect()))
+                .collect();
+            // Elements that share every column need one scan.
+            let mut scanned = HashSet::new();
+            let gap = p.ids.iter().enumerate().find_map(|(col, &id)| {
+                let columns: Vec<Option<usize>> = std::iter::once(Some(if p.broadcast { 0 } else { col }))
+                    .chain(others.iter().map(|(q, at)| at.get(&id).map(|&j| if q.broadcast { 0 } else { j })))
+                    .collect();
+                if !scanned.insert(columns) {
+                    return None;
+                }
+                let mut covered = vec![false; self.scenarios];
+                for (q, at) in &others {
+                    let Some(&j) = at.get(&id) else { continue };
+                    for (c, v) in covered.iter_mut().zip(q.column(j)) {
+                        *c |= !v.is_nan();
+                    }
+                }
+                let k = p.column(col).zip(&covered).position(|(v, c)| v.is_nan() && !c)?;
+                Some((id, k))
+            });
+            if let Some((id, k)) = gap {
+                let choice: Vec<&str> = Field::table(p.kind)
+                    .iter()
+                    .filter(|(_, f)| f != field && field.controls().contains(f))
+                    .map(|(name, _)| *name)
+                    .collect();
+                problems.push(Problem {
+                    element: ElementRef::new(p.kind, id, None),
+                    field: "profile",
+                    rule: format!("{} has no value in scenario {k}", p.field),
+                    fix: if choice.is_empty() {
+                        "fill the gap".into()
+                    } else {
+                        format!("fill the gap, or set {} there", choice.join(" or "))
+                    },
+                });
             }
         }
     }
@@ -483,6 +603,7 @@ pub(crate) enum Field {
     FeedPressure,
     FeedTemperature,
     Mass,
+    SinkPower,
     SourceTemperature,
     PipeAmbient,
     ValveOpen,
@@ -501,6 +622,8 @@ impl Field {
                 &[Self::ConsumerDrop, Self::ConsumerReturn, Self::ConsumerMass]
             }
             Self::PlantLift | Self::PlantMass => &[Self::PlantLift, Self::PlantMass],
+            // A source's mass flow stands alone: groups are kept per kind.
+            Self::Mass | Self::SinkPower => &[Self::Mass, Self::SinkPower],
             _ => &[],
         }
     }
@@ -530,7 +653,11 @@ impl Field {
                 ("temperature_c", Field::FeedTemperature),
                 ("in_service", Field::InService),
             ],
-            Kind::Sink => &[("mdot_kg_per_s", Field::Mass), ("in_service", Field::InService)],
+            Kind::Sink => &[
+                ("mdot_kg_per_s", Field::Mass),
+                ("power_kw", Field::SinkPower),
+                ("in_service", Field::InService),
+            ],
             Kind::Source => &[
                 ("mdot_kg_per_s", Field::Mass),
                 ("temperature_c", Field::SourceTemperature),
@@ -616,10 +743,15 @@ impl Field {
             Field::Mass => {
                 if kind == Kind::Sink {
                     if let Some(x) = net.sinks.get_mut(id) {
-                        x.mass_flow = KilogramsPerSecond(v);
+                        x.demand = SinkDemand::MassFlow(KilogramsPerSecond(v));
                     }
                 } else if let Some(x) = net.sources.get_mut(id) {
                     x.mass_flow = KilogramsPerSecond(v);
+                }
+            }
+            Field::SinkPower => {
+                if let Some(x) = net.sinks.get_mut(id) {
+                    x.demand = SinkDemand::Power(Watts(v * 1e3));
                 }
             }
             Field::SourceTemperature => {
@@ -1032,7 +1164,7 @@ impl Network {
         // Each worker materialises one scenario table at a time. Lock only for
         // the copy into its final rows. Failed rows already contain NaNs.
         let output: Vec<_> = tables.into_iter().map(|t| (t.kind, t.rows, Mutex::new(t))).collect();
-        let (outcomes, checkpoints) = self.map_batch(batch, &fields, options, |k, solution| {
+        let (outcomes, checkpoints) = self.map_batch(batch, &fields, options, true, |k, solution| {
             for (kind, rows, slot) in &output {
                 if *rows == 0 {
                     continue;
@@ -1077,8 +1209,10 @@ impl Network {
         batch: &Batch,
         fields: &[Field],
         options: &Options,
+        checkpoint: bool,
         read: impl Fn(usize, &crate::Solution) -> Result<T, Error> + Sync,
     ) -> Result<(Vec<Result<T, Error>>, Checkpoints), Error> {
+        crate::validate::options(options)?;
         let mut outcomes = Vec::new();
         outcomes.try_reserve_exact(batch.len()).map_err(|_| too_large())?;
         if let Some(step) = batch.time_step {
@@ -1091,7 +1225,8 @@ impl Network {
                     outcomes.push(Err(Error::Interrupted { step }));
                     continue;
                 }
-                if k > 0 && k % every == 0 {
+                batch.live()?;
+                if checkpoint && k > 0 && k % every == 0 {
                     checkpoints.0.extend(series.checkpoint(k));
                 }
                 let solution = series.step(&batch.apply(self, fields, k), options);
@@ -1106,6 +1241,7 @@ impl Network {
             let mut start: Option<Start> = None;
             (first..end)
                 .map(|k| {
+                    batch.live()?;
                     let net = batch.apply(self, fields, k);
                     let solution = if batch.independent {
                         net.solve_with(options)?
@@ -1118,29 +1254,35 @@ impl Network {
         }) {
             outcomes.extend(block);
         }
+        batch.live()?;
         Ok((outcomes, Checkpoints::default()))
     }
 }
 
-/// Execute blocks in parallel and collect them in input order. If a worker
-/// cannot start, the remaining workers still consume all blocks.
+/// Run a batch block by block, the results in input order.
 pub(crate) fn run_blocks<T: Send>(batch: &Batch, run: impl Fn(usize, usize) -> T + Sync) -> Vec<T> {
-    let n = batch.len();
     let available = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
     let (width, threads) = batch.work_layout(available);
-    let blocks = n.div_ceil(width);
-    let results: Mutex<Vec<Option<T>>> = Mutex::new((0..blocks).map(|_| None).collect());
+    queue(batch.len().div_ceil(width), threads, |b| {
+        let first = b * width;
+        run(first, first.saturating_add(width).min(batch.len()))
+    })
+}
+
+/// Run `jobs` jobs on up to `threads` threads, the results in order. If a thread cannot start,
+/// the others still take every job.
+pub(crate) fn queue<T: Send>(jobs: usize, threads: usize, run: impl Fn(usize) -> T + Sync) -> Vec<T> {
+    let results: Mutex<Vec<Option<T>>> = Mutex::new((0..jobs).map(|_| None).collect());
     let next = AtomicUsize::new(0);
     let worker = || {
         loop {
-            let b = next.fetch_add(1, Ordering::Relaxed);
-            if b >= blocks {
+            let i = next.fetch_add(1, Ordering::Relaxed);
+            if i >= jobs {
                 break;
             }
-            let first = b * width;
-            let block = run(first, first.saturating_add(width).min(n));
-            if let Some(slot) = results.lock().unwrap_or_else(PoisonError::into_inner).get_mut(b) {
-                *slot = Some(block);
+            let result = run(i);
+            if let Some(slot) = results.lock().unwrap_or_else(PoisonError::into_inner).get_mut(i) {
+                *slot = Some(result);
             }
         }
     };
@@ -1154,7 +1296,7 @@ pub(crate) fn run_blocks<T: Send>(batch: &Batch, run: impl Fn(usize, usize) -> T
     } else {
         worker();
     }
-    // Every block ran: the calling thread works until none is left.
+    // Every job ran: the calling thread works until none is left.
     results.into_inner().unwrap_or_else(PoisonError::into_inner).into_iter().flatten().collect()
 }
 
@@ -1190,7 +1332,7 @@ mod tests {
             let active = AtomicUsize::new(0);
             let peak = AtomicUsize::new(0);
             let batch = Batch::new(BLOCK * 10).threads(threads);
-            let (readings, _) = net.map_batch(&batch, &[], &Options::default(), |k, s| {
+            let (readings, _) = net.map_batch(&batch, &[], &Options::default(), false, |k, s| {
                 let table = s.table(Kind::Junction);
                 peak.fetch_max(active.fetch_add(1, Ordering::Relaxed) + 1, Ordering::Relaxed);
                 if k == 0 {

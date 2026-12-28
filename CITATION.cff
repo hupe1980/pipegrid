@@ -10,8 +10,8 @@ authors:
   - family-names: Hübner
     given-names: Frank
     alias: hupe1980
-version: 0.9.0
-date-released: 2026-12-24
+version: 0.10.0
+date-released: 2026-12-28
 license:
   - MIT
   - Apache-2.0
@@ -25,6 +25,8 @@ keywords:
   - heat losses
   - transport delay
   - calibration
+  - pressure profile
+  - gas quality
   - hydrogen
   - supply temperature
   - pandapipes

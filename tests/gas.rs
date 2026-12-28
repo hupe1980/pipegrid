@@ -156,9 +156,9 @@ fn wild_properties_are_problems() {
     let wild = [0.0, -1.0, f64::NAN, f64::INFINITY];
     let mut fluids = Vec::new();
     for v in wild {
-        fluids.push((Fluid::ideal_gas("m", v, 1e-5), "molar_mass_g_per_mol"));
+        fluids.push((Fluid::ideal_gas("m", v, 1e-5), "normal_density_kg_per_m3"));
         fluids.push((Fluid::ideal_gas("v", 0.016, v), "viscosity_pa_s"));
-        fluids.push((Fluid::linear_gas("z", 0.016, 1e-5, v, 0.0), "compressibility_linear_bar"));
+        fluids.push((Fluid::linear_gas("z", 0.7, 1e-5, v, 0.0), "k_number_linear_bar"));
     }
     for (fluid, field) in fluids {
         let (net, ..) = one_pipe(fluid, bar(1.0), 0.01);
@@ -170,7 +170,7 @@ fn wild_properties_are_problems() {
         }
     }
     // A linear compressibility that falls to zero inside the network is an error, not a NaN.
-    let (net, ..) = one_pipe(Fluid::linear_gas("z", 0.016, 1e-5, 1.0, -0.5 / 1e5), bar(2.0), 0.01);
+    let (net, ..) = one_pipe(Fluid::linear_gas("z", 0.7, 1e-5, 1.0, -0.5 / 1e5), bar(2.0), 0.01);
     assert!(matches!(net.solve(), Err(Error::Infeasible { .. })));
     // The ground temperature lies in the gas range.
     let (mut net, ..) = one_pipe(Fluid::methane(), bar(1.0), 0.01);
@@ -274,7 +274,7 @@ fn json_round_trips_every_gas() {
         Fluid::hydrogen(),
         Fluid::ideal_gas("biogas", 0.0275, 1.3e-5),
         Fluid::mixture("natural gas", &[(Component::Methane, 0.93), (Component::Ethane, 0.0695)]),
-        Fluid::linear_gas("stanet", 0.0188, 1.19e-5, 1.0, -0.0022 / 1e5),
+        Fluid::linear_gas("stanet", 0.84, 1.19e-5, 1.0, -0.0022 / 1e5),
     ] {
         let (net, ..) = one_pipe(fluid, bar(1.0), 0.05);
         let back = Network::from_json(&net.to_json()).unwrap();

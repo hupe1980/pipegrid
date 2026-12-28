@@ -1,0 +1,37 @@
+{% component pressure_diagram() %}
+<figure class="chart">
+<svg viewBox="0 0 640 312" role="img" aria-labelledby="pd-title pd-desc">
+<title id="pd-title">Pressure along the route from the plant to the last house</title>
+<desc id="pd-desc">The supply falls from 6 to 5.18 bar and the return rises from 4 to 4.83 bar over 1,000 m. The 65 mm pipe between 400 and 600 m takes 1.15 bar of the 2 bar lift, and 0.35 bar are left at the last house.</desc>
+<rect class="band" x="236" y="24.0" width="96" height="240.0"/>
+<line class="grid" x1="44" x2="524" y1="244.8" y2="244.8"/><text class="tick" x="34" y="248.8" text-anchor="end">4</text>
+<line class="grid" x1="44" x2="524" y1="148.8" y2="148.8"/><text class="tick" x="34" y="152.8" text-anchor="end">5</text>
+<line class="grid" x1="44" x2="524" y1="52.8" y2="52.8"/><text class="tick" x="34" y="56.8" text-anchor="end">6</text>
+<text class="tick" x="44" y="282.0" text-anchor="middle">0</text>
+<text class="tick" x="140" y="282.0" text-anchor="middle">200</text>
+<text class="tick" x="236" y="282.0" text-anchor="middle">400</text>
+<text class="tick" x="332" y="282.0" text-anchor="middle">600</text>
+<text class="tick" x="428" y="282.0" text-anchor="middle">800</text>
+<text class="tick" x="524" y="282.0" text-anchor="middle">1,000</text>
+<text class="tick" x="34" y="16.0" text-anchor="middle">bar</text><text class="tick" x="284" y="304.0" text-anchor="middle">m from the plant</text>
+<polyline class="supply" points="44,52.8 140,57.9 236,61.2 332,116.1 428,124.7 524,131.4"/>
+<g class="supply"><circle cx="44" cy="52.8" r="4"/><circle class="hit" cx="44" cy="52.8" r="16"><title>Supply, 0 m: 6.00 bar</title></circle></g>
+<g class="supply"><circle cx="140" cy="57.9" r="4"/><circle class="hit" cx="140" cy="57.9" r="16"><title>Supply, 200 m: 5.95 bar</title></circle></g>
+<g class="supply"><circle cx="236" cy="61.2" r="4"/><circle class="hit" cx="236" cy="61.2" r="16"><title>Supply, 400 m: 5.91 bar</title></circle></g>
+<g class="supply"><circle cx="332" cy="116.1" r="4"/><circle class="hit" cx="332" cy="116.1" r="16"><title>Supply, 600 m: 5.34 bar</title></circle></g>
+<g class="supply"><circle cx="428" cy="124.7" r="4"/><circle class="hit" cx="428" cy="124.7" r="16"><title>Supply, 800 m: 5.25 bar</title></circle></g>
+<g class="supply"><circle cx="524" cy="131.4" r="4"/><circle class="hit" cx="524" cy="131.4" r="16"><title>Supply, 1,000 m: 5.18 bar</title></circle></g>
+<text class="label" x="540" y="129.4">Supply 5.18</text>
+<polyline class="return" points="44,244.8 140,239.6 236,236.2 332,181.0 428,172.1 524,165.2"/>
+<g class="return"><circle cx="44" cy="244.8" r="4"/><circle class="hit" cx="44" cy="244.8" r="16"><title>Return, 0 m: 4.00 bar</title></circle></g>
+<g class="return"><circle cx="140" cy="239.6" r="4"/><circle class="hit" cx="140" cy="239.6" r="16"><title>Return, 200 m: 4.05 bar</title></circle></g>
+<g class="return"><circle cx="236" cy="236.2" r="4"/><circle class="hit" cx="236" cy="236.2" r="16"><title>Return, 400 m: 4.09 bar</title></circle></g>
+<g class="return"><circle cx="332" cy="181.0" r="4"/><circle class="hit" cx="332" cy="181.0" r="16"><title>Return, 600 m: 4.66 bar</title></circle></g>
+<g class="return"><circle cx="428" cy="172.1" r="4"/><circle class="hit" cx="428" cy="172.1" r="16"><title>Return, 800 m: 4.76 bar</title></circle></g>
+<g class="return"><circle cx="524" cy="165.2" r="4"/><circle class="hit" cx="524" cy="165.2" r="16"><title>Return, 1,000 m: 4.83 bar</title></circle></g>
+<text class="label" x="540" y="175.2">Return 4.83</text>
+<text class="label" x="284" y="42.0" text-anchor="middle">65 mm</text><text class="tick" x="284" y="152.8" text-anchor="middle">1.15 bar lost</text>
+</svg>
+<figcaption>Pressure in the supply and return between the plant and the last house, which needs 0.5 bar and gets 0.35.</figcaption>
+</figure>
+{% endcomponent pressure_diagram %}

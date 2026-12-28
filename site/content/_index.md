@@ -11,15 +11,17 @@ fn main() -> Result<(), Error> {
     let mut net = Network::new();
     let s: [_; 3] = net.junctions(); // supply line
     let r: [_; 3] = net.junctions(); // return line
-    net.add(Plant::with_lift(r[0], s[0], bar(6.0), bar(3.0), celsius(80.0)));
+    let (pressure, lift) = (bar(6.0), bar(3.0));
+    net.add(Plant::with_lift(r[0], s[0], pressure, lift, celsius(80.0)));
     for i in 0..2 {
-        let pipe = |a, b| Pipe::new(a, b, m(250.0), mm(100.0)).heat_loss(w_per_mk(0.25));
+        let pipe = |a, b| Pipe::new(a, b, m(250.0), mm(100.0));
         net.add(pipe(s[i], s[i + 1]));
         net.add(pipe(r[i + 1], r[i]));
-        net.add(Consumer::with_return_temperature(s[i + 1], r[i + 1], kw(200.0), celsius(45.0)));
+        let (inlet, outlet) = (s[i + 1], r[i + 1]);
+        net.add(Consumer::with_temperature_drop(inlet, outlet, kw(200.0), k(30.0)));
     }
     let sol = net.solve()?;
-    println!("{:.1} kW lost", sol.summary().heat_loss.kw());
+    println!("{:.2} kW to pump", sol.summary().pump_power.kw());
     Ok(())
 }
 ```
@@ -27,7 +29,7 @@ fn main() -> Result<(), Error> {
 
 [[extra.stats]]
 label = "Reference cases"
-value = "54 networks"
+value = "55 networks"
 text = "Heat, water and gas examples from pandapipes"
 
 [[extra.stats]]
@@ -51,6 +53,11 @@ text = "Export the lowest margins, limiting consumers and UTC hours from an annu
 link = "@/docs/service.md"
 
 [[extra.features]]
+title = "Draw the pressure diagram"
+text = "Follow supply and return from the plant to any consumer and find the pipe that is too narrow."
+link = "@/docs/pressure-diagram.md"
+
+[[extra.features]]
 title = "Find the lowest supply temperature"
 text = "Find the limiting consumer and see the temperature and pressure margins at each hourly setting."
 link = "@/docs/supply-temperature.md"
@@ -71,8 +78,8 @@ text = "Fit heat loss, roughness and demand to your readings, with a standard er
 link = "@/docs/calibration.md"
 
 [[extra.features]]
-title = "Blend hydrogen into natural gas"
-text = "Calculate pressure, velocity and normal volume flow from a gas analysis, up to 350 bar."
+title = "Inject hydrogen or biomethane"
+text = "Get hydrogen fraction, calorific value and Wobbe index at every junction. Customers draw their demand in kW."
 link = "@/docs/gas.md"
 
 [[extra.features]]
@@ -104,6 +111,14 @@ a = "lowest_supply searches between two temperatures with a default tolerance of
 [[extra.faq]]
 q = "Which gases does pipegrid support?"
 a = "Natural gas, hydrogen and any blend of 18 components by mole fraction, up to 350 bar absolute with the GERG-2008 equation of state. Flow is isothermal at ground temperature."
+
+[[extra.faq]]
+q = "Can pipegrid mix gases inside a network?"
+a = "Yes. Give a feed or source its own gas. In the steady state each junction holds the mixture of what flows in, with its calorific value and Wobbe index. It does not follow a gas hour by hour."
+
+[[extra.faq]]
+q = "How do I draw a pressure diagram of a district heating network?"
+a = "Call route_to for a consumer’s inlet and route_from for its outlet. Both return distance and pressure from the plant, ready to plot."
 
 [[extra.faq]]
 q = "Can pipegrid simulate transport delays in district heating?"

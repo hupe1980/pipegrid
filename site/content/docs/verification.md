@@ -88,8 +88,8 @@ program.
 ## pandapipes and reference values
 
 pandapipes ships example networks with results from OpenModelica and STANET. The test
-suite loads 54 networks from pandapipes' own files (the heat and water examples, the gas
-examples without a compressor, the Schutterwald networks and three heat rings), solves
+suite loads 55 networks from pandapipes' own files (the heat and water examples, the gas
+examples without a compressor, the Schutterwald networks three heat rings and insulated pipes), solves
 each, and compares with pandapipes' solution of the same file and with the reference
 values. The two gas examples with a compressor are refused, by name. pandapipes is run
 outside the crate to produce the fixtures; it is a test reference only.
@@ -99,7 +99,7 @@ outside the crate to produce the fixtures; it is a test reference only.
 | Turbulent, level ground, constant properties | 27 | ≤ 4.3·10⁻⁵ bar | ≤ 3.0·10⁻⁴ | ≤ 3.6·10⁻⁸ K |
 | With laminar pipes | 6 | ≤ 1.1·10⁻⁴ bar | ≤ 6.9 % | ≤ 3.1·10⁻⁷ K |
 | With elevation | 5 | ≤ 0.017 bar | ≤ 3.4·10⁻⁴ | ≤ 10⁻¹² K |
-| Water with temperature-dependent properties | 5 | ≤ 6.3·10⁻⁴ bar | ≤ 9.6·10⁻⁴ | ≤ 0.037 K |
+| Water with temperature-dependent properties | 6 | ≤ 6.3·10⁻⁴ bar | ≤ 9.6·10⁻⁴ | ≤ 0.037 K |
 | Gas (ten examples, Schutterwald) | 11 | ≤ 1.2·10⁻⁴ bar | ≤ 3·10⁻⁸; with laminar pipes ≤ 8.8 % | |
 
 Each network is counted once, in the last row that applies.
@@ -113,11 +113,19 @@ The remaining differences have known causes, and each is a deliberate choice:
   uses 9.81 m/s², 0.034 % more. Over a hundred metres of height that is a few hundredths
   of a bar of water. Both take gauge pressures relative to the standard atmosphere at each
   junction's height.
-- **Temperature-dependent water.** pipegrid uses the formulas of Popiel & Wojtkowiak (1998);
-  pandapipes interpolates its own property tables.
+- **Temperature-dependent water.** Both interpolate the property tables in the file. pipegrid
+  balances enthalpy, the integral of the heat capacity; pandapipes multiplies temperature
+  differences by the mean heat capacity of an element's two ends.
 
-Against the OpenModelica and STANET reference values, pipegrid stays within the test allowances relative to pandapipes (pressures within 1 mbar plus the hydrostatic allowance, velocities,
-pipe outlet temperatures within 0.1 K).
+For gases the suite also compares densities, at normal conditions and in every pipe, within
+0.01 %: a wrong density hides in the pressures of a low-pressure network.
+
+pipegrid is no further from the OpenModelica and STANET reference values than pandapipes, up to
+1 mbar plus the hydrostatic difference in pressure and 0.1 K in temperature.
+
+Calorific value and normal density match the seven natural gases of DVGW G 3/02/12, each with
+0, 2, 5 and 10 % hydrogen, within 0.1 %. Mixing is tested against hand-solved networks and by
+the balance of every component on the Schutterwald gas network and on random meshes.
 
 ## Robustness
 
@@ -129,21 +137,19 @@ pipe outlet temperatures within 0.1 K).
 
 ## Speed
 
-Reference timings on an Apple M4 Pro with 14 cores, macOS and Rust 1.100 in release mode.
+Reference timings on an Apple M4 Pro with 14 cores, macOS and Rust 1.101 in release mode.
 Run `just speed` and `just speed-pandapipes` to compare on your hardware.
 
-| Schutterwald network | Junctions | pipegrid | pandapipes 0.18 |
+| Schutterwald network | Junctions | pipegrid | pandapipes 0.19 |
 |---|---:|---:|---:|
-| Water | 2,559 | 3 ms | 19 ms |
-| Heat | 488 | 0.8 ms | 19 ms |
-| Gas | 2,559 | 4 ms | 16 ms |
+| Water | 2,559 | 3 ms | 23 ms |
+| Heat | 488 | 0.8 ms | 20 ms |
+| Gas | 2,559 | 4 ms | 19 ms |
 | Gas, six-component GERG-2008 mixture | 2,559 | 6 ms | |
 | Heat, a year of hours with transport delays | 488 | 7 s | |
 
-The Rust benchmark averages ten solves after warm-up. The Python comparison uses
-the median of seven `pipeflow` calls. The annual tests cover 35,040 heat scenarios
-and 8,760 supply searches. Fixed-flow stations favour reuse of the previous
-answer. A separate variable-demand case checks service margins against full tables.
+The Rust benchmark averages ten solves after warm-up. The Python comparison uses the median of
+seven `pipeflow` calls; installing numba does not change it.
 
 ## Cross-platform reproducibility
 

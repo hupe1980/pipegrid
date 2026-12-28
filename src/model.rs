@@ -484,6 +484,8 @@ pub struct Feed {
     /// The temperature of the liquid it delivers; `None` in a gas network, where gas flows at
     /// the ground temperature.
     pub temperature: Option<Kelvin>,
+    /// The gas it delivers, given by its composition; `None`: the network's.
+    pub fluid: Option<Fluid>,
     /// In service (default true).
     pub in_service: bool,
     /// An optional name.
@@ -494,13 +496,20 @@ impl Feed {
     /// A feed holding `pressure` at `junction`, delivering liquid at `temperature`.
     #[must_use]
     pub fn new(junction: JunctionId, pressure: Pascals, temperature: Kelvin) -> Feed {
-        Feed { junction, pressure, temperature: Some(temperature), in_service: true, name: None }
+        Feed { junction, pressure, temperature: Some(temperature), fluid: None, in_service: true, name: None }
     }
 
     /// A gas feed (a pressure-regulating station) holding `pressure` at `junction`.
     #[must_use]
     pub fn gas(junction: JunctionId, pressure: Pascals) -> Feed {
-        Feed { junction, pressure, temperature: None, in_service: true, name: None }
+        Feed { junction, pressure, temperature: None, fluid: None, in_service: true, name: None }
+    }
+
+    /// Delivering a gas of its own, such as [`Fluid::hydrogen`] or a [`Fluid::mixture`].
+    #[must_use]
+    pub fn delivering(mut self, fluid: Fluid) -> Feed {
+        self.fluid = Some(fluid);
+        self
     }
 
     /// Named.
@@ -518,13 +527,23 @@ impl Feed {
     }
 }
 
-/// A fixed mass flow drawn from a junction.
+/// What a sink draws.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SinkDemand {
+    /// A mass flow (≥ 0).
+    MassFlow(KilogramsPerSecond),
+    /// Power (≥ 0) from a gas given by its composition: the volume flow at normal conditions
+    /// times the superior calorific value of the gas that arrives.
+    Power(Watts),
+}
+
+/// A demand at a junction: a fixed mass flow, or the energy a gas customer needs.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Sink {
     /// The junction.
     pub junction: JunctionId,
-    /// The mass flow drawn (≥ 0).
-    pub mass_flow: KilogramsPerSecond,
+    /// What it draws.
+    pub demand: SinkDemand,
     /// In service (default true).
     pub in_service: bool,
     /// An optional name.
@@ -535,7 +554,13 @@ impl Sink {
     /// A sink drawing `mass_flow` at `junction`.
     #[must_use]
     pub fn new(junction: JunctionId, mass_flow: KilogramsPerSecond) -> Sink {
-        Sink { junction, mass_flow, in_service: true, name: None }
+        Sink { junction, demand: SinkDemand::MassFlow(mass_flow), in_service: true, name: None }
+    }
+
+    /// A gas customer drawing `power`, on the superior calorific value, at `junction`.
+    #[must_use]
+    pub fn with_power(junction: JunctionId, power: Watts) -> Sink {
+        Sink { junction, demand: SinkDemand::Power(power), in_service: true, name: None }
     }
 
     /// Named.
@@ -563,6 +588,8 @@ pub struct Source {
     /// The temperature of what it delivers; `None`: the temperature of its junction, so it
     /// does not change it.
     pub temperature: Option<Kelvin>,
+    /// The gas it delivers, given by its composition; `None`: the network's.
+    pub fluid: Option<Fluid>,
     /// In service (default true).
     pub in_service: bool,
     /// An optional name.
@@ -573,13 +600,20 @@ impl Source {
     /// A source delivering `mass_flow` into `junction` at the junction's temperature.
     #[must_use]
     pub fn new(junction: JunctionId, mass_flow: KilogramsPerSecond) -> Source {
-        Source { junction, mass_flow, temperature: None, in_service: true, name: None }
+        Source { junction, mass_flow, temperature: None, fluid: None, in_service: true, name: None }
     }
 
     /// Delivering at `temperature`.
     #[must_use]
     pub fn with_temperature(mut self, temperature: Kelvin) -> Source {
         self.temperature = Some(temperature);
+        self
+    }
+
+    /// Delivering a gas of its own, such as [`Fluid::hydrogen`] or a [`Fluid::mixture`].
+    #[must_use]
+    pub fn delivering(mut self, fluid: Fluid) -> Source {
+        self.fluid = Some(fluid);
         self
     }
 
@@ -827,6 +861,30 @@ impl Network {
             Kind::Source => self.sources.len(),
             Kind::Consumer => self.consumers.len(),
             Kind::Fluid => 0,
+        }
+    }
+
+    /// The name of every element of `kind`, in id order; empty for [`crate::Kind::Network`] and
+    /// [`crate::Kind::Fluid`].
+    #[must_use]
+    pub fn names(&self, kind: crate::Kind) -> Vec<Option<&str>> {
+        use crate::Kind;
+        macro_rules! names {
+            ($rows:expr) => {
+                $rows.iter().map(|x| x.name.as_deref()).collect()
+            };
+        }
+        match kind {
+            Kind::Junction => names!(self.junctions),
+            Kind::Pipe => names!(self.pipes),
+            Kind::Valve => names!(self.valves),
+            Kind::Pump => names!(self.pumps),
+            Kind::Plant => names!(self.plants),
+            Kind::Feed => names!(self.feeds),
+            Kind::Sink => names!(self.sinks),
+            Kind::Source => names!(self.sources),
+            Kind::Consumer => names!(self.consumers),
+            Kind::Network | Kind::Fluid => Vec::new(),
         }
     }
 

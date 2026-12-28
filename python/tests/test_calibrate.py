@@ -90,9 +90,25 @@ def test_problems_are_named() -> None:
         net.calibrate(scenarios=3, sensors=[good], groups={"x": ("color", pipes)})  # type: ignore[dict-item]
     with pytest.raises(ValueError, match="shape"):
         net.score(scenarios=1, sensors=[Sensor("plants", "t_in_c", 0, 50.0, 0.1)])
-    with pytest.raises(pipegrid.InfeasibleError, match="cannot tell the factor of group"):
+    with pytest.raises(pipegrid.InfeasibleError, match="hardly depend on the factor of"):
         net.calibrate(
             scenarios=3,
             sensors=[good],
             groups={"supply": ("roughness", pipes[:1]), "return": ("roughness", pipes[1:])},
         )
+
+
+def test_correct_keeps_the_columns_of_a_frame() -> None:
+    net, _pipes, home = _town()
+    s, a = net.junctions(2)
+    net.pipe(0, s, length_m=10, inner_diameter_mm=80)
+    net.pipe(a, 3, length_m=10, inner_diameter_mm=80)
+    other = net.consumer(s, a, heat_kw=50, dt_k=30)
+    flow = Sensor("consumers", "mdot_kg_per_s", home, [1.0, 1.0, 1.0], 0.01)
+    fit = net.calibrate(scenarios=3, sensors=[flow], groups={"home": ("demand", [home])})
+    factor = fit.factors["home"].value
+    pandas = pytest.importorskip("pandas")
+    frame = pandas.DataFrame({other: [10.0], home: [20.0]})
+    heat = fit.correct({"consumers": {"heat_kw": frame}})["consumers"]["heat_kw"]
+    assert list(heat.columns) == [other, home]
+    np.testing.assert_allclose(heat.to_numpy(), [[10.0, 20 * factor]])

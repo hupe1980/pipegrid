@@ -15,6 +15,8 @@
   --accent-soft: #eef2fd;
   --ok: #166534;
   --warn: #854d0e;
+  --supply: #e34948;
+  --return: #2a78d6;
   --radius: 10px;
   --measure: 68ch;
   --mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
@@ -34,6 +36,8 @@
     --accent-soft: #1a2030;
     --ok: #4ade80;
     --warn: #fbbf24;
+    --supply: #e66767;
+    --return: #3987e5;
   }
 }
 
@@ -278,6 +282,23 @@ article header p.lede { color: var(--fg-muted); font-size: 1.05rem; margin-top: 
 .pill-ok { color: var(--ok); border-color: currentColor; }
 .pill-warn { color: var(--warn); border-color: currentColor; }
 
+/* ---- charts: inline SVG in the page's own colours ------------------------ */
+
+.chart { margin: 1.8rem 0; padding: 1rem 1.1rem 0.9rem; background: var(--bg-raised); border: 1px solid var(--line); border-radius: var(--radius); max-width: 46rem; }
+.chart svg { display: block; width: 100%; height: auto; font-family: var(--sans); }
+.chart figcaption { margin-top: 0.6rem; color: var(--fg-muted); font-size: 0.88rem; }
+.chart .band { fill: var(--fg); opacity: 0.06; }
+.chart .grid { stroke: var(--line); stroke-width: 1; }
+.chart .tick { fill: var(--fg-muted); font-size: 12px; }
+.chart .label { fill: var(--fg); font-size: 13px; font-weight: 600; }
+.chart polyline { fill: none; stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
+.chart polyline.supply { stroke: var(--supply); }
+.chart polyline.return { stroke: var(--return); }
+.chart circle { stroke: var(--bg-raised); stroke-width: 2; }
+.chart .supply circle { fill: var(--supply); }
+.chart .return circle { fill: var(--return); }
+.chart circle.hit { fill: transparent; stroke: none; }
+
 /* ---- landing ------------------------------------------------------------ */
 
 .brand-mark { display: block; width: 22px; height: 22px; }
@@ -294,7 +315,7 @@ article header p.lede { color: var(--fg-muted); font-size: 1.05rem; margin-top: 
   font-size: 0.95rem;
 }
 .facts strong { color: var(--fg); }
-section[aria-labelledby] { margin: 3.5rem 0; }
+section[aria-labelledby] { margin-block: 3.5rem; }
 .faq details {
   max-width: var(--measure);
   border-bottom: 1px solid var(--line);
@@ -308,7 +329,8 @@ section[aria-labelledby] { margin: 3.5rem 0; }
 .hero-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2.5rem; align-items: center; }
 @media (min-width: 64rem) { .hero-grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1.05fr); gap: 3.5rem; } }
 .hero .hl { color: var(--accent); }
-.hero-grid pre { margin: 0; }
+.hero-grid pre { margin: 0; font-size: 0.78rem; }
+.install { display: flex; flex-wrap: wrap; gap: 0.6rem; margin: 1.1rem 0 0; }
 .note { color: var(--fg-muted); font-size: 0.88rem; }
 .stats { border-block: 1px solid var(--line); background: var(--bg-raised); padding: 2rem 0 1.4rem; }
 .stats dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(14rem, 100%), 1fr)); gap: 1.5rem; margin: 0; }
