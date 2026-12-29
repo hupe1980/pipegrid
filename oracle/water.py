@@ -68,12 +68,17 @@ def answers(path: Path) -> dict:
     return out | {"steps": steps}
 
 
-def differs(a, b) -> bool:
-    if isinstance(a, dict):
-        return a.keys() != b.keys() or any(differs(a[k], b[k]) for k in a if k != "epanet")
-    if isinstance(a, list):
-        return len(a) != len(b) or any(map(differs, a, b))
-    return abs(a - b) > 1e-5 * max(1.0, abs(a)) if isinstance(a, float) else a != b
+def difference(a, b, at="") -> str | None:
+    """Where two answers differ, beyond the last digits EPANET's builds disagree in."""
+    if isinstance(a, dict) and a.keys() == b.keys():
+        pairs = ((a[k], b[k], f"{at}/{k}") for k in a if k != "epanet")
+    elif isinstance(a, list) and len(a) == len(b):
+        pairs = ((x, y, f"{at}[{i}]") for i, (x, y) in enumerate(zip(a, b)))
+    elif isinstance(a, float):
+        return f"{at}: {a}, stored {b}" if abs(a - b) > max(1e-4, 1e-5 * abs(a)) else None
+    else:
+        return f"{at}: {a}, stored {b}" if a != b else None
+    return next(filter(None, (difference(*p) for p in pairs)), None)
 
 
 def main() -> None:
@@ -82,8 +87,8 @@ def main() -> None:
         fresh, stored = answers(path), path.with_suffix(".json")
         if not check:
             stored.write_text(json.dumps(fresh, separators=(",", ":")) + "\n")
-        elif differs(fresh, json.loads(stored.read_text())):
-            sys.exit(f"{stored.name} is not what EPANET {fresh['epanet']} answers")
+        elif where := difference(fresh, json.loads(stored.read_text())):
+            sys.exit(f"{stored.name} is not what EPANET {fresh['epanet']} answers at {where}")
         print(path.name, len(fresh["times_s"]), "report times,", fresh["steps"], "steps")
 
 
