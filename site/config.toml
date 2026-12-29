@@ -1,6 +1,6 @@
 base_url = "https://hupe1980.github.io/pipegrid"
 title = "pipegrid"
-description = "Simulate district heating and gas networks in Rust and Python: pressures, flows, temperatures, transport delays, calibration from sensors and hydrogen blends."
+description = "Simulate district heating, gas and water networks in Rust and Python: pressures, flows, temperatures, transport delays, hydrogen blends and EPANET files."
 default_language = "en"
 author = "hupe1980"
 
@@ -25,7 +25,7 @@ dark_theme = "ayu-dark"
 [extra]
 repository = "https://github.com/hupe1980/pipegrid"
 crate_name = "pipegrid"
-version = "0.10.0"
+version = "0.11.0"
 crates_io = "https://crates.io/crates/pipegrid"
 docs_rs = "https://docs.rs/pipegrid"
 license = "MIT OR Apache-2.0"

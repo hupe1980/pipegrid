@@ -1,6 +1,6 @@
 +++
 title = "Solver methods and equations"
-description = "How pipegrid computes pressure, flow, temperature, transport delays and gas properties, with sources for the equations."
+description = "How pipegrid computes pressure, flow, temperature, transport delays, gas properties and water tanks, with sources for the equations."
 weight = 30
 +++
 
@@ -100,7 +100,9 @@ For fixed flows, temperatures follow from one sparse linear system:
   At low load a consumer returning at a fixed temperature draws more the colder its supply,
   and its supply cools the more slowly it draws; its flow takes the secant step of the
   coupling update on the logarithm of the flow (Wegstein 1958), so the loop converges where
-  the plain update oscillates.
+  the plain update oscillates. Where a cold start still falls into cooled-out water, the
+  solve comes down from a larger demand in steps (numerical continuation; Allgower & Georg
+  1990); the result is always a solve of the network as given.
 - **Stagnant water.** A junction nothing flows into has, in steady state, reached its
   surroundings: it takes the mean ambient temperature of its pipes.
 
@@ -193,8 +195,28 @@ misfit times √((1 + ρ)/(1 − ρ)), with ρ the correlation of successive res
 Hammersley 1946). A group whose effect the others reproduce, or whose standard error reaches
 its own size, is an error.
 
+## Water networks
+
+[INP files](@/docs/water.md) are solved with the same gradient algorithm and line search, with heads in place of
+pressures and one constant density.
+
+- **Friction** by the file's choice: Hazen–Williams, `h = 10.67·L·Q^1.852/(C^1.852·d^4.871)` in SI
+  units; Darcy–Weisbach as [above](#friction); or Manning's formula for a full pipe. The
+  constants follow the EPANET manual (Rossman et al. 2020), except that Manning's is exact
+  where the manual rounds.
+- **Pumps** follow a power curve through one or three points, a line through more, or constant
+  power; the speed scales them by the affinity laws.
+- **One-way links.** A check valve, a pump and the pipe at a full or empty tank let water
+  through in one direction. A first solve with a steep penalty on backward flow finds which
+  of them close (after Piller et al. 2020); a second one without the closed links gives the result, and is checked:
+  no link carries water backwards and none is closed against a pressure that would open it.
+- **Time.** Flows hold over a step and tank levels follow from them (explicit Euler, as in
+  EPANET). A step ends at the next pattern or report time, at a control, and when a tank
+  is full or empty.
+
 ## Sources
 
+- Allgower, E.L. & Georg, K. (1990). Numerical Continuation Methods. Springer. Ch. 1.
 - Amestoy, P.R., Davis, T.A. & Duff, I.S. (1996). An approximate minimum degree ordering
   algorithm. SIAM J. Matrix Anal. Appl. 17(4):886–905.
 - Bard, Y. (1974). Nonlinear Parameter Estimation. Academic Press. Ch. 7.
@@ -251,11 +273,16 @@ its own size, is an error.
   J. SIAM 11(2):431–441. doi:10.1137/0111030
 - Menon, E.S. (2005). Gas Pipeline Hydraulics. CRC Press. Ch. 2.
 - Osiadacz, A.J. (1987). Simulation and Analysis of Gas Networks. Spon. Ch. 2.
+- Piller, O., Elhay, S., Deuerlein, J. & Simpson, A.R. (2020). A Content-Based Active-Set
+  Method for Pressure-Dependent Models of Water Distribution Systems with Flow Controls. J.
+  Water Resour. Plann. Manage. 146(4):04020009. doi:10.1061/(ASCE)WR.1943-5452.0001160
 - Popiel, C.O. & Wojtkowiak, J. (1998). Simple formulas for thermophysical properties of
   liquid water for heat transfer calculations (from 0 °C to 150 °C). Heat Transfer
   Engineering 19(3):87–101. doi:10.1080/01457639808939929
 - Rossman, L.A. (2000). EPANET 2 Users Manual. EPA/600/R-00/057, U.S. Environmental
   Protection Agency. Ch. 12, analysis algorithms.
+- Rossman, L.A., Woo, H., Tryby, M., Shang, F., Janke, R. & Haxton, T. (2020). EPANET 2.2 User
+  Manual. EPA/600/R-20/133. Ch. 3 and 12.
 - Schiller, L. (1922). Untersuchungen über laminare und turbulente Strömung.
   Forschungsarbeiten auf dem Gebiete des Ingenieurwesens 248. VDI-Verlag.
 - Todini, E. & Pilati, S. (1988). A gradient algorithm for the analysis of pipe networks. In

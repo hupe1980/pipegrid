@@ -14,13 +14,21 @@ pub struct Limits {
     pub bytes: u64,
     /// The largest number of junctions and elements together (default 10 million).
     pub elements: u64,
-    /// The largest number of scenarios of a batch (default 1 million).
+    /// The largest number of scenarios of a batch, or of time steps of a water network (default 1 million).
     pub scenarios: u64,
+    /// The largest results of a water network's simulation in bytes (default 4 GiB). A batch
+    /// has [`Batch::max_output_bytes`](crate::Batch::max_output_bytes).
+    pub result_bytes: u64,
 }
 
 impl Default for Limits {
     fn default() -> Limits {
-        Limits { bytes: 256 * 1024 * 1024, elements: 10_000_000, scenarios: 1_000_000 }
+        Limits {
+            bytes: 256 * 1024 * 1024,
+            elements: 10_000_000,
+            scenarios: 1_000_000,
+            result_bytes: 4 * 1024 * 1024 * 1024,
+        }
     }
 }
 

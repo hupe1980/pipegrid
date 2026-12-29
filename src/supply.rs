@@ -329,6 +329,7 @@ impl Network {
                         .into(),
             });
         }
+        batch.no_tables("a supply search")?;
         let fields = batch.check(self)?;
         search.check(self)?;
         crate::validate::options(options)?;
@@ -373,11 +374,6 @@ fn searched(net: &Network, search: &SupplySearch) -> Vec<usize> {
         Some(p) => p.iter().map(|p| p.0).filter(on).collect(),
         None => (0..net.plants.len()).filter(on).collect(),
     }
-}
-
-/// Whether a margin serves: non-negative (an unknown one does not).
-fn serves(margin: f64) -> bool {
-    margin >= 0.0
 }
 
 /// The outcome of one trial temperature.
@@ -695,7 +691,8 @@ impl<'a> Hour<'a> {
                 let below = t - tol;
                 if below > lo.t + 1e-9 * tol {
                     let under = self.trial(below)?;
-                    if !serves(margin(&under)) {
+                    let m = margin(&under);
+                    if m < 0.0 || m.is_nan() {
                         return Ok((hi, under));
                     }
                     f_hi = margin(&under);

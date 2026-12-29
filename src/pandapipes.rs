@@ -177,6 +177,15 @@ impl Frame {
         if index.len() != rows.len() {
             return Err(parse_err("a data frame whose index and data differ in length"));
         }
+        for flag in ["in_service", "opened"] {
+            let column = columns.get(flag).copied();
+            let text = |r: &Vec<Value>| column.and_then(|c| r.get(c)).is_some_and(Value::is_string);
+            if let Some(row) = rows.iter().position(text) {
+                return Err(parse_err(format!(
+                    "row {row} of a table has text in \"{flag}\", not true or false"
+                )));
+            }
+        }
         Ok(Frame { index, columns, rows })
     }
 
@@ -276,7 +285,12 @@ impl Network {
         }
         let pumps_std = obj.get("std_types").and_then(|s| s.get("pump"));
         let mut problems = Vec::new();
-        let net = build(fluid, ground, &frames, pumps_std, &mut problems)?;
+        // Pipes without a temperature around them take the one the file's options set, by default
+        // 293.15 K. A gas flows at its junctions' temperature.
+        let ambient = obj.get("user_pf_options").and_then(|o| o.get("ambient_temperature")).map(number);
+        let ambient =
+            if fluid.is_gas() { ground.0 } else { ambient.filter(|t| t.is_finite()).unwrap_or(293.15) };
+        let net = build(fluid, Kelvin(ambient), &frames, pumps_std, &mut problems)?;
         if let Err(Error::Invalid(more)) = crate::validate::validate(&net) {
             problems.extend(more);
         }
@@ -325,6 +339,13 @@ fn fluid(v: Option<&Value>, junctions: Option<&Frame>) -> Result<(Fluid, Kelvin)
             "FluidPropertyInterExtra" => {
                 let x = o.get("x").map(numbers).unwrap_or_default();
                 let y = o.get("y").map(numbers).unwrap_or_default();
+                if x.len() != y.len() {
+                    return Err(parse_err(format!(
+                        "fluid property {key} with {} x and {} y values",
+                        x.len(),
+                        y.len()
+                    )));
+                }
                 Ok(Property::Table(x.into_iter().zip(y).collect()))
             }
             other => Err(Error::Unsupported { what: format!("fluid property {key} of type \"{other}\"") }),
@@ -334,8 +355,8 @@ fn fluid(v: Option<&Value>, junctions: Option<&Frame>) -> Result<(Fluid, Kelvin)
         let ground = ground_temperature(junctions)?;
         // pandapipes' density property of a gas is its normal density (at 0 °C, 1.01325 bar).
         let (tn, pn) = crate::fluid::NORMAL;
-        let rho_n = prop("density")?.value_at(tn.0);
-        let mu = prop("viscosity")?.value_at(ground.0);
+        let rho_n = prop("density")?.at(tn.0);
+        let mu = prop("viscosity")?.at(ground.0);
         // offset + slope·p with p absolute in bar.
         let (k0, slope) = match prop("compressibility")? {
             Property::Constant(z) => (z, 0.0),
@@ -356,15 +377,14 @@ fn fluid(v: Option<&Value>, junctions: Option<&Frame>) -> Result<(Fluid, Kelvin)
 #[allow(clippy::too_many_lines)]
 fn build(
     fluid: Fluid,
-    ground: Kelvin,
+    ambient: Kelvin,
     frames: &HashMap<&str, Frame>,
     pumps_std: Option<&Value>,
     problems: &mut Vec<Problem>,
 ) -> Result<Network, Error> {
     let gas = fluid.is_gas();
     let mut net = Network::with_fluid(fluid);
-    // pandapipes' default ambient temperature; a gas flows at its junctions' temperature.
-    net.ambient = if gas { ground } else { Kelvin(293.15) };
+    net.ambient = ambient;
     let empty = Frame { index: Vec::new(), columns: HashMap::new(), rows: Vec::new() };
     let table = |name: &str| frames.get(name).unwrap_or(&empty);
 
@@ -386,7 +406,7 @@ fn build(
     let n = net.junctions.len();
     let mut junction =
         |kind: Kind, i: usize, name: Option<&str>, field: &'static str, v: f64| -> JunctionId {
-            if let Some(j) = index.get(&(v as i64)).copied().filter(|_| v.is_finite()) {
+            if let Some(j) = index.get(&(v as i64)).copied().filter(|_| v.fract() == 0.0) {
                 JunctionId(j)
             } else {
                 problems.push(Problem {
@@ -496,11 +516,13 @@ fn build(
         net.pumps.push(Pump {
             from,
             to,
+            // The file does not say up to which flow the curve was fitted: none has 10⁴ m³/h.
             curve: PumpCurve::coefficients(
                 c(0) * PA_PER_BAR,
                 c(1) * PA_PER_BAR * h,
                 c(2) * PA_PER_BAR * h * h,
-            ),
+            )
+            .settled(1e4 / h),
             in_service: t.flag(r, "in_service") && alive(&live, &[from, to]),
             name,
         });

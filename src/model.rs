@@ -260,9 +260,9 @@ impl Valve {
 
 /// A pump's lift as a quadratic in volume flow: `lift(V) = a₀ + a₁·V + a₂·V²`, falling.
 ///
-/// Above the flow where the curve stops falling it is held flat; for reverse flow it is
-/// continued by its tangent at zero flow. Both keep the curve falling, which the solver's
-/// line search needs.
+/// Beyond the flow at which the lift reaches zero it stays zero: the pump neither lifts nor
+/// resists. For reverse flow the curve goes on with its tangent at zero flow. Both keep it from
+/// rising, which the solver's line search needs.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PumpCurve {
     /// Lift at zero flow, a₀ (Pa).
@@ -291,19 +291,22 @@ impl PumpCurve {
                 let a1 = (p1.0 - p0.0) / (v1.0 - v0.0);
                 PumpCurve { a0: p0.0 - a1 * v0.0, a1, a2: 0.0 }
             }
-            _ => least_squares_quadratic(points),
+            _ => {
+                let largest = points.iter().fold(0.0_f64, |m, p| m.max(p.0.0.abs()));
+                least_squares_quadratic(points).settled(largest)
+            }
         }
     }
 
-    /// The flow above which the curve no longer falls (infinite when it falls everywhere).
-    pub(crate) fn turning_flow(&self) -> f64 {
-        if self.a2 < 0.0 {
-            f64::INFINITY
-        } else if self.a2 > 0.0 {
-            -self.a1 / (2.0 * self.a2)
-        } else {
-            f64::INFINITY
+    /// A curve fitted to flows up to `largest` without the rise that only round-off gives it.
+    pub(crate) fn settled(mut self, largest: f64) -> PumpCurve {
+        let negligible = 1e-9 * self.a0;
+        if self.a1.abs() * largest + self.a2.abs() * largest * largest <= negligible {
+            (self.a1, self.a2) = (0.0, 0.0);
+        } else if self.a1 > 0.0 && self.a2 < 0.0 && self.a1 * self.a1 <= -4.0 * self.a2 * negligible {
+            self.a1 = 0.0;
         }
+        self
     }
 
     /// Lift in Pa and its derivative in Pa·s/m³ at volume flow `v`.
@@ -311,10 +314,9 @@ impl PumpCurve {
         if v < 0.0 {
             return (self.a0 + self.a1 * v, self.a1);
         }
-        let vt = self.turning_flow();
-        let v = v.min(vt);
-        let slope = if v >= vt { 0.0 } else { self.a1 + 2.0 * self.a2 * v };
-        (self.a0 + self.a1 * v + self.a2 * v * v, slope)
+        let lift = self.a0 + self.a1 * v + self.a2 * v * v;
+        let slope = self.a1 + 2.0 * self.a2 * v;
+        if lift <= 0.0 || slope > 0.0 { (0.0, 0.0) } else { (lift, slope) }
     }
 }
 
@@ -860,7 +862,7 @@ impl Network {
             Kind::Sink => self.sinks.len(),
             Kind::Source => self.sources.len(),
             Kind::Consumer => self.consumers.len(),
-            Kind::Fluid => 0,
+            Kind::Fluid | Kind::Reservoir | Kind::Tank => 0,
         }
     }
 
@@ -884,7 +886,7 @@ impl Network {
             Kind::Sink => names!(self.sinks),
             Kind::Source => names!(self.sources),
             Kind::Consumer => names!(self.consumers),
-            Kind::Network | Kind::Fluid => Vec::new(),
+            Kind::Network | Kind::Fluid | Kind::Reservoir | Kind::Tank => Vec::new(),
         }
     }
 

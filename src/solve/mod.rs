@@ -60,7 +60,9 @@ pub struct Options {
     pub temperature_tolerance: KelvinDelta,
     /// Iteration limit of each hydraulic solve (default 100).
     pub max_iterations: u32,
-    /// Iteration limit of the coupling of hydraulics and temperatures (default 100).
+    /// Iteration limit of the coupling of hydraulics and temperatures (default 100). A step of
+    /// a series with [`crate::Batch::time_step`] may take 20 times as many: water standing in
+    /// the pipes settles slowly, and a step that fails ends the series.
     pub max_coupling_iterations: u32,
 }
 
@@ -120,6 +122,33 @@ fn find(parent: &mut [usize], mut x: usize) -> usize {
         x = gp;
     }
     x
+}
+
+/// Per junction the root of the part it belongs to, connected by `pairs`, and whether that part
+/// has a fixed pressure.
+pub(crate) fn islands(
+    pairs: impl Iterator<Item = (usize, usize)>,
+    fixed: &[Option<f64>],
+) -> (Vec<usize>, Vec<bool>) {
+    let nj = fixed.len();
+    let mut parent: Vec<usize> = (0..nj).collect();
+    for (f, t) in pairs {
+        let (a, b) = (find(&mut parent, f), find(&mut parent, t));
+        if a != b {
+            if let Some(slot) = parent.get_mut(a) {
+                *slot = b;
+            }
+        }
+    }
+    let root: Vec<usize> = (0..nj).map(|j| find(&mut parent, j)).collect();
+    let mut has_fixed = vec![false; nj];
+    for (r, _) in root.iter().zip(fixed).filter(|(_, fx)| fx.is_some()) {
+        if let Some(slot) = has_fixed.get_mut(*r) {
+            *slot = true;
+        }
+    }
+    let supplied = root.iter().map(|&r| has_fixed.get(r).copied().unwrap_or(false)).collect();
+    (root, supplied)
 }
 
 /// A consumer's mass flow at inlet temperature `t_in`: its demand over the enthalpy drop.
@@ -262,7 +291,7 @@ struct Systems {
 struct SystemsKey {
     pairs: Vec<(usize, usize)>,
     ideal: Vec<bool>,
-    fixed: Vec<Option<f64>>,
+    fixed: Vec<bool>,
     supplied: Vec<bool>,
     couplings: Vec<(usize, usize)>,
 }
@@ -312,8 +341,66 @@ const POOR: f64 = 0.01;
 
 /// Solve a validated network, from `start` when it fits the network. With `water` the result is
 /// the mean over one time step, and the water has moved on when the solve succeeds.
-#[allow(clippy::too_many_lines)]
+///
+/// A small consumer with a fixed return temperature draws more the colder its supply arrives,
+/// and its supply arrives colder the less it draws: from a cold start the iteration can fall
+/// into cooled-out water although the network works. A steady state that fails this way is
+/// approached from a larger demand of these consumers, each solve starting from the last
+/// (numerical continuation, Allgower, E. L. & Georg, K. (1990), Numerical Continuation
+/// Methods, Springer, ch. 1). The answer is always a solve of `net` itself.
 pub(crate) fn solve(
+    net: &Network,
+    options: &Options,
+    start: Option<Start>,
+    water: Option<&mut Water>,
+) -> Result<(Solution, Start), Error> {
+    let fresh = start.is_none() && water.is_none();
+    let result = solve_from(net, options, start, water);
+    let cooled = match &result {
+        Err(Error::NotConverged(e)) => matches!(e.stage, Stage::Coupling),
+        Err(Error::Infeasible { element, .. }) => element.kind == Kind::Consumer,
+        _ => false,
+    };
+    let returns = |c: &crate::model::Consumer| matches!(c.control, ConsumerControl::ReturnTemperature(_));
+    if !(fresh && cooled && net.consumers.iter().any(|c| consumer_flows(c) && returns(c))) {
+        return result;
+    }
+    let scaled = |factor: f64| {
+        let mut net = net.clone();
+        for c in net.consumers.iter_mut().filter(|c| returns(c)) {
+            c.demand.0 *= factor;
+            c.max_flow = None;
+        }
+        net
+    };
+    // The smallest demand in this list that a cold start solves.
+    let first = [2.0, 4.0, 16.0, 64.0, 256.0].iter().find_map(|&factor| {
+        let (_, end) = solve_from(&scaled(factor), options, None, None).ok()?;
+        Some((factor, end))
+    });
+    let Some((mut factor, mut end)) = first else { return result };
+    // Down to the network's own demand, in smaller steps where one is too far.
+    let mut step: f64 = 2.0;
+    while step > SMALLEST_STEP {
+        let next = factor / step;
+        if next <= 1.0 {
+            if let Ok(done) = solve_from(net, options, Some(end.light()), None) {
+                return Ok(done);
+            }
+        } else if let Ok((_, reached)) = solve_from(&scaled(next), options, Some(end.light()), None) {
+            (factor, end) = (next, reached);
+            continue;
+        }
+        step = step.sqrt();
+    }
+    result
+}
+
+/// The demand's smallest ratio between two solves of a continuation.
+const SMALLEST_STEP: f64 = 1.02;
+
+#[allow(clippy::too_many_lines)]
+fn solve_from(
     net: &Network,
     options: &Options,
     mut start: Option<Start>,
@@ -325,6 +412,7 @@ pub(crate) fn solve(
     // A gas network has the ground's temperature throughout.
     let mut gas = Blend::new(net, start.as_ref().map(|s| s.shares.as_slice()));
     let stepping = water.is_some();
+    let max_couplings = options.max_coupling_iterations.saturating_mul(if stepping { 20 } else { 1 });
     // A consumer that may go short for a while instead of failing the step.
     let limited = |c: &crate::model::Consumer| stepping && c.max_flow.is_some();
 
@@ -407,25 +495,7 @@ pub(crate) fn solve(
     for (i, p) in net.pumps.iter().enumerate().filter(|(_, p)| p.in_service) {
         branches.push((p.from.0, p.to.0, Of::Pump(i)));
     }
-    let mut parent: Vec<usize> = (0..nj).collect();
-    for &(f, t, _) in &branches {
-        let (a, b) = (find(&mut parent, f), find(&mut parent, t));
-        if a != b {
-            if let Some(slot) = parent.get_mut(a) {
-                *slot = b;
-            }
-        }
-    }
-    let root: Vec<usize> = (0..nj).map(|j| find(&mut parent, j)).collect();
-    let mut has_fixed = vec![false; nj];
-    for (j, fx) in fixed.iter().enumerate() {
-        if fx.is_some() {
-            if let Some(slot) = root.get(j).and_then(|&r| has_fixed.get_mut(r)) {
-                *slot = true;
-            }
-        }
-    }
-    let supplied: Vec<bool> = root.iter().map(|&r| has_fixed.get(r).copied().unwrap_or(false)).collect();
+    let (root, supplied) = islands(branches.iter().map(|&(f, t, _)| (f, t)), &fixed);
     // Demand in unsupplied parts.
     let mut demand_at = vec![0.0; nj];
     for (j, s) in s_base.iter().enumerate() {
@@ -508,14 +578,15 @@ pub(crate) fn solve(
     // With more branches than free pressures, flow can redistribute between paths.
     // A single small secant update can precede a larger change in the mixing temperature.
     let confirm = return_control && active.len() + fixed.iter().flatten().count() > n_rows;
-    let key = SystemsKey { pairs, ideal, fixed: fixed.clone(), supplied: supplied.clone(), couplings };
+    let is_fixed: Vec<bool> = fixed.iter().map(Option::is_some).collect();
+    let key = SystemsKey { pairs, ideal, fixed: is_fixed, supplied: supplied.clone(), couplings };
     let reused = start.as_mut().and_then(|s| s.systems.take()).filter(|s| s.key == key);
     let systems = if let Some(systems) = reused {
         systems
     } else {
-        let SystemsKey { pairs, ideal, couplings, .. } = &key;
+        let SystemsKey { pairs, ideal, fixed, couplings, .. } = &key;
         let (pairs, ideal, couplings) = (pairs.as_slice(), ideal, couplings.as_slice());
-        let hydraulic = hydraulic::System::new(pairs, ideal.clone(), &fixed, &supplied).map_err(|e| match e {
+        let hydraulic = hydraulic::System::new(pairs, ideal.clone(), fixed, &supplied).map_err(|e| match e {
             hydraulic::Build::TwoFixed(a, b) => Error::Infeasible {
                 element: junction_ref(net, b),
                 message: format!(
@@ -725,7 +796,7 @@ pub(crate) fn solve(
                     rho,
                 },
             };
-            edges.push(Edge { from: f, to, c, law, column });
+            edges.push(Edge { from: f, to, c, law, column, one_way: None });
         }
         // Consumer flows from the current temperatures. A consumer returning at a fixed
         // temperature draws more the colder its supply, and its supply cools the more slowly it
@@ -787,7 +858,7 @@ pub(crate) fn solve(
         settings.tolerance = options.pressure_tolerance.0 * scale;
         // A consumer whose supply is not above its return asks for ever more flow: when the
         // pressures then fail, that consumer is the cause.
-        let outcome = hydraulic::solve(hsys, &edges, &s, &mut q, &mut p, &settings).map_err(|e| {
+        let outcome = hydraulic::solve(hsys, &edges, &fixed, &s, &mut q, &mut p, &settings).map_err(|e| {
             if let Some(cause) = starved(net, &t, stepping) {
                 return cause;
             }
@@ -858,7 +929,7 @@ pub(crate) fn solve(
             if coupling > 1 && error <= options.pressure_tolerance.0 && settled {
                 break;
             }
-            if coupling >= options.max_coupling_iterations {
+            if coupling >= max_couplings {
                 if let Some(mixing) = mixing.filter(|_| error <= options.pressure_tolerance.0) {
                     return Err(Error::NotConverged(Box::new(NotConverged {
                         stage: Stage::Coupling,
@@ -981,7 +1052,7 @@ pub(crate) fn solve(
         if coupling > 1 && error <= options.temperature_tolerance.0 {
             break;
         }
-        if coupling >= options.max_coupling_iterations {
+        if coupling >= max_couplings {
             if let Some(cause) = starved(net, &t, stepping) {
                 return Err(cause);
             }

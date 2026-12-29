@@ -1,6 +1,6 @@
 # pipegrid
 
-**Simulate district heating and gas networks in Rust and Python.** Pressures, flows and temperatures in radial or meshed networks, with transport delays, calibration from sensors, and natural gas and hydrogen blends up to 350 bar that mix where they meet.
+**Simulate district heating, gas and water networks in Rust and Python.** Pressures, flows and temperatures in radial or meshed networks, with transport delays, calibration from sensors, and natural gas and hydrogen blends up to 350 bar that mix where they meet. Reads and writes EPANET files.
 
 [![crates.io](https://img.shields.io/crates/v/pipegrid)](https://crates.io/crates/pipegrid)
 [![PyPI](https://img.shields.io/pypi/v/pipegrid)](https://pypi.org/project/pipegrid/)
@@ -14,7 +14,7 @@
 ## Status
 
 Pre-1.0: interfaces may change between minor versions. Results are
-[verified](https://hupe1980.github.io/pipegrid/docs/verification/) against pandapipes, DESTEST,
+[verified](https://hupe1980.github.io/pipegrid/docs/verification/) against EPANET, pandapipes, DESTEST,
 NIST data and an independent GERG-2008.
 
 ## Rust
@@ -188,6 +188,26 @@ gas.sink(town, power_kw=2000)  # customers need energy
 gas.solve().junctions["wobbe_index_kwh_per_m3"]  # and hydrogen_fraction, calorific value
 ```
 
+### Water networks from EPANET
+
+```python
+from pipegrid import epanet
+
+inp = epanet.loads("""
+[JUNCTIONS]
+ town   10   5
+[RESERVOIRS]
+ lake   60
+[PIPES]
+ main   lake  town  1000  150  120  ; laid 1978
+[OPTIONS]
+ Units LPS
+""")  # or epanet.load("town.inp")
+inp.simulate().nodes.get("town", "p_bar")  # over the file's duration, here one instant
+inp.set("PIPES", "main", "diameter", 200)  # comments and all other sections stay
+inp.save("wider.inp")
+```
+
 ## Guides
 
 | Task | Guide |
@@ -196,6 +216,7 @@ gas.solve().junctions["wobbe_index_kwh_per_m3"]  # and hydrogen_fraction, calori
 | Import existing networks | [pandapipes](https://hupe1980.github.io/pipegrid/docs/pandapipes/) |
 | Simulate when heat arrives | [Transport delays](https://hupe1980.github.io/pipegrid/docs/transport-delays/) |
 | Fit losses and demand to sensors | [Calibration](https://hupe1980.github.io/pipegrid/docs/calibration/) |
+| Simulate and edit EPANET files | [Water networks](https://hupe1980.github.io/pipegrid/docs/water/) |
 | Follow hydrogen and calorific value through a gas network | [Gas networks](https://hupe1980.github.io/pipegrid/docs/gas/) |
 | Estimate output memory and replay failures | [Time series](https://hupe1980.github.io/pipegrid/docs/time-series/) |
 | Draw a pressure diagram and find the narrow pipe | [Pressure diagram](https://hupe1980.github.io/pipegrid/docs/pressure-diagram/) |

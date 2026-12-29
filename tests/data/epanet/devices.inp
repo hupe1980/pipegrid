@@ -1,0 +1,91 @@
+[TITLE]
+Written for pipegrid: check valves, pumps with a curve of points, of power and of speed,
+several demands per junction, a reservoir with a pattern, a tank with a volume curve.
+
+[JUNCTIONS]
+;ID   Elev  Demand Pattern
+ J1   10    0
+ J2   12    5      day
+ J3   15    8
+ J4   20    3      day
+ J5   18    2
+ J6   5     0
+ J7   8     1.5    night
+
+[RESERVOIRS]
+ R1   20    level
+ R2   15
+
+[TANKS]
+;ID   Elev  Init  Min  Max  Diam  MinVol  Curve
+ T1   55    2     0.5  4    12    0       cone
+
+[PIPES]
+;ID   From  To    Length Diam  C    Minor  Status
+ P1   J1    J2    800    250   120  0.5    Open
+ P2   J2    J3    600    200   110  0      Open
+ P3   J3    J4    500    200   100  2      Open
+ P4   J4    J5    700    150   100  0      CV
+ P5   J5    J2    900    150   130  0      CV
+ P6   J4    T1    300    200   120  0      Open
+ P7   J6    J7    400    150   125  0
+ P8   J7    J5    450    150   125
+
+[PUMPS]
+ PU1  R1  J1  HEAD points SPEED 1.05
+ PU2  R2  J6  POWER 4 
+ PU3  R1  J1  HEAD three PATTERN run
+
+[VALVES]
+ V1   J3  J5  150  TCV  40  0
+
+[DEMANDS]
+ J3   4    day
+ J3   3    night
+ J3   0.5
+
+[PATTERNS]
+ day    0.5 0.6 1.0 1.6
+ day    1.4 1.0
+ night  1.5 1.2 0.8 0.4 0.6 1.0
+ level  1.0 1.02 0.98 1.0
+ run    0 0 0.9 1.0 1.1 0
+
+[CURVES]
+ points 0   60
+ points 10  57
+ points 25  48
+ points 40  30
+ points 50  10
+ three  0   55
+ three  15  45
+ three  30  20
+ cone   0   0
+ cone   2   180
+ cone   4   500
+
+[STATUS]
+ PU2  Closed
+
+[CONTROLS]
+ LINK PU2 OPEN AT TIME 5:30
+ LINK PU2 CLOSED AT CLOCKTIME 3 PM
+ LINK V1 80 AT TIME 10
+
+[TIMES]
+ Duration            24:00
+ Hydraulic Timestep  1:00
+ Pattern Timestep    2:00
+ Pattern Start       1:00
+ Report Timestep     1:00
+ Start ClockTime     6 am
+
+[OPTIONS]
+ Units              LPS
+ Headloss           H-W
+ Demand Multiplier  1.1
+ Pattern            night
+ Accuracy           0.00001
+ Trials             200
+
+[END]

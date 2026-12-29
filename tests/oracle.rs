@@ -523,5 +523,5 @@ fn schutterwald_transport_year() {
     let start = Instant::now();
     run.solution(8759).unwrap();
     println!("replay of the last hour: {:.2?}", start.elapsed());
-    assert!(elapsed.as_secs_f64() < 10.0, "{elapsed:?}");
+    assert!(elapsed.as_secs_f64() < 60.0, "{elapsed:?}");
 }

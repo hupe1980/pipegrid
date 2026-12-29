@@ -1,10 +1,11 @@
-//! Simulate district heating and gas networks in pure Rust.
+//! Simulate district heating, gas and water networks in pure Rust.
 //!
 //! Build a radial or meshed network in Rust or load pipegrid or pandapipes JSON.
 //! [`Network::solve`] returns steady-state pressures, mass flows and temperatures
 //! or an error if the solver cannot meet its tolerances. [`Network::solve_batch`] runs many
 //! scenarios or, with [`Batch::time_step`], a series with transport delays, and
-//! [`Network::calibrate`] fits the network to sensors.
+//! [`Network::calibrate`] fits the network to sensors. [`epanet`] reads, simulates and writes
+//! water networks in EPANET's INP format.
 //!
 //! ```
 //! use pipegrid::prelude::*;
@@ -51,16 +52,19 @@
 //!   2012, ISO 20765-2), checked against NIST data and an independent implementation.
 //! - Transport delays ([`Batch::time_step`]): water keeps its order in every pipe and cools by
 //!   the time it spends there (van der Heijde et al. 2017).
+//! - Water networks ([`epanet`]): Hazen–Williams, Darcy–Weisbach or Manning, tanks by explicit
+//!   Euler steps, pumps and check valves as one-way links (Piller et al. 2020).
 //! - Calibration ([`Network::calibrate`]): weighted least squares by Levenberg–Marquardt
 //!   (Marquardt 1963).
 //!
-//! The results are compared in the test suite with pandapipes and with the `OpenModelica` and
+//! The results are compared in the test suite with EPANET, with pandapipes and with the `OpenModelica` and
 //! STANET reference values that ship with pandapipes' example networks.
 #![forbid(unsafe_code)]
 #![cfg_attr(docsrs, feature(doc_cfg))]
 
 mod batch;
 mod calibrate;
+pub mod epanet;
 mod error;
 mod fluid;
 mod friction;
@@ -121,6 +125,8 @@ mod docs {
     struct TransportDelays;
     #[doc = include_str!("../site/content/docs/calibration.md")]
     struct CalibrationGuide;
+    #[doc = include_str!("../site/content/docs/water.md")]
+    struct Water;
     #[doc = include_str!("../site/content/docs/supply-temperature.md")]
     struct SupplyTemperature;
 }

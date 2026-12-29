@@ -28,6 +28,9 @@ const MAX_ITERATIONS: u32 = 50;
 const DISTINCT: f64 = 1e-4;
 /// The fit has converged when Newton's step is within this share of every standard error.
 const CLOSE: f64 = 1e-2;
+/// When no step improves the fit any more, the best one is accepted within this share of every
+/// widened standard error.
+const RESOLVED: f64 = 0.1;
 
 /// Readings of one numeric result column of one element, one per scenario or time step.
 #[derive(Clone, Debug, PartialEq)]
@@ -194,6 +197,7 @@ impl Calibration {
 
 /// Every problem of sensors and groups at once.
 fn check(net: &Network, batch: &Batch, sensors: &[Sensor], groups: &[Group]) -> Result<(), Error> {
+    batch.no_tables("a comparison with sensors")?;
     let mut problems = Vec::new();
     let mut problem = |element: ElementRef, field: &'static str, rule: String, fix: &str| {
         problems.push(Problem { element, field, rule, fix: fix.into() });
@@ -201,7 +205,7 @@ fn check(net: &Network, batch: &Batch, sensors: &[Sensor], groups: &[Group]) -> 
     let empty = crate::Solution::unsolved(&Network::with_fluid(net.fluid.clone()));
     for (n, s) in sensors.iter().enumerate() {
         let e = ElementRef::new(s.kind, s.id, None);
-        if s.id >= net.count(s.kind) || matches!(s.kind, Kind::Network | Kind::Fluid) {
+        if s.id >= net.count(s.kind) || s.kind == Kind::Network {
             problem(
                 e.clone(),
                 "sensor",
@@ -454,15 +458,17 @@ impl Network {
                     fix: "check the sensors' units, their positions and the network's inputs".into(),
                 });
             }
-            let converged = moved <= CLOSE;
             let widened = (misfit * persistence(&r, sensors)).max(1.0);
+            // Where the solves' own tolerance hides any further improvement, the fit is done
+            // once the step left is small beside the uncertainty of the factors.
+            let converged = moved <= CLOSE || (stuck && moved <= RESOLVED * widened);
             if converged || stuck || iteration == MAX_ITERATIONS {
                 // Too weak an effect to know the factor to a factor of e.
                 if let Some(i) = errors.iter().position(|e| *e * widened >= 1.0) {
                     return Err(indistinct(groups, &effects, i));
                 }
             }
-            if stuck || moved.is_nan() {
+            if (stuck && !converged) || moved.is_nan() {
                 iterations = iteration;
                 break;
             }

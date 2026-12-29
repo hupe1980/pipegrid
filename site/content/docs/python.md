@@ -1,6 +1,6 @@
 +++
 title = "Python guide"
-description = "Simulate district heating and gas networks in Python: build or load a network, solve it, try variants and read results in NumPy, pandas or Polars."
+description = "Simulate district heating, gas and water networks in Python: build or load a network, solve it, try variants and read results in NumPy, pandas or Polars."
 weight = 60
 +++
 
@@ -72,6 +72,8 @@ variant = net.copy()  # independent of net; networks also pickle
 `load` takes only a path and `loads` only text, so a string from elsewhere is never opened
 as a file. Input above 256 MiB or 10 million elements raises `LimitError`; lower the limits
 with `max_bytes` and `max_elements` when the input comes from others.
+
+Water networks in EPANET's format load with [`pipegrid.epanet`](@/docs/water.md).
 
 ## How do I inspect an input before solving?
 
@@ -157,8 +159,8 @@ except pipegrid.NotConvergedError as e:
 Every failure is a subclass of `pipegrid.Error` (itself a `ValueError`): `ParseError`,
 `LimitError`, `UnsupportedError`, `InvalidNetworkError`, `UnsuppliedError` (with
 `junctions`), `InfeasibleError` (with `element` and `fix`), `NotConvergedError` and
-`InterruptedSeriesError` (with `step`). The
+`InterruptedSeriesError` (with `step`). A failed simulation of an EPANET file has `time_s`. The
 message is the crate's, with control characters escaped.
 
 Parsing and solving release the GIL, so other threads keep running. Ctrl-C stops a batch, a
-search or a calibration.
+search, a calibration or a simulation.

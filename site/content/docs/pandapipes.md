@@ -32,7 +32,8 @@ pandapipes project. The reader follows the documented file layout.
 | `heat_consumer` | consumer |
 | `circ_pump_pressure`, `circ_pump_mass` | plant with a pressure lift or a mass flow (type `auto` or `pt`; `t` alone fixes no pressure and is refused) |
 
-The fluid's properties are read as constants, linear functions or tables. Elements at a
+The fluid's properties are read as constants, linear functions or tables. Pipes without `text_k`
+take the `ambient_temperature` of the file's options, 293.15 K by default. Elements at a
 junction that is out of service are out of service.
 
 ## What is refused
@@ -55,6 +56,8 @@ the same everywhere; it becomes the network's ground temperature. See [Gas netwo
 |---|---|---|
 | Laminar flow | f = 64/Re below Re 2000, Colebrook from 2320, smooth blend between | the `colebrook` model applies Colebrook at every Reynolds number |
 | Hydrostatics | ρ·gₙ·Δz with standard gravity 9.80665 m/s² | g = 9.81 m/s², 0.034 % higher |
+| Friction | always Colebrook | Nikuradse unless `friction_model="colebrook"`: 11 % less pressure drop in a DN 100 pipe at 2 kg/s |
+| Pumps in reverse | the curve goes on with its slope at zero flow | the lift is zero |
 | Heat balance | enthalpy: the heat capacity integrated over temperature | the mean heat capacity of an element's two ends |
 | Coupling | hydraulics and temperatures always iterate until they agree | depends on the mode; use `bidirectional` to compare |
 
@@ -65,7 +68,7 @@ example networks.
 
 | pandapipes | pipegrid |
 |---|---|
-| `pp.pipeflow(net, mode="bidirectional")` | `net.solve()?` |
+| `pp.pipeflow(net, mode="bidirectional", friction_model="colebrook")` | `net.solve()?` |
 | `net.res_junction.p_bar` | `sol.table(Kind::Junction).column("p_bar")` |
 | `net.res_pipe.mdot_from_kg_per_s` | column `mdot_kg_per_s` of the pipes table |
 | a warning or a result after `max_iter` | `Error::NotConverged` naming stage, iteration and residual |

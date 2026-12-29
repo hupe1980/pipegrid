@@ -14,7 +14,8 @@
 
 Keyword arguments include units and follow pipegrid JSON. Load pipegrid or
 pandapipes JSON with :func:`load` or :func:`loads`, or import a pandapipes
-object with :func:`from_pandapipes`. Results use read-only NumPy arrays.
+object with :func:`from_pandapipes`. Water networks in EPANET's INP format are in
+:mod:`pipegrid.epanet`. Results use read-only NumPy arrays.
 Solver errors inherit from :class:`Error`.
 """
 
@@ -88,6 +89,7 @@ __all__ = [
     "UnsuppliedError",
     "UnsupportedError",
     "__version__",
+    "epanet",
     "from_pandapipes",
     "load",
     "loads",
@@ -198,7 +200,14 @@ class Table(Mapping[str, "npt.NDArray[Any]"]):
         """A polars DataFrame (needs polars)."""
         import polars
 
-        return polars.DataFrame(dict(self._columns))
+        return polars.DataFrame(
+            [
+                polars.Series(name, column.tolist(), dtype=polars.String)
+                if column.dtype == object
+                else polars.Series(name, column)
+                for name, column in self._columns.items()
+            ]
+        )
 
 
 class Summary(TypedDict):
@@ -244,7 +253,18 @@ class SolverOptions(TypedDict, total=False):
     max_iterations: int
     """Limit of each hydraulic solve (default 100)."""
     max_coupling_iterations: int
-    """Limit of the coupling of hydraulics and temperatures (default 100)."""
+    """Limit of the coupling of hydraulics and temperatures (default 100); a step of a series
+    with ``time_step_s`` may take 20 times as many."""
+
+
+def _count(value: Any, name: str, bits: int = 32) -> int | None:
+    """A whole number the crate can hold, or ``None``."""
+    if value is None:
+        return None
+    n = operator.index(value)
+    if not 0 <= n < 2**bits:
+        raise ValueError(f"{name}: expected a whole number from 0 to 2**{bits} - 1, not {n}")
+    return n
 
 
 def _solver(options: SolverOptions) -> _native._RawOptions:
@@ -254,8 +274,8 @@ def _solver(options: SolverOptions) -> _native._RawOptions:
     return (
         options.get("pressure_tolerance_pa"),
         options.get("temperature_tolerance_k"),
-        options.get("max_iterations"),
-        options.get("max_coupling_iterations"),
+        _count(options.get("max_iterations"), "max_iterations"),
+        _count(options.get("max_coupling_iterations"), "max_coupling_iterations"),
     )
 
 
@@ -328,10 +348,10 @@ class Solution(_Tables[Table]):
     def gas(self, junction: int) -> dict[str, float] | None:
         """The mole fractions of the gas at a junction; ``None`` if it is unsupplied or the
         network's fluid has no composition. ``fluid={"composition": ...}`` takes them."""
-        return self._native.gas(junction)
+        return self._native.gas(_junction(junction))
 
     def _route(self, junction: int, from_: bool) -> Table | None:
-        columns = self._native.route(junction, from_)
+        columns = self._native.route(_junction(junction), from_)
         return None if columns is None else Table({c: _column(d, v) for c, d, v in columns})
 
     def route_to(self, junction: int) -> Table | None:
@@ -392,31 +412,28 @@ def _scenario_index(k: int, count: int) -> int:
     return k
 
 
+def _junction(j: int) -> int:
+    j = operator.index(j)
+    if not 0 <= j < 2**64:
+        raise IndexError(f"junction {j} does not exist")
+    return j
+
+
 class BatchTable(Mapping[str, "npt.NDArray[np.float64]"]):
     """The numeric columns of one table over a batch: read-only arrays of shape
     ``(scenarios, rows)``, ``NaN`` where a scenario failed or a value does not exist.
     Tables from a batch retain its native results and cache each column on first access."""
 
     def __init__(
-        self, scenarios: int, rows: int, columns: dict[str, npt.NDArray[np.float64]]
+        self, batch: _native.BatchSolution, name: str, rows: int, names: list[str]
     ) -> None:
-        self._scenarios = scenarios
+        self._source = (batch, name)
+        self._scenarios = len(batch)
         self._rows = rows
-        self._columns = columns
-        self._names = tuple(columns)
-        self._source: tuple[_native.BatchSolution, str] | None = None
-
-    @classmethod
-    def _from_batch(
-        cls, batch: _native.BatchSolution, name: str, rows: int, names: list[str]
-    ) -> BatchTable:
-        table = cls(len(batch), rows, {})
-        table._names = tuple(names)
-        table._source = (batch, name)
-        return table
+        self._names = tuple(names)
+        self._columns: dict[str, npt.NDArray[np.float64]] = {}
 
     def _read(self, name: str, k: int | None) -> npt.NDArray[np.float64]:
-        assert self._source is not None
         batch, table = self._source
         return np.frombuffer(batch.column(table, name, k), dtype="<f8")
 
@@ -450,8 +467,6 @@ class BatchTable(Mapping[str, "npt.NDArray[np.float64]"]):
     def scenario(self, k: int) -> Table:
         """Read only scenario ``k`` as a :class:`Table`. Negative indices count from the end."""
         k = _scenario_index(k, self._scenarios)
-        if self._source is None:
-            return Table({name: column[k] for name, column in self._columns.items()})
         return Table({name: self._read(name, k) for name in self})
 
     def __repr__(self) -> str:
@@ -517,7 +532,7 @@ class BatchSolution(_Tables[BatchTable]):
                     f"the table {name!r} was not kept (kept: {kept}); pass keep=(..., {name!r})"
                 )
             rows, columns = got
-            self._tables[name] = BatchTable._from_batch(self._native, name, rows, columns)
+            self._tables[name] = BatchTable(self._native, name, rows, columns)
         return self._tables[name]
 
     def tables(self) -> dict[str, BatchTable]:
@@ -603,9 +618,10 @@ def _indices(ids: Any, field: str) -> list[int] | None:
         return None
     targets = np.asarray(ids, dtype=object)
     if targets.ndim != 1 or any(
-        isinstance(i, bool) or not isinstance(i, (int, np.integer)) or i < 0 for i in targets
+        isinstance(i, bool) or not isinstance(i, (int, np.integer)) or not 0 <= i < 2**64
+        for i in targets
     ):
-        raise ValueError(f"{field}: expected a vector of non-negative integers")
+        raise ValueError(f"{field}: expected a vector of element ids, integers from 0")
     return [int(i) for i in targets]
 
 
@@ -1188,7 +1204,7 @@ class Network:
         maximum: int | None,
     ) -> tuple[int, list[_native._RawProfile]]:
         raw: list[_native._RawProfile] = []
-        n = scenarios
+        n = _count(scenarios, "scenarios", 64)
         if n is not None:
             self._native.check_scenarios(n, maximum)
         for kind, fields in (profiles or {}).items():
@@ -1229,7 +1245,9 @@ class Network:
         independent: bool = False,
         time_step_s: float | None = None,
     ) -> _native._RawBatch:
+        max_scenarios = _count(max_scenarios, "max_scenarios", 64)
         n, raw = self._profiles(profiles, scenarios, max_scenarios)
+        threads = _count(threads, "threads", 64)
         return n, raw, threads, independent, time_step_s, max_scenarios
 
     def batch_output_bytes(
@@ -1321,8 +1339,7 @@ class Network:
             >>> day.feeds["mdot_kg_per_s"].shape
             (24, 1)
         """
-        if max_output_bytes is not None and not 0 <= max_output_bytes <= 2**64 - 1:
-            raise ValueError("max_output_bytes must fit an unsigned 64-bit integer")
+        max_output_bytes = _count(max_output_bytes, "max_output_bytes", 64)
         raw = self._batch(profiles, scenarios, max_scenarios, threads, independent, time_step_s)
         return BatchSolution(
             self._native.solve_batch(
@@ -1532,6 +1549,16 @@ def _limit_error(limit: int, actual: int) -> LimitError:
     return error
 
 
+def _read(path: str | os.PathLike[str], max_bytes: int | None) -> bytes:
+    """The bytes of a file, unless it is above the limit."""
+    limit = _native.MAX_BYTES if max_bytes is None else max_bytes
+    size = os.stat(path).st_size
+    if size > limit:
+        raise _limit_error(limit, size)
+    with open(path, "rb") as f:
+        return f.read(limit + 1)
+
+
 def loads(text: str, *, max_bytes: int | None = None, max_elements: int | None = None) -> Network:
     """A network from pipegrid JSON or pandapipes JSON text, the format told by the content.
 
@@ -1550,12 +1577,7 @@ def load(
 
     A file above ``max_bytes`` raises :class:`LimitError` before it is read.
     """
-    limit = _native.MAX_BYTES if max_bytes is None else max_bytes
-    size = os.stat(path).st_size
-    if size > limit:
-        raise _limit_error(limit, size)
-    with open(path, "rb") as f:
-        data = f.read(limit + 1)
+    data = _read(path, max_bytes)
     try:
         text = data.decode("utf-8-sig")
     except UnicodeDecodeError as e:
@@ -1574,3 +1596,6 @@ def from_pandapipes(
 
     pandapipes: Any = importlib.import_module("pandapipes")
     return loads(pandapipes.to_json(net), max_bytes=max_bytes, max_elements=max_elements)
+
+
+from . import epanet as epanet  # noqa: E402  (it uses the helpers above)

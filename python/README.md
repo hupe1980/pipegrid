@@ -3,15 +3,15 @@
 [![PyPI](https://img.shields.io/pypi/v/pipegrid)](https://pypi.org/project/pipegrid/)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](https://github.com/hupe1980/pipegrid#license)
 
-**Simulate district heating and gas networks in Python.** The
+**Simulate district heating, gas and water networks in Python.** The
 [Rust solver](https://crates.io/crates/pipegrid) computes pressures, flows and
 temperatures in radial or meshed networks, with transport delays, calibration from sensors, and
-natural gas and hydrogen blends. Results are read-only NumPy arrays.
+natural gas and hydrogen blends, and reads and writes EPANET files. Results are read-only NumPy arrays.
 
 ## Status
 
 Pre-1.0: interfaces may change between minor versions. Results are
-[verified](https://hupe1980.github.io/pipegrid/docs/verification/) against pandapipes, DESTEST,
+[verified](https://hupe1980.github.io/pipegrid/docs/verification/) against EPANET, pandapipes, DESTEST,
 NIST data and an independent GERG-2008.
 
 ## Install
@@ -94,6 +94,26 @@ gas.sink(town, power_kw=2000)  # customers need energy
 gas.solve().junctions["wobbe_index_kwh_per_m3"]  # and hydrogen_fraction, calorific value
 ```
 
+### Water networks from EPANET
+
+```python
+from pipegrid import epanet
+
+inp = epanet.loads("""
+[JUNCTIONS]
+ town   10   5
+[RESERVOIRS]
+ lake   60
+[PIPES]
+ main   lake  town  1000  150  120  ; laid 1978
+[OPTIONS]
+ Units LPS
+""")  # or epanet.load("town.inp")
+inp.simulate().nodes.get("town", "p_bar")  # over the file's duration, here one instant
+inp.set("PIPES", "main", "diameter", 200)  # comments and all other sections stay
+inp.save("wider.inp")
+```
+
 NumPy is required. Install `pipegrid[pandas]` or `pipegrid[polars]` for data frames.
 Solver errors inherit from `pipegrid.Error`. For batches, inspect `year.errors` by scenario.
 
@@ -103,7 +123,8 @@ Solver errors inherit from `pipegrid.Error`. For batches, inspect `year.errors` 
 [Time series](https://hupe1980.github.io/pipegrid/docs/time-series/) ·
 [Transport delays](https://hupe1980.github.io/pipegrid/docs/transport-delays/) ·
 [Calibration](https://hupe1980.github.io/pipegrid/docs/calibration/) ·
-[Gas networks](https://hupe1980.github.io/pipegrid/docs/gas/)
+[Gas networks](https://hupe1980.github.io/pipegrid/docs/gas/) ·
+[Water networks](https://hupe1980.github.io/pipegrid/docs/water/)
 
 ## License
 

@@ -39,7 +39,7 @@ use crate::linalg::Pattern;
 use crate::model::PumpCurve;
 
 /// The law of one branch, with its fluid properties fixed for one hydraulic solve.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) enum Law {
     /// `R = c1·φ(κ|q|)·q + c2·q|q|`.
     Pipe { c1: f64, kappa: f64, rel: f64, c2: f64 },
@@ -47,7 +47,21 @@ pub(crate) enum Law {
     Valve { c2: f64 },
     /// `R = −lift(q/ρ)`.
     Pump { curve: PumpCurve, rho: f64 },
+    /// `R = c·q|q|^(n−1) + c2·q|q|`, linear below the flow `small`: a power law has no slope
+    /// at zero flow (Elhay & Simpson 2011).
+    Power { c: f64, n: f64, c2: f64, small: f64 },
+    /// `R = −h0 + r·q^n` for a pump, `q ≥ 0`; below zero flow it goes on with its slope at the
+    /// flow `small`.
+    Lift { h0: f64, r: f64, n: f64, small: f64 },
+    /// `R = −k/q` for a pump of constant power; below the flow `small` by its tangent there.
+    ConstantPower { k: f64, small: f64 },
+    /// `R = −lift(q)` through points of rising flow and falling lift, straight in between and
+    /// beyond.
+    Points(std::sync::Arc<[(f64, f64)]>),
 }
+
+/// The slope against a one-way branch while its direction is being decided, Pa per kg/s.
+const CLOSED: f64 = 1e9;
 
 impl Law {
     /// `R(q)` and `dR/dq`.
@@ -63,12 +77,37 @@ impl Law {
                 let (lift, slope) = curve.lift(q / rho);
                 (-lift, -slope / rho)
             }
+            Law::Power { c, n, c2, small } => {
+                let x = q.abs();
+                let slope = c * crate::math::pow(x.max(small), n - 1.0);
+                let rising = if x > small { n * slope } else { slope };
+                (slope * q + c2 * q * x, rising + 2.0 * c2 * x)
+            }
+            Law::Lift { h0, r, n, small } => {
+                let slope = r * crate::math::pow(q.max(small), n - 1.0);
+                (-h0 + slope * q, if q > small { n * slope } else { slope })
+            }
+            Law::ConstantPower { k, small } => {
+                let x = q.max(small);
+                let slope = k / (x * x);
+                (-k / x + slope * (q - x), slope)
+            }
+            Law::Points(ref points) => {
+                let i = points.partition_point(|x| x.0 <= q).clamp(1, points.len().max(2) - 1);
+                match (points.get(i - 1), points.get(i)) {
+                    (Some(a), Some(b)) => {
+                        let slope = (a.1 - b.1) / (b.0 - a.0);
+                        (-a.1 + slope * (q - a.0), slope)
+                    }
+                    _ => (f64::NAN, f64::NAN),
+                }
+            }
         }
     }
 }
 
 /// One branch as the solver sees it.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(crate) struct Edge {
     pub from: usize,
     pub to: usize,
@@ -76,11 +115,20 @@ pub(crate) struct Edge {
     pub c: f64,
     pub law: Law,
     pub column: Option<Column>,
+    /// The only direction the branch lets water pass, `1.0` or `-1.0`. Against it the law is
+    /// very steep, not infinite: it still increases, so the content stays convex and which
+    /// one-way branches close is part of its one minimum (flow bounds: Piller, O., Elhay, S.,
+    /// Deuerlein, J. & Simpson, A.R. (2020), J. Water Resour. Plann. Manage. 146(4):04020009,
+    /// doi:10.1061/(ASCE)WR.1943-5452.0001160).
+    pub one_way: Option<f64>,
 }
 
 impl Edge {
     /// `R(q)` and `dR/dq`, with the column's part.
     fn eval(&self, q: f64) -> (f64, f64) {
+        if self.one_way.is_some_and(|way| q * way < 0.0) {
+            return (self.law.eval(0.0).0 + CLOSED * q, CLOSED);
+        }
         let (r, slope) = self.law.eval(q);
         match self.column {
             Some(Column { half, band }) if q.abs() < band => (r + half * q / band, slope + half / band),
@@ -112,8 +160,8 @@ pub(crate) struct System {
     cluster: Vec<usize>,
     /// Cluster → unknown index (`None`: fixed pressure or not supplied).
     unknown: Vec<Option<usize>>,
-    /// Cluster → fixed pressure, held at the cluster's root junction.
-    fixed: Vec<Option<f64>>,
+    /// Cluster → whether its pressure is fixed, held at the cluster's root junction.
+    fixed: Vec<bool>,
     /// Cluster → root junction.
     root: Vec<usize>,
     /// Branch → no resistance.
@@ -136,11 +184,11 @@ pub(crate) enum Build {
 
 impl System {
     /// `edges` are the branches' (from, to) junctions, `ideal` marks branches without
-    /// resistance, `fixed` the fixed junction pressures and `supplied` the junctions to solve.
+    /// resistance, `fixed` the junctions of fixed pressure and `supplied` the ones to solve.
     pub(crate) fn new(
         edges: &[(usize, usize)],
         ideal: Vec<bool>,
-        fixed: &[Option<f64>],
+        fixed: &[bool],
         supplied: &[bool],
     ) -> Result<System, Build> {
         let nj = fixed.len();
@@ -157,9 +205,9 @@ impl System {
         let mut root_of: Vec<Option<usize>> = vec![None; nj];
         for j in 0..nj {
             let c = comp.get(j).copied().unwrap_or(j);
-            if fixed.get(j).copied().flatten().is_some() {
+            if fixed.get(j).copied().unwrap_or(false) {
                 match root_of.get(c).copied().flatten() {
-                    Some(r) if fixed.get(r).copied().flatten().is_some() => {
+                    Some(r) if fixed.get(r).copied().unwrap_or(false) => {
                         return Err(Build::TwoFixed(r, j));
                     }
                     _ => set_index(&mut root_of, c, Some(j)),
@@ -215,9 +263,9 @@ impl System {
         let mut unknown = Vec::with_capacity(root.len());
         let mut n_unknown = 0;
         for &r in &root {
-            let fx = fixed.get(r).copied().flatten();
+            let fx = fixed.get(r).copied().unwrap_or(false);
             fixed_c.push(fx);
-            if fx.is_none() && supplied.get(r).copied().unwrap_or(false) {
+            if !fx && supplied.get(r).copied().unwrap_or(false) {
                 unknown.push(Some(n_unknown));
                 n_unknown += 1;
             } else {
@@ -281,10 +329,12 @@ pub(crate) enum Failure {
 }
 
 /// Solve for `q` (branch mass flows, in/out: the start point) and `p` (all junction
-/// pressures, out) with injections `s` (per junction, kg/s, positive into the network).
+/// pressures, out) with the pressures `fixed` and the injections `s` (per junction, kg/s,
+/// positive into the network).
 pub(crate) fn solve(
     sys: &System,
     edges: &[Edge],
+    fixed: &[Option<f64>],
     s: &[f64],
     q: &mut [f64],
     p: &mut [f64],
@@ -311,10 +361,13 @@ pub(crate) fn solve(
         .fixed
         .iter()
         .zip(&sys.root)
-        .map(|(f, &r)| f.unwrap_or_else(|| Some(get(p, r)).filter(|v| v.is_finite()).unwrap_or(0.0)))
+        .map(|(&is_fixed, &r)| {
+            let known = if is_fixed { fixed.get(r).copied().flatten() } else { Some(get(p, r)) };
+            known.filter(|v| v.is_finite()).unwrap_or(0.0)
+        })
         .collect();
     let k: Vec<f64> = edges.iter().map(|e| e.c + get(&off, e.from) - get(&off, e.to)).collect();
-    let fixed_c = |c: usize| sys.fixed.get(c).copied().flatten().unwrap_or(0.0);
+    let fixed_c = |c: usize| if sys.fixed.get(c).copied().unwrap_or(false) { get(&pc, c) } else { 0.0 };
     let fixed_term: Vec<f64> = edges.iter().map(|e| fixed_c(cl(e.from)) - fixed_c(cl(e.to))).collect();
     let mut sc = vec![0.0; nc];
     for (j, v) in s.iter().enumerate() {
@@ -340,7 +393,9 @@ pub(crate) fn solve(
             let dp = get(&pc, cl(e.from)) - get(&pc, cl(e.to));
             set(&mut r, b, rb + get(&k, b) - dp);
             set(&mut f, b, fb);
-            f_max = f_max.max(fb);
+            if fb < CLOSED || e.one_way.is_none() {
+                f_max = f_max.max(fb);
+            }
         }
         let floor = (f_max * 1e-9).max(1e-12);
         for fb in &mut f {
@@ -435,7 +490,7 @@ pub(crate) fn solve(
 fn finish(sys: &System, edges: &[Edge], s: &[f64], q: &mut [f64], p: &mut [f64], pc: &[f64], off: &[f64]) {
     for (j, pj) in p.iter_mut().enumerate() {
         let c = sys.cluster.get(j).copied().unwrap_or(0);
-        if sys.fixed.get(c).copied().flatten().is_some() || sys.unknown.get(c).copied().flatten().is_some() {
+        if sys.fixed.get(c).copied().unwrap_or(false) || sys.unknown.get(c).copied().flatten().is_some() {
             *pj = get(pc, c) - get(off, j);
         }
     }

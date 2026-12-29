@@ -183,3 +183,13 @@ fn open_boundary_heat() {
     assert!(residual.abs() < 1e-6);
     check("open boundary heat", &[flux, residual], 0x8d9a_ebb6_f4fb_c401);
 }
+
+/// A day of EPANET's third example: Hazen–Williams powers, pump curves, tanks and controls.
+#[test]
+fn water_network() {
+    let inp = pipegrid::epanet::Inp::parse(include_str!("data/epanet/Net3.inp")).unwrap();
+    let run = inp.simulate().unwrap();
+    let mut all = run.nodes.column("head_m").unwrap().to_vec();
+    all.extend(run.links.column("flow_l_per_s").unwrap());
+    check("water", &all, 0xbf5e_0f19_7577_fc74);
+}

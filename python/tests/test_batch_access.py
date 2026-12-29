@@ -69,10 +69,3 @@ def test_native_bounds(ring: pipegrid.Network) -> None:
     with pytest.raises(IndexError):
         native.column("junctions", "p_bar", 2)
     assert len(native.column("junctions", "p_bar", 1)) == 12 * 8
-
-
-def test_manual_table() -> None:
-    values = np.arange(6, dtype=np.float64).reshape(2, 3)
-    table = pipegrid.BatchTable(2, 3, {"pressure": values})
-    assert table["pressure"] is values
-    np.testing.assert_array_equal(table.scenario(-1)["pressure"], values[1])

@@ -2,7 +2,7 @@
 //! with elements switched off.
 //!
 //! A [`Batch`] sets a network field or a relative heat demand per scenario.
-//! Profiles can share values across elements. `NaN` keeps the base value.
+//! Profiles can share values across elements.
 //! Each scenario starts from a copy of the base network. Validation and solving
 //! follow [`Network::solve_with`]. Scenarios run in fixed blocks of [`BLOCK`] by default. The first
 //! of a block starts cold, the others from the flows and temperatures of the scenario before
@@ -197,6 +197,16 @@ impl Batch {
         self
     }
 
+    /// Refuse a table selection where the result has no tables.
+    pub(crate) fn no_tables(&self, what: &str) -> Result<(), Error> {
+        if self.selects_tables() || self.max_output_bytes.is_some() {
+            return Err(Error::Unsupported {
+                what: format!("keep, columns or max_output_bytes in {what}, which keeps no tables"),
+            });
+        }
+        Ok(())
+    }
+
     pub(crate) fn selects_tables(&self) -> bool {
         self.keep.is_some() || self.columns.is_some()
     }
@@ -214,7 +224,8 @@ impl Batch {
     /// Make the scenarios consecutive steps of this length in one simulation with transport
     /// delays: a temperature change reaches a consumer after the water's travel time. The
     /// series starts from the steady state of scenario 0. Flows hold during a step, and
-    /// temperatures and heat are means over it.
+    /// temperatures and heat are means over it. Water in a pipe that is out of service goes on
+    /// cooling: that loss is in the summary, while the pipe's own row is `NaN`.
     ///
     /// A step that fails ends the series: later ones report [`Error::Interrupted`]. Not for
     /// gas, [`Self::independent`] cases or [`Network::lowest_supply`].
@@ -277,7 +288,11 @@ impl Batch {
 
     /// Threads this batch may use.
     pub(crate) fn workers(&self) -> usize {
-        let available = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
+        self.capped(std::thread::available_parallelism().map_or(1, std::num::NonZero::get))
+    }
+
+    /// The set thread count, at most `available`.
+    fn capped(&self, available: usize) -> usize {
         self.threads.unwrap_or(available).min(available).max(1)
     }
 
@@ -670,7 +685,7 @@ impl Field {
                 ("in_service", Field::InService),
             ],
             Kind::Pump => &[("in_service", Field::InService)],
-            Kind::Junction | Kind::Fluid => &[],
+            Kind::Junction | Kind::Fluid | Kind::Reservoir | Kind::Tank => &[],
         }
     }
 
@@ -788,7 +803,7 @@ fn set_in_service(net: &mut Network, kind: Kind, id: usize, on: bool) {
         Kind::Sink => net.sinks.get_mut(id).map(|x| &mut x.in_service),
         Kind::Source => net.sources.get_mut(id).map(|x| &mut x.in_service),
         Kind::Consumer => net.consumers.get_mut(id).map(|x| &mut x.in_service),
-        Kind::Network | Kind::Junction | Kind::Fluid => None,
+        Kind::Network | Kind::Junction | Kind::Fluid | Kind::Reservoir | Kind::Tank => None,
     };
     if let Some(slot) = slot {
         *slot = on;
@@ -969,7 +984,7 @@ impl Batch {
     // Time-series boundaries determine starts. Independent cases may be split
     // into shorter runs to distribute small studies across available workers.
     fn work_layout(&self, available: usize) -> (usize, usize) {
-        let workers = self.threads.unwrap_or(available).min(available).max(1);
+        let workers = self.capped(available);
         let width = if self.independent { self.len().div_ceil(workers).clamp(1, BLOCK) } else { BLOCK };
         (width, workers.min(self.len().div_ceil(width)))
     }
@@ -1220,6 +1235,7 @@ impl Network {
             let mut checkpoints = Checkpoints::default();
             let every = CHECKPOINT.max(batch.len().div_ceil(CHECKPOINTS));
             let mut failed = None;
+            batch.live()?;
             for k in 0..batch.len() {
                 if let Some(step) = failed {
                     outcomes.push(Err(Error::Interrupted { step }));

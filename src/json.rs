@@ -364,7 +364,13 @@ impl Network {
     pub fn from_json_with(text: &str, limits: &Limits) -> Result<Network, Error> {
         limits.check_bytes(text.len())?;
         let head = text.as_bytes().get(..4096).unwrap_or(text.as_bytes());
-        if head.windows(15).any(|w| w == b"\"pandapipesNet\"") {
+        // A quote inside a string of the file is escaped: only a key can match.
+        let class = b"\"_class\"";
+        let names_class = |i: usize| {
+            let rest = head.get(i + class.len()..).unwrap_or_default().trim_ascii_start();
+            rest.strip_prefix(b":").is_some_and(|r| r.trim_ascii_start().starts_with(b"\"pandapipesNet\""))
+        };
+        if head.windows(class.len()).enumerate().any(|(i, w)| w == class && names_class(i)) {
             return Network::from_pandapipes_json_with(text, limits);
         }
         let file: File = serde_json::from_str(text)
@@ -487,7 +493,7 @@ impl Network {
             Kind::Sink => file.sinks.push(parse(element)?),
             Kind::Source => file.sources.push(parse(element)?),
             Kind::Consumer => file.consumers.push(parse(element)?),
-            Kind::Network | Kind::Fluid => {
+            Kind::Network | Kind::Fluid | Kind::Reservoir | Kind::Tank => {
                 return Err(Error::Unsupported {
                     what: format!("adding the {} as an element", kind.as_str()),
                 });
@@ -523,7 +529,7 @@ impl Network {
             Kind::Sink => self.sinks.get(index).map(sink_json).map(encode),
             Kind::Source => self.sources.get(index).map(source_json).map(encode),
             Kind::Consumer => self.consumers.get(index).map(consumer_json).map(encode),
-            Kind::Network | Kind::Fluid => None,
+            Kind::Network | Kind::Fluid | Kind::Reservoir | Kind::Tank => None,
         }
         .ok_or_else(|| no_element(kind, index))?
     }

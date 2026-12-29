@@ -1,0 +1,56 @@
+[TITLE]
+The tanks network with Darcy-Weisbach and roughness in mm.
+
+[JUNCTIONS]
+ A   10   0
+ B   12   20   day
+ C   14   10   day
+ D   15   6
+ E   15   4
+
+[RESERVOIRS]
+ R   60
+
+[TANKS]
+ full   48   1    0    2.5  8    0
+ empty  52   1.5  0.5  4    6    0
+ spill  40   1    0    1.6  5    0  *  YES
+
+[PIPES]
+1 R A 1500 300 0.1 0
+2 A B 800 250 0.1 0
+3 B C 700 200 0.1 0
+4 C D 600 200 0.1 0
+5 B full 200 200 0.1 0
+6 C empty 200 200 0.1 0
+7 D spill 300 100 0.1 0
+8 E D 600 100 0.1 0
+9 A E 2500 100 0.1 0
+
+[PUMPS]
+ boost  A  C  HEAD lift
+
+[CURVES]
+ lift   30  8
+
+[PATTERNS]
+ day  0.4 0.3 0.6 2.2 1.6 1.2 1.0 1.9
+
+[STATUS]
+ boost  Closed
+
+[CONTROLS]
+ LINK boost OPEN IF NODE C BELOW 33
+ LINK boost CLOSED IF NODE C ABOVE 46
+
+[TIMES]
+ Duration            24:00
+ Hydraulic Timestep  0:00:10
+ Pattern Timestep    3:00
+ Report Timestep     1:00
+
+[OPTIONS]
+ Units     LPS
+ Headloss D-W
+ Accuracy  0.00001
+ Trials    200

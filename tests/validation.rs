@@ -3,7 +3,7 @@
 #![allow(clippy::disallowed_methods)]
 
 use pipegrid::prelude::*;
-use pipegrid::{Kind, Stage};
+use pipegrid::{Kind, Property, Stage};
 
 /// Feed → pipe → sink.
 fn line() -> (Network, [JunctionId; 2]) {
@@ -206,4 +206,101 @@ fn boiling_water_is_an_error() {
     assert!(supply(1.1).is_ok());
     let e = supply(0.9).unwrap_err();
     assert!(matches!(e, Error::Infeasible { .. }) && e.to_string().contains("boil"), "{e}");
+}
+
+/// Fits of falling curves whose linear part is round-off, and of a constant lift.
+#[test]
+fn fitted_pump_curves_are_not_refused_for_round_off() {
+    for k in 1..=400 {
+        let (h0, vmax) = (1e5 + 3711.0 * f64::from(k), 0.001 + 0.000_137 * f64::from(k));
+        for share in [0.5, 0.0] {
+            let points: Vec<_> = (0..5)
+                .map(|i| vmax * f64::from(i) / 4.0)
+                .map(|v| (CubicMetresPerSecond(v), Pascals(h0 * (1.0 - share * (v / vmax).powi(2)))))
+                .collect();
+            let (mut net, [a, b]) = line();
+            net.add(Pump::new(a, b, PumpCurve::from_points(&points)));
+            assert!(net.solve().is_ok(), "{k} {share}: {:?}", net.solve());
+        }
+    }
+}
+
+/// Beyond the flow at which a pump's lift is zero, it stays zero.
+#[test]
+fn a_pump_past_run_out_neither_lifts_nor_resists() {
+    let mut net = Network::new();
+    let [a, b, c] = net.junctions();
+    net.add(Feed::new(a, bar(5.0), celsius(20.0)));
+    net.add(Pump::new(a, b, PumpCurve::coefficients(1e5, 0.0, -1e5 / (0.01 * 0.01))));
+    net.add(Pipe::new(b, c, m(10.0), mm(300.0)));
+    net.add(Sink::new(c, kg_per_s(50.0)));
+    let s = net.solve().unwrap();
+    assert!((s.pressure(b).unwrap().bar() - 5.0).abs() < 1e-6, "{}", s.pressure(b).unwrap().bar());
+}
+
+/// At a sharp peak of the heat capacity a result delivers the demand; where the temperatures do
+/// not settle there is none.
+#[test]
+#[allow(clippy::float_cmp)]
+fn heat_is_delivered_across_a_peak_of_the_heat_capacity() {
+    let cp = Property::Table(vec![
+        (280.0, 4000.0),
+        (320.0, 4000.0),
+        (321.0, 50_000.0),
+        (322.0, 4000.0),
+        (360.0, 4000.0),
+    ]);
+    let fluid = Fluid::custom("slurry", Property::Constant(1000.0), Property::Constant(1e-3), cp);
+    for demand in [20.0, 100.0, 150.0, 170.0, 200.0] {
+        let mut net = Network::with_fluid(fluid.clone());
+        let [a, b] = net.junctions();
+        net.add(Plant::with_lift(b, a, bar(5.0), bar(1.0), Kelvin(350.0)));
+        net.add(Consumer::with_mass_flow(a, b, kw(demand), kg_per_s(1.0)));
+        let s = match net.solve() {
+            Err(Error::NotConverged(_)) if demand == 150.0 => continue,
+            result => result.unwrap(),
+        };
+        assert!(
+            (s.summary().consumer_heat.kw() - demand).abs() < 1e-3,
+            "{demand}: {}",
+            s.summary().consumer_heat.kw()
+        );
+    }
+}
+
+/// A name that holds the class of a pandapipes file does not make it one.
+#[test]
+fn a_name_does_not_decide_the_format() {
+    let (mut net, [a, _]) = line();
+    net.junctions[a.index()].name = Some("pandapipesNet".into());
+    assert!(Network::from_json(&net.to_json()).is_ok());
+}
+
+/// Cells of a pandapipes file that are not what their column holds.
+#[test]
+fn pandapipes_cells_are_not_guessed() {
+    let file: serde_json::Value =
+        serde_json::from_str(include_str!("data/oracle/water_one_pipe1_stanet.json")).unwrap();
+    let text = file["network"].as_str().unwrap();
+    let changed = |table: &str, change: &dyn Fn(&mut serde_json::Value, usize)| {
+        let mut net: serde_json::Value = serde_json::from_str(text).unwrap();
+        let mut frame: serde_json::Value =
+            serde_json::from_str(net["_object"][table]["_object"].as_str().unwrap()).unwrap();
+        let columns: Vec<String> = serde_json::from_value(frame["columns"].clone()).unwrap();
+        let column = |name: &str| columns.iter().position(|c| c == name).unwrap();
+        change(&mut frame["data"][0], column(if table == "sink" { "in_service" } else { "to_junction" }));
+        net["_object"][table]["_object"] = frame.to_string().into();
+        Network::from_pandapipes_json(&net.to_string())
+    };
+    assert!(changed("pipe", &|_, _| ()).is_ok());
+    let e =
+        changed("pipe", &|row, c| row[c] = serde_json::json!(row[c].as_f64().unwrap() + 0.5)).unwrap_err();
+    assert!(e.to_string().contains("not in the junction table"), "{e}");
+    let e = changed("sink", &|row, c| row[c] = "False".into()).unwrap_err();
+    assert!(e.to_string().contains("not true or false"), "{e}");
+    // Pipes without surroundings of their own take the file's.
+    let mut net: serde_json::Value = serde_json::from_str(text).unwrap();
+    net["_object"]["user_pf_options"] = serde_json::json!({"ambient_temperature": 273.15});
+    let ambient = Network::from_pandapipes_json(&net.to_string()).unwrap().ambient;
+    assert!((ambient.0 - 273.15).abs() < 1e-12);
 }

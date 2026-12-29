@@ -52,11 +52,7 @@ pub enum Property {
 
 impl Property {
     /// The value at `t` K.
-    pub(crate) fn value_at(&self, t: f64) -> f64 {
-        self.at(t)
-    }
-
-    fn at(&self, t: f64) -> f64 {
+    pub(crate) fn at(&self, t: f64) -> f64 {
         match self {
             Property::Constant(v) => *v,
             Property::Linear { intercept, slope } => intercept + slope * t,
@@ -582,13 +578,24 @@ impl Fluid {
     /// The temperature at which the specific enthalpy is `h` (J/kg), starting the search at
     /// `guess`.
     pub(crate) fn temperature_at(&self, h: f64, guess: Kelvin) -> Kelvin {
+        // Newton's method, which seldom needs more than four steps. Enthalpy rises with
+        // temperature, so each one also bounds the root: where a sharp peak of the heat capacity
+        // keeps it from settling, a step that leaves the bounds halves them instead.
         let mut t = guess.0;
-        for _ in 0..8 {
-            let cp = self.heat_capacity(Kelvin(t));
-            let step = (self.enthalpy(Kelvin(t)) - h) / cp;
-            t -= step;
-            // Also stops on NaN.
-            if step.is_nan() || step.abs() <= 1e-12 {
+        let (mut below, mut above) = (f64::NEG_INFINITY, f64::INFINITY);
+        for i in 0..200 {
+            let excess = self.enthalpy(Kelvin(t)) - h;
+            if excess > 0.0 {
+                above = above.min(t);
+            } else {
+                below = below.max(t);
+            }
+            let step = excess / self.heat_capacity(Kelvin(t));
+            let next = t - step;
+            let halved = f64::midpoint(below, above);
+            t = if i >= 7 && (next <= below || next >= above) && halved.is_finite() { halved } else { next };
+            // Also stops on NaN. After eight steps only a peak keeps it from round-off.
+            if step.is_nan() || step.abs() <= if i < 7 { 1e-12 } else { 1e-9 } {
                 break;
             }
         }

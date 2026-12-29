@@ -6,6 +6,7 @@ __all__ = [
     "BatchSolution",
     "Error",
     "InfeasibleError",
+    "Inp",
     "InterruptedSeriesError",
     "InvalidNetworkError",
     "LimitError",
@@ -29,6 +30,8 @@ class Error(ValueError):
 
     kind: str
     problems: list[dict[str, Any]]
+    time_s: int | None
+    """When the simulation of a water network failed, in seconds from its start."""
 
 class ParseError(Error):
     """The input is not well-formed: JSON syntax, a wrong type, a missing or unknown field."""
@@ -78,6 +81,29 @@ _RawBatch: TypeAlias = tuple[int, list[_RawProfile], int | None, bool, float | N
 _RawOptions: TypeAlias = tuple[float | None, float | None, int | None, int | None]
 _Sensor: TypeAlias = tuple[str, str, int, bytes, float]
 _Score: TypeAlias = tuple[int, float, float, float, int, float]
+
+_RawSeries: TypeAlias = tuple[list[int], list[str], list[str], list[tuple[str, bytes]]]
+
+@final
+class Inp:
+    def __new__(
+        cls, data: bytes, max_bytes: int | None = None, max_elements: int | None = None
+    ) -> Inp: ...
+    def copy(self) -> Inp: ...
+    def to_bytes(self) -> bytes: ...
+    def text(self) -> str: ...
+    def value(self, section: str, id: str, field: str) -> str | None: ...
+    def set(self, section: str, id: str, field: str, value: str) -> None: ...
+    def remarks(self) -> list[tuple[str, int, str, bool]]: ...
+    def simulate(
+        self, solver: _RawOptions
+    ) -> tuple[
+        _RawSeries,
+        _RawSeries,
+        list[tuple[int, str, str, str]],
+        tuple[float, float, float, float],
+        int,
+    ]: ...
 
 @final
 class Network:

@@ -34,6 +34,10 @@ pub enum Kind {
     Source,
     /// A consumer.
     Consumer,
+    /// A reservoir of a water network ([`crate::epanet`]).
+    Reservoir,
+    /// A tank of a water network ([`crate::epanet`]).
+    Tank,
 }
 
 impl Kind {
@@ -52,6 +56,8 @@ impl Kind {
             Kind::Sink => "sink",
             Kind::Source => "source",
             Kind::Consumer => "consumer",
+            Kind::Reservoir => "reservoir",
+            Kind::Tank => "tank",
         }
     }
 }
@@ -161,7 +167,7 @@ pub struct NotConverged {
 pub enum Error {
     /// The input is not well-formed (JSON syntax, wrong types, unknown fields).
     Parse {
-        /// The input format: `pipegrid` or `pandapipes`.
+        /// The input format: `pipegrid`, `pandapipes` or `EPANET`.
         format: &'static str,
         /// What the parser reports.
         message: String,
@@ -206,6 +212,13 @@ pub enum Error {
         /// The step that failed.
         step: usize,
     },
+    /// The simulation of a water network failed at this time ([`crate::epanet::Inp::simulate`]).
+    At {
+        /// Seconds from the start.
+        time_s: u32,
+        /// What went wrong.
+        error: Box<Error>,
+    },
     /// The caller stopped the work ([`crate::Batch::cancel_on`]).
     Cancelled,
 }
@@ -213,7 +226,7 @@ pub enum Error {
 impl Error {
     /// A stable snake-case name of the kind of error.
     #[must_use]
-    pub const fn kind(&self) -> &'static str {
+    pub fn kind(&self) -> &'static str {
         match self {
             Error::Parse { .. } => "parse",
             Error::Limit { .. } => "limit",
@@ -223,6 +236,7 @@ impl Error {
             Error::Unsupplied { .. } => "unsupplied",
             Error::Infeasible { .. } => "infeasible",
             Error::Interrupted { .. } => "interrupted",
+            Error::At { error, .. } => error.kind(),
             Error::Cancelled => "cancelled",
         }
     }
@@ -294,11 +308,14 @@ impl fmt::Display for Error {
                 }
                 write!(
                     f,
-                    "); connect {} to a feed or plant, or take the demand out of service",
+                    "); connect {} to a feed, plant, tank or reservoir, or take the demand out of service",
                     if one { "it" } else { "them" }
                 )
             }
             Error::Infeasible { element, message, fix } => write!(f, "{element}: {message}; {fix}"),
+            Error::At { time_s, error } => {
+                write!(f, "at {}:{:02}:{:02}: {error}", time_s / 3600, time_s / 60 % 60, time_s % 60)
+            }
             Error::Cancelled => f.write_str("cancelled"),
             Error::Interrupted { step } => write!(
                 f,

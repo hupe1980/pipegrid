@@ -1,0 +1,1017 @@
+//! The network an INP file describes, in SI units.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use super::{Inp, Remark};
+use crate::error::{ElementRef, Error, Kind, Problem};
+use crate::math::{ln, pow};
+
+/// Feet, inches and US gallons are exact (NIST SP 811 (2008), Appendix B.8).
+const FOOT: f64 = 0.3048;
+const GALLON: f64 = 3.785_411_784e-3;
+/// Standard gravity, m/s².
+pub(super) const G: f64 = 9.806_65;
+/// Water's density in this format, kg/m³: heads and volume flows do not depend on it.
+pub(super) const RHO: f64 = 1000.0;
+/// Water's kinematic viscosity at 20 °C in this format, m²/s: 1.1e-5 ft²/s (EPANET manual,
+/// §3.1, property VISCOSITY of the analysis options).
+const VISCOSITY: f64 = 1.1e-5 * FOOT * FOOT;
+
+pub(super) const DAY: u32 = 86_400;
+
+/// Flow units: name, m³/s, and whether lengths are in feet.
+const UNITS: [(&str, f64, bool); 11] = [
+    ("CFS", FOOT * FOOT * FOOT, true),
+    ("GPM", GALLON / 60.0, true),
+    ("MGD", GALLON * 1e6 / 86_400.0, true),
+    ("IMGD", 4.546_09e-3 * 1e6 / 86_400.0, true),
+    ("AFD", 43_560.0 * FOOT * FOOT * FOOT / 86_400.0, true),
+    ("LPS", 1e-3, false),
+    ("LPM", 1e-3 / 60.0, false),
+    ("MLD", 1e3 / 86_400.0, false),
+    ("CMH", 1.0 / 3600.0, false),
+    ("CMD", 1.0 / 86_400.0, false),
+    ("CMS", 1.0, false),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Headloss {
+    HazenWilliams,
+    DarcyWeisbach,
+    ChezyManning,
+}
+
+#[derive(Debug)]
+pub(super) struct Node {
+    pub id: String,
+    pub kind: Kind,
+    /// Position among the nodes of its kind.
+    pub index: usize,
+    pub elevation: f64,
+    /// Demands in m³/s with their patterns; for a reservoir its head in m.
+    pub demands: Vec<(f64, Option<usize>)>,
+    pub tank: Option<Tank>,
+}
+
+#[derive(Debug)]
+pub(super) struct Tank {
+    pub level: f64,
+    pub min: f64,
+    pub max: f64,
+    pub area: f64,
+    /// Depth in m and volume in m³, both rising.
+    pub curve: Option<Vec<(f64, f64)>>,
+    pub overflow: bool,
+}
+
+impl Tank {
+    /// The volume at `level`; the curve's end pieces go on beyond it.
+    pub fn volume(&self, level: f64) -> f64 {
+        self.curve.as_ref().map_or(level * self.area, |c| line(c, level, |p| p))
+    }
+
+    pub fn level_at(&self, volume: f64) -> f64 {
+        self.curve.as_ref().map_or(volume / self.area, |c| line(c, volume, |(a, b)| (b, a)))
+    }
+}
+
+/// The piecewise straight line through `points` at `x`, after `axes` has ordered each point.
+fn line(points: &[(f64, f64)], x: f64, axes: impl Fn((f64, f64)) -> (f64, f64)) -> f64 {
+    let i = points.partition_point(|p| axes(*p).0 <= x).clamp(1, points.len().max(2) - 1);
+    match (points.get(i - 1), points.get(i)) {
+        (Some(&a), Some(&b)) => {
+            let (a, b) = (axes(a), axes(b));
+            a.1 + (b.1 - a.1) * (x - a.0) / (b.0 - a.0)
+        }
+        _ => f64::NAN,
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) enum Curve {
+    /// `h0 − r·Q^n`, in m and m³/s.
+    Power { h0: f64, r: f64, n: f64 },
+    /// Points of flow in m³/s and lift in m.
+    Points(Arc<[(f64, f64)]>),
+    /// Constant power, W.
+    Constant(f64),
+}
+
+#[derive(Debug)]
+pub(super) enum Device {
+    /// Roughness in the unit of the headloss formula (m for Darcy–Weisbach), loss coefficient.
+    Pipe {
+        length: f64,
+        diameter: f64,
+        roughness: f64,
+        minor: f64,
+        check: bool,
+    },
+    Pump {
+        curve: Curve,
+        pattern: Option<usize>,
+    },
+    /// A throttle valve, or another one held open by its status. The loss coefficient when open.
+    Valve {
+        diameter: f64,
+        minor: f64,
+    },
+}
+
+#[derive(Debug)]
+pub(super) struct Link {
+    pub id: String,
+    pub kind: Kind,
+    pub index: usize,
+    pub from: usize,
+    pub to: usize,
+    pub device: Device,
+    pub open: bool,
+    /// A pump's speed or a throttle valve's loss coefficient; `None` where a valve is fully open.
+    pub setting: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum When {
+    /// Seconds from the start.
+    Time(u32),
+    /// Seconds after midnight.
+    Clock(u32),
+    /// The head of a node in m, reached from below or from above.
+    Above(usize, f64),
+    Below(usize, f64),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Action {
+    Open,
+    Close,
+    Set(f64),
+}
+
+#[derive(Debug)]
+pub(super) struct Control {
+    pub link: usize,
+    pub action: Action,
+    pub when: When,
+}
+
+#[derive(Debug)]
+pub(super) struct Times {
+    pub duration: u32,
+    pub hydraulic: u32,
+    pub pattern: u32,
+    pub pattern_start: u32,
+    pub report: u32,
+    pub report_start: u32,
+    pub clock: u32,
+}
+
+#[derive(Debug)]
+pub(super) struct Model {
+    pub nodes: Vec<Node>,
+    pub links: Vec<Link>,
+    pub patterns: Vec<Vec<f64>>,
+    pub controls: Vec<Control>,
+    pub times: Times,
+    pub headloss: Headloss,
+    /// Kinematic viscosity, m²/s.
+    pub viscosity: f64,
+    /// Pressure in Pa per metre of water.
+    pub weight: f64,
+    pub multiplier: f64,
+}
+
+impl Model {
+    /// Loss of head in a pipe as `c·Q^n`, m and m³/s. Hazen–Williams as in Table 3.1 of the
+    /// manual, whose constant 4.727 is for feet and ft³/s. Manning's `v = R^(2/3)·S^(1/2)/n` with
+    /// `R = d/4` (Chow, V.T. (1959), Open-Channel Hydraulics, McGraw-Hill, §5-6), solved for the
+    /// loss. EPANET's rounded constant gives 0.6 % less.
+    pub fn resistance(&self, length: f64, diameter: f64, roughness: f64) -> (f64, f64) {
+        match self.headloss {
+            Headloss::ChezyManning => {
+                let v = 4.0 / (core::f64::consts::PI * diameter * diameter);
+                (length * roughness * roughness * v * v * pow(diameter / 4.0, -4.0 / 3.0), 2.0)
+            }
+            _ => (
+                4.727
+                    * pow(FOOT, 4.871 - 3.0 * 1.852)
+                    * pow(roughness, -1.852)
+                    * pow(diameter, -4.871)
+                    * length,
+                1.852,
+            ),
+        }
+    }
+}
+
+/// `H:MM`, `H:MM:SS` or a number in `unit` (hours by default), or a time of day with AM or PM.
+fn seconds(words: &[&str]) -> Option<u32> {
+    let (value, unit) = (words.first()?, words.get(1).map(|u| u.to_ascii_uppercase()));
+    let (hours, clock) = if value.contains(':') {
+        let mut parts = value.split(':').map(str::parse::<f64>);
+        let mut next = || parts.next().map_or(Some(0.0), Result::ok);
+        let (h, m, s) = (next()?, next()?, next()?);
+        if parts.next().is_some() || m >= 60.0 || s >= 60.0 {
+            return None;
+        }
+        (h + m / 60.0 + s / 3600.0, true)
+    } else {
+        (value.parse::<f64>().ok()?, false)
+    };
+    let hours = match unit.as_deref() {
+        None => hours,
+        Some("AM") if hours < 13.0 => hours % 12.0,
+        Some("PM") if hours < 13.0 => hours % 12.0 + 12.0,
+        Some(_) if clock => return None,
+        Some(u) if u.starts_with("SEC") => hours / 3600.0,
+        Some(u) if u.starts_with("MIN") => hours / 60.0,
+        Some(u) if u.starts_with("HOU") => hours,
+        Some(u) if u.starts_with("DAY") => hours * 24.0,
+        Some(_) => return None,
+    };
+    let s = (hours * 3600.0).round();
+    (s >= 0.0 && s <= f64::from(u32::MAX / 4)).then_some(s as u32)
+}
+
+/// Collects every problem; values of the wrong form read as 1 meanwhile.
+struct Reader<'a> {
+    inp: &'a Inp,
+    problems: Vec<Problem>,
+    nodes: HashMap<&'a str, usize>,
+    links: HashMap<&'a str, usize>,
+    patterns: HashMap<&'a str, usize>,
+    curves: HashMap<&'a str, Vec<(f64, f64)>>,
+}
+
+impl<'a> Reader<'a> {
+    fn push(&mut self, e: &ElementRef, field: &'static str, line: usize, rule: &str, fix: &str) {
+        let rule = format!("{} (line {line})", crate::error::escape(rule));
+        self.problems.push(Problem { element: e.clone(), field, rule, fix: fix.into() });
+    }
+
+    /// The number in column `i`; `default` where the line ends before it.
+    fn number(
+        &mut self,
+        e: &ElementRef,
+        field: &'static str,
+        row: &(usize, Vec<&'a str>),
+        i: usize,
+        default: Option<f64>,
+    ) -> f64 {
+        let value = row.1.get(i).map(|v| v.parse::<f64>().ok().filter(|x| x.is_finite()));
+        match (value, default) {
+            (Some(Some(v)), _) => return v,
+            (None, Some(d)) => return d,
+            (None, None) => self.push(e, field, row.0, "is missing", "add the value"),
+            (Some(None), _) => {
+                let rule = format!("is {:?}, not a number", row.1.get(i).unwrap_or(&""));
+                self.push(e, field, row.0, &rule, "give a finite number");
+            }
+        }
+        1.0
+    }
+
+    /// `check` holds for a value of the file, or it is a problem.
+    fn must(&mut self, ok: bool, e: &ElementRef, field: &'static str, line: usize, rule: &str) {
+        if !ok {
+            self.push(e, field, line, rule, "correct the value");
+        }
+    }
+
+    fn known(&mut self, map: Which, e: &ElementRef, field: &'static str, line: usize, id: &str) -> usize {
+        let (found, what) = match map {
+            Which::Node => (self.nodes.get(id), "node"),
+            Which::Link => (self.links.get(id), "link"),
+            Which::Pattern => (self.patterns.get(id), "pattern"),
+        };
+        found.copied().unwrap_or_else(|| {
+            self.push(
+                e,
+                field,
+                line,
+                &format!("names the {what} {id:?}, which does not exist"),
+                "correct the id",
+            );
+            0
+        })
+    }
+
+    fn pattern(&mut self, e: &ElementRef, line: usize, id: Option<&&str>) -> Option<usize> {
+        id.map(|id| self.known(Which::Pattern, e, "pattern", line, id))
+    }
+
+    fn curve(&mut self, e: &ElementRef, line: usize, id: &str) -> Vec<(f64, f64)> {
+        self.curves.get(id).cloned().unwrap_or_else(|| {
+            self.push(
+                e,
+                "curve",
+                line,
+                &format!("names the curve {id:?}, which does not exist"),
+                "correct the id",
+            );
+            Vec::new()
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Which {
+    Node,
+    Link,
+    Pattern,
+}
+
+/// Options that pressures and flows do not depend on, or that only steer another solver.
+const HARMLESS: [&str; 14] = [
+    "TRIALS",
+    "ACCURACY",
+    "HEADERROR",
+    "FLOWCHANGE",
+    "CHECKFREQ",
+    "MAXCHECK",
+    "DAMPLIMIT",
+    "UNBALANCED",
+    "QUALITY",
+    "DIFFUSIVITY",
+    "TOLERANCE",
+    "MAP",
+    "SEGMENTS",
+    "VERIFY",
+];
+
+/// The value of an option, by the first word or words of its line.
+fn option<'a>(row: &[&'a str]) -> (String, Option<&'a str>) {
+    let first = row.first().map(|w| w.to_ascii_uppercase()).unwrap_or_default();
+    let two = ["DEMAND", "SPECIFIC", "EMITTER", "MINIMUM", "REQUIRED", "PRESSURE"].contains(&first.as_str());
+    match (two, row.get(1), row.get(2)) {
+        (true, Some(second), Some(value)) => {
+            (format!("{first} {}", second.to_ascii_uppercase()), Some(value))
+        }
+        _ => (first, row.get(1).copied()),
+    }
+}
+
+pub(super) fn remarks(inp: &Inp) -> Vec<Remark> {
+    let mut out: Vec<Remark> = Vec::new();
+    let mut note = |section: &str, line: usize, what: String, blocks: bool| {
+        let what = crate::error::escape(&what);
+        out.push(Remark { section: crate::error::escape(section), line, what, blocks });
+    };
+    let nonzero = |v: Option<&&str>| v.is_none_or(|v| v.parse::<f64>() != Ok(0.0));
+    for (section, what) in [
+        ("QUALITY", "initial water quality"),
+        ("SOURCES", "sources of a substance"),
+        ("REACTIONS", "reactions of a substance"),
+        ("MIXING", "mixing inside tanks"),
+        ("ENERGY", "pumping energy and cost"),
+        ("REPORT", "the layout of EPANET's report"),
+        ("END", "text after the end of the network"),
+    ] {
+        let mut rows = inp.rows(section);
+        if let Some((line, _)) = rows.next() {
+            note(section, line, format!("{what} ({} lines)", rows.count() + 1), false);
+        }
+    }
+    for (section, columns) in [
+        ("JUNCTIONS", 4),
+        ("RESERVOIRS", 3),
+        ("TANKS", 9),
+        ("PIPES", 8),
+        ("VALVES", 8),
+        ("DEMANDS", 3),
+        ("STATUS", 2),
+        ("CONTROLS", 8),
+        ("OPTIONS", 3),
+    ] {
+        for (line, row) in inp.rows(section) {
+            let columns = match (section, row.get(3), option(&row).0.as_str()) {
+                // LINK id status AT TIME t, or CLOCKTIME t AM.
+                ("CONTROLS", Some(at), _) if at.eq_ignore_ascii_case("AT") => 7,
+                ("OPTIONS", _, "QUALITY" | "MAP" | "HYDRAULICS" | "UNBALANCED") => usize::MAX,
+                ("OPTIONS", _, name) if !name.contains(' ') => 2,
+                _ => columns,
+            };
+            let disabled =
+                section == "CONTROLS" && row.last().is_some_and(|w| w.eq_ignore_ascii_case("DISABLED"));
+            let more = row.get(columns..row.len() - usize::from(disabled)).unwrap_or_default();
+            if !more.is_empty() {
+                note(
+                    section,
+                    line,
+                    format!("more values than the line has columns: {}", more.join(" ")),
+                    false,
+                );
+            }
+        }
+    }
+    for (section, what) in [("RULES", "rule-based controls"), ("ROUGHNESS", "roughness values of EPANET 1")] {
+        if let Some((line, _)) = inp.rows(section).next() {
+            note(section, line, what.into(), true);
+        }
+    }
+    for (section, what) in
+        [("EMITTERS", "outflow that depends on pressure"), ("LEAKAGE", "leakage from pipes")]
+    {
+        for (line, row) in inp.rows(section).filter(|(_, r)| r.iter().skip(1).any(|v| nonzero(Some(v)))) {
+            note(section, line, format!("{what} at {}", row.first().unwrap_or(&"")), true);
+        }
+    }
+    let status: HashMap<&str, &str> = pairs(inp, "STATUS");
+    let steered: Vec<&str> = inp.rows("CONTROLS").filter_map(|(_, r)| r.get(1).copied()).collect();
+    for (line, row) in inp.rows("VALVES") {
+        let (id, kind) = (row.first().unwrap_or(&""), row.get(4).map(|k| k.to_ascii_uppercase()));
+        let held = status.get(id).is_some_and(|s| is_open(s).is_some()) && !steered.contains(id);
+        let kind = kind.unwrap_or_default();
+        if kind != "TCV" && !held {
+            note("VALVES", line, format!("the {kind} {id}, a valve that controls pressure or flow"), true);
+        }
+    }
+    for (line, row) in inp.rows("OPTIONS") {
+        let (name, value) = option(&row);
+        let value = value.unwrap_or_default().to_ascii_uppercase();
+        let what = row.join(" ");
+        match name.as_str() {
+            "DEMAND MODEL" if value == "DDA" => {}
+            "DEMAND MODEL" => note("OPTIONS", line, format!("{what}: demand that depends on pressure"), true),
+            "HYDRAULICS" if value == "SAVE" => {
+                note("OPTIONS", line, format!("{what}: a binary results file"), false);
+            }
+            // Read below, or without effect where there are no emitters and no leakage and demand does
+            // not depend on pressure.
+            "UNITS" | "HEADLOSS" | "VISCOSITY" | "SPECIFIC GRAVITY" | "PATTERN" | "DEMAND MULTIPLIER"
+            | "PRESSURE" | "EMITTER EXPONENT" | "EMITTER BACKFLOW" | "BACKFLOW" | "MINIMUM PRESSURE"
+            | "REQUIRED PRESSURE" | "PRESSURE EXPONENT" => {}
+            n if HARMLESS.contains(&n) => note("OPTIONS", line, format!("{what}: not used"), false),
+            _ => note("OPTIONS", line, format!("{what}: an option pipegrid does not know"), true),
+        }
+    }
+    for (line, row) in inp.rows("TIMES") {
+        let first = row.first().map(|w| w.to_ascii_uppercase()).unwrap_or_default();
+        let value = row.get(1).map(|w| w.to_ascii_uppercase()).unwrap_or_default();
+        if ["QUALITY", "RULE"].contains(&first.as_str()) || (first == "STATISTIC" && value != "NONE") {
+            note("TIMES", line, format!("{}: not used", row.join(" ")), false);
+        }
+    }
+    let mut unknown = false;
+    let mut name = "";
+    for (i, l) in inp.lines.iter().enumerate() {
+        if l.header {
+            unknown = l.section.is_none();
+            name = l.text.trim();
+        } else if l.section.is_none() && !super::tokens(&l.text).is_empty() {
+            let (section, what) = if unknown {
+                (name.trim_matches(['[', ']']), "a section pipegrid does not know")
+            } else {
+                ("", "text before the first section")
+            };
+            note(section, i + 1, what.into(), unknown);
+            unknown = false;
+            if section.is_empty() {
+                break;
+            }
+        }
+    }
+    out.sort_by_key(|r| r.line);
+    out
+}
+
+/// First and second word of each line of a section.
+fn pairs<'a>(inp: &'a Inp, section: &str) -> HashMap<&'a str, &'a str> {
+    inp.rows(section).filter_map(|(_, r)| Some((*r.first()?, *r.get(1)?))).collect()
+}
+
+/// A status word; `None` for a setting.
+fn is_open(word: &str) -> Option<bool> {
+    match word.to_ascii_uppercase().as_str() {
+        "OPEN" => Some(true),
+        "CLOSED" => Some(false),
+        _ => None,
+    }
+}
+
+/// Fit `h0 − r·q^n` through a pump's points (EPANET manual, §3.1, Pumps): with one point the
+/// shutoff head is 133 % of its head and the largest flow twice its flow; with three, the first
+/// at zero flow, the curve passes through all of them; other curves are straight between points.
+fn pump_curve(points: &[(f64, f64)]) -> Option<Curve> {
+    let power = |h0: f64, (q1, h1): (f64, f64), (q2, h2): (f64, f64)| {
+        let n = ln((h0 - h2) / (h0 - h1)) / ln(q2 / q1);
+        let r = (h0 - h1) / pow(q1, n);
+        (r.is_finite() && r > 0.0 && n > 0.0 && n <= 20.0).then_some(Curve::Power { h0, r, n })
+    };
+    match *points {
+        [(q, h)] if q > 0.0 && h > 0.0 => power(4.0 / 3.0 * h, (q, h), (2.0 * q, 0.0)),
+        [(0.0, h0), a, b] if h0 > a.1 && a.1 > b.1 && 0.0 < a.0 && a.0 < b.0 => power(h0, a, b),
+        _ => {
+            let falls = points.windows(2).all(|w| matches!(w, [a, b] if a.0 < b.0 && a.1 > b.1));
+            (points.len() >= 2 && falls).then(|| Curve::Points(points.into()))
+        }
+    }
+}
+
+/// Read the network, or every problem of the file.
+#[allow(clippy::too_many_lines)]
+pub(super) fn read(inp: &Inp) -> Result<Model, Error> {
+    let blocking: Vec<String> = remarks(inp).iter().filter(|r| r.blocks).map(ToString::to_string).collect();
+    if !blocking.is_empty() {
+        let more =
+            if blocking.len() > 10 { format!("; and {} more", blocking.len() - 10) } else { String::new() };
+        let shown: Vec<String> = blocking.into_iter().take(10).collect();
+        return Err(Error::Unsupported {
+            what: format!("pressures and flows depend on {}{more}", shown.join("; ")),
+        });
+    }
+    let count = ["JUNCTIONS", "RESERVOIRS", "TANKS", "PIPES", "PUMPS", "VALVES", "DEMANDS", "CONTROLS"]
+        .iter()
+        .map(|s| inp.rows(s).count())
+        .sum();
+    inp.limits.check_elements(count)?;
+
+    let whole = ElementRef::network();
+    let mut r = Reader {
+        inp,
+        problems: Vec::new(),
+        nodes: HashMap::new(),
+        links: HashMap::new(),
+        patterns: HashMap::new(),
+        curves: HashMap::new(),
+    };
+
+    // Options and units.
+    let mut flow = GALLON / 60.0;
+    let mut feet = true;
+    let mut headloss = Headloss::HazenWilliams;
+    let (mut viscosity, mut gravity, mut multiplier) = (1.0, 1.0, 1.0);
+    let mut default_pattern = "1";
+    let mut pressure = None;
+    for row in inp.rows("OPTIONS") {
+        let (name, value) = option(&row.1);
+        let last = row.1.len() - 1;
+        let word = value.unwrap_or_default().to_ascii_uppercase();
+        match name.as_str() {
+            "UNITS" => match UNITS.iter().find(|u| u.0 == word) {
+                Some(u) => (flow, feet) = (u.1, u.2),
+                None => r.push(
+                    &whole,
+                    "units",
+                    row.0,
+                    &format!("is {word:?}"),
+                    "use a flow unit such as LPS or GPM",
+                ),
+            },
+            "HEADLOSS" => match word.as_str() {
+                "H-W" => headloss = Headloss::HazenWilliams,
+                "D-W" => headloss = Headloss::DarcyWeisbach,
+                "C-M" => headloss = Headloss::ChezyManning,
+                _ => r.push(&whole, "headloss", row.0, &format!("is {word:?}"), "use H-W, D-W or C-M"),
+            },
+            "PRESSURE" => pressure = Some((row.0, word)),
+            "PATTERN" => default_pattern = value.unwrap_or(default_pattern),
+            "VISCOSITY" => viscosity = r.number(&whole, "viscosity", &row, last, None),
+            "SPECIFIC GRAVITY" => gravity = r.number(&whole, "specific_gravity", &row, last, None),
+            "DEMAND MULTIPLIER" => multiplier = r.number(&whole, "demand_multiplier", &row, last, None),
+            _ => continue,
+        }
+        r.must(viscosity > 0.0 && gravity > 0.0, &whole, "options", row.0, "must be a positive number");
+    }
+    // A viscosity above 1e-3 is relative to water at 20 °C, a smaller one a value in the file's units.
+    let viscosity = if viscosity > 1e-3 {
+        viscosity * VISCOSITY
+    } else if feet {
+        viscosity * FOOT * FOOT
+    } else {
+        viscosity
+    };
+    let length = if feet { FOOT } else { 1.0 };
+    let bore = if feet { FOOT / 12.0 } else { 1e-3 };
+    let weight = RHO * gravity * G;
+    // Metres of water per unit of pressure in controls.
+    let psi = 6_894.757_293_168 / weight;
+    let head_of = match pressure {
+        None if feet => psi,
+        None => 1.0 / gravity,
+        Some((line, unit)) => match unit.as_str() {
+            "PSI" => psi,
+            "KPA" => 1e3 / weight,
+            "BAR" => 1e5 / weight,
+            "METERS" => 1.0 / gravity,
+            "FEET" => FOOT / gravity,
+            _ => {
+                r.push(
+                    &whole,
+                    "pressure",
+                    line,
+                    &format!("is {unit:?}"),
+                    "use PSI, KPA, BAR, METERS or FEET",
+                );
+                1.0
+            }
+        },
+    };
+
+    // Patterns and curves.
+    let mut patterns: Vec<Vec<f64>> = Vec::new();
+    for row in inp.rows("PATTERNS") {
+        let Some(id) = row.1.first() else { continue };
+        let k = *r.patterns.entry(id).or_insert_with(|| {
+            patterns.push(Vec::new());
+            patterns.len() - 1
+        });
+        for i in 1..row.1.len() {
+            let v = r.number(&whole, "patterns", &row, i, None);
+            if let Some(p) = patterns.get_mut(k) {
+                p.push(v);
+            }
+        }
+        r.must(row.1.len() > 1, &whole, "patterns", row.0, "has no multiplier");
+    }
+    for row in inp.rows("CURVES") {
+        let Some(id) = row.1.first() else { continue };
+        r.must(row.1.len() % 2 == 1 && row.1.len() > 1, &whole, "curves", row.0, "needs pairs of x and y");
+        for i in (1..row.1.len()).step_by(2) {
+            let (x, y) =
+                (r.number(&whole, "curves", &row, i, None), r.number(&whole, "curves", &row, i + 1, None));
+            r.curves.entry(id).or_default().push((x, y));
+        }
+    }
+
+    // Nodes.
+    let mut nodes: Vec<Node> = Vec::new();
+    let usual = r.patterns.get(default_pattern).copied();
+    for (section, kind) in
+        [("JUNCTIONS", Kind::Junction), ("RESERVOIRS", Kind::Reservoir), ("TANKS", Kind::Tank)]
+    {
+        for (index, row) in inp.rows(section).enumerate() {
+            let id = row.1.first().copied().unwrap_or_default();
+            let e = ElementRef::new(kind, index, Some(id));
+            if r.nodes.insert(id, nodes.len()).is_some() {
+                r.push(&e, "id", row.0, "is used by another node", "give every node its own id");
+            }
+            let field = if kind == Kind::Reservoir { "head" } else { "elevation" };
+            let elevation =
+                r.number(&e, field, &row, 1, if kind == Kind::Junction { Some(0.0) } else { None }) * length;
+            let mut demands = Vec::new();
+            let mut tank = None;
+            match kind {
+                Kind::Junction => {
+                    let base = r.number(&e, "demand", &row, 2, Some(0.0)) * flow;
+                    demands.push((base, r.pattern(&e, row.0, row.1.get(3)).or(usual)));
+                }
+                Kind::Reservoir => demands.push((elevation, r.pattern(&e, row.0, row.1.get(2)))),
+                _ => {
+                    let level = r.number(&e, "initial_level", &row, 2, None) * length;
+                    let min = r.number(&e, "min_level", &row, 3, None) * length;
+                    let max = r.number(&e, "max_level", &row, 4, None) * length;
+                    let diameter = r.number(&e, "diameter", &row, 5, None) * length;
+                    // The minimum volume matters for water quality only.
+                    r.number(&e, "min_volume", &row, 6, Some(0.0));
+                    let curve = row.1.get(7).filter(|c| **c != "*").map(|c| r.curve(&e, row.0, c));
+                    let curve: Option<Vec<(f64, f64)>> = curve
+                        .map(|c| c.iter().map(|(x, y)| (x * length, y * length * length * length)).collect());
+                    let overflow = match row.1.get(8).map(|w| w.to_ascii_uppercase()).as_deref() {
+                        None | Some("NO") => false,
+                        Some("YES") => true,
+                        Some(w) => {
+                            r.push(&e, "overflow", row.0, &format!("is {w:?}"), "use YES or NO");
+                            false
+                        }
+                    };
+                    if let Some(c) = &curve {
+                        let rises = c.windows(2).all(|w| matches!(w, [a, b] if a.0 < b.0 && a.1 < b.1));
+                        let covers =
+                            c.first().is_some_and(|p| p.0 <= min) && c.last().is_some_and(|p| p.0 >= max);
+                        r.must(
+                            c.len() >= 2 && rises,
+                            &e,
+                            "volume_curve",
+                            row.0,
+                            "must rise in depth and volume",
+                        );
+                        r.must(
+                            covers,
+                            &e,
+                            "volume_curve",
+                            row.0,
+                            "does not cover the minimum to the maximum level",
+                        );
+                    } else {
+                        r.must(diameter > 0.0, &e, "diameter", row.0, "must be a positive number");
+                    }
+                    r.must(min <= max, &e, "min_level", row.0, "is above the maximum level");
+                    r.must(
+                        min <= level && level <= max,
+                        &e,
+                        "initial_level",
+                        row.0,
+                        "is outside the minimum to the maximum level",
+                    );
+                    let area = core::f64::consts::PI * diameter * diameter / 4.0;
+                    tank = Some(Tank { level, min, max, area, curve, overflow });
+                }
+            }
+            nodes.push(Node { id: id.into(), kind, index, elevation, demands, tank });
+        }
+    }
+    // Demands by category replace the junction's own.
+    let mut replaced = vec![false; nodes.len()];
+    for row in inp.rows("DEMANDS") {
+        let Some(id) = row.1.first() else { continue };
+        let j = r.known(Which::Node, &whole, "demands", row.0, id);
+        let base = r.number(&whole, "demands", &row, 1, None) * flow;
+        let pattern = r.pattern(&whole, row.0, row.1.get(2)).or(usual);
+        if let (Some(node), Some(seen)) =
+            (nodes.get_mut(j).filter(|n| n.kind == Kind::Junction), replaced.get_mut(j))
+        {
+            if !core::mem::replace(seen, true) {
+                node.demands.clear();
+            }
+            node.demands.push((base, pattern));
+        }
+    }
+
+    // Links.
+    let mut links: Vec<Link> = Vec::new();
+    for (section, kind) in [("PIPES", Kind::Pipe), ("PUMPS", Kind::Pump), ("VALVES", Kind::Valve)] {
+        for (index, row) in inp.rows(section).enumerate() {
+            let (line, words) = (row.0, &row.1);
+            let id = words.first().copied().unwrap_or_default();
+            let e = ElementRef::new(kind, index, Some(id));
+            if r.links.insert(id, links.len()).is_some() {
+                r.push(&e, "id", line, "is used by another link", "give every link its own id");
+            }
+            if words.len() < 3 {
+                r.push(&e, "to", line, "is missing", "name the two nodes it connects");
+                continue;
+            }
+            let from = r.known(Which::Node, &e, "from", line, words.get(1).unwrap_or(&""));
+            let to = r.known(Which::Node, &e, "to", line, words.get(2).unwrap_or(&""));
+            r.must(from != to, &e, "to", line, "is the node it starts from");
+            let (mut open, mut setting) = (true, None);
+            let device = match kind {
+                Kind::Pipe => {
+                    let l = r.number(&e, "length", &row, 3, None) * length;
+                    let diameter = r.number(&e, "diameter", &row, 4, None) * bore;
+                    let rough = r.number(&e, "roughness", &row, 5, None);
+                    // Darcy–Weisbach roughness is in thousandths of a foot or in mm.
+                    let roughness =
+                        if headloss == Headloss::DarcyWeisbach { rough * length * 1e-3 } else { rough };
+                    r.must(l > 0.0, &e, "length", line, "must be a positive number");
+                    r.must(diameter > 0.0, &e, "diameter", line, "must be a positive number");
+                    let smooth = headloss == Headloss::DarcyWeisbach && roughness == 0.0;
+                    r.must(roughness > 0.0 || smooth, &e, "roughness", line, "must be a positive number");
+                    // A status may stand in the place of the loss coefficient.
+                    let status = words.last().filter(|_| words.len() > 6).map(|w| w.to_ascii_uppercase());
+                    let check = status.as_deref() == Some("CV");
+                    let named = check || status.as_deref().is_some_and(|w| is_open(w).is_some());
+                    open = status.as_deref().and_then(is_open).unwrap_or(true);
+                    let minor = if named && words.len() == 7 {
+                        0.0
+                    } else {
+                        r.number(&e, "minor_loss", &row, 6, Some(0.0))
+                    };
+                    if words.len() > 7 && !named {
+                        r.push(
+                            &e,
+                            "status",
+                            line,
+                            &format!("is {:?}", status.unwrap_or_default()),
+                            "use OPEN, CLOSED or CV",
+                        );
+                    }
+                    r.must(minor >= 0.0, &e, "minor_loss", line, "must not be negative");
+                    Device::Pipe { length: l, diameter, roughness, minor, check }
+                }
+                Kind::Pump => {
+                    let (mut curve, mut pattern) = (None, None);
+                    setting = Some(1.0);
+                    for i in (3..words.len()).step_by(2) {
+                        let value = words.get(i + 1).copied().unwrap_or_default();
+                        match words.get(i).map(|w| w.to_ascii_uppercase()).as_deref() {
+                            Some("HEAD") => {
+                                let points: Vec<(f64, f64)> = r
+                                    .curve(&e, line, value)
+                                    .iter()
+                                    .map(|p| (p.0 * flow, p.1 * length))
+                                    .collect();
+                                curve = pump_curve(&points);
+                                r.must(
+                                    curve.is_some() || points.is_empty(),
+                                    &e,
+                                    "head",
+                                    line,
+                                    "names a curve that is not falling everywhere",
+                                );
+                                curve = curve.or(Some(Curve::Constant(1.0)));
+                            }
+                            Some("POWER") => {
+                                // Horsepower (550 ft·lbf/s) or kW.
+                                let unit = if feet { 745.699_871_582_270_2 } else { 1e3 };
+                                let watts = r.number(&e, "power", &row, i + 1, None) * unit;
+                                r.must(watts > 0.0, &e, "power", line, "must be a positive number");
+                                curve = Some(Curve::Constant(watts));
+                            }
+                            Some("SPEED") => setting = Some(r.number(&e, "speed", &row, i + 1, None)),
+                            Some("PATTERN") => pattern = r.pattern(&e, line, words.get(i + 1)),
+                            other => {
+                                let rule = format!("has the keyword {:?}", other.unwrap_or_default());
+                                r.push(
+                                    &e,
+                                    "parameters",
+                                    line,
+                                    &rule,
+                                    "use HEAD, POWER, SPEED or PATTERN with a value",
+                                );
+                            }
+                        }
+                    }
+                    let curve = curve.unwrap_or_else(|| {
+                        r.push(&e, "head", line, "is missing", "give a HEAD curve or its POWER");
+                        Curve::Constant(1.0)
+                    });
+                    Device::Pump { curve, pattern }
+                }
+                _ => {
+                    let diameter = r.number(&e, "diameter", &row, 3, None) * bore;
+                    r.must(diameter > 0.0, &e, "diameter", line, "must be a positive number");
+                    let minor = r.number(&e, "minor_loss", &row, 6, Some(0.0));
+                    r.must(minor >= 0.0, &e, "minor_loss", line, "must not be negative");
+                    if words.get(4).is_some_and(|k| k.eq_ignore_ascii_case("TCV")) {
+                        setting = Some(r.number(&e, "setting", &row, 5, None));
+                    }
+                    Device::Valve { diameter, minor }
+                }
+            };
+            links.push(Link { id: id.into(), kind, index, from, to, device, open, setting });
+        }
+    }
+    let is_check = |l: &Link| matches!(l.device, Device::Pipe { check: true, .. });
+    for (line, row) in inp.rows("STATUS") {
+        let (Some(id), Some(word)) = (row.first(), row.get(1)) else { continue };
+        let i = r.known(Which::Link, &whole, "status", line, id);
+        let value = word.parse::<f64>().ok();
+        let Some(link) = links.get_mut(i) else { continue };
+        let e = ElementRef::new(link.kind, link.index, Some(&link.id));
+        match (is_open(word), value) {
+            (Some(open), _) => link.act(if open { Action::Open } else { Action::Close }),
+            (None, Some(v)) => link.act(Action::Set(v)),
+            _ => r.push(&e, "status", line, &format!("is {word:?}"), "use OPEN, CLOSED or a number"),
+        }
+        let check = is_check(link);
+        r.must(!check, &e, "status", line, "is given for a pipe with a check valve");
+    }
+
+    // Controls.
+    let mut controls = Vec::new();
+    for (line, row) in inp.rows("CONTROLS") {
+        if row.last().is_some_and(|w| w.eq_ignore_ascii_case("DISABLED")) {
+            continue;
+        }
+        let words: Vec<String> = row.iter().map(|w| w.to_ascii_uppercase()).collect();
+        let word = |i: usize| words.get(i).map_or("", String::as_str);
+        let i = r.known(Which::Link, &whole, "controls", line, row.get(1).unwrap_or(&""));
+        let Some(link) = links.get(i) else { continue };
+        let action = match is_open(word(2)) {
+            Some(true) => Some(Action::Open),
+            Some(false) => Some(Action::Close),
+            None => word(2).parse().ok().filter(|v: &f64| v.is_finite()).map(Action::Set),
+        };
+        let time = seconds(row.get(5..).unwrap_or_default());
+        let when = match (word(3), word(4)) {
+            ("AT", "TIME") => time.map(When::Time),
+            ("AT", "CLOCKTIME") => time.map(|t| When::Clock(t % DAY)),
+            ("IF", "NODE") => {
+                let j = r.known(Which::Node, &whole, "controls", line, row.get(5).unwrap_or(&""));
+                let value = word(7).parse::<f64>().ok().filter(|v| v.is_finite());
+                nodes.get(j).zip(value).and_then(|(node, v)| {
+                    let above = if node.kind == Kind::Junction { v * head_of } else { v * length };
+                    let head = node.elevation + above;
+                    match word(6) {
+                        "ABOVE" => Some(When::Above(j, head)),
+                        "BELOW" => Some(When::Below(j, head)),
+                        _ => None,
+                    }
+                })
+            }
+            _ => None,
+        };
+        r.must(!is_check(link), &whole, "controls", line, "controls a pipe with a check valve");
+        match (word(0), action, when) {
+            ("LINK", Some(action), Some(when)) => controls.push(Control { link: i, action, when }),
+            _ => r.push(
+                &whole,
+                "controls",
+                line,
+                "is not a control",
+                "write LINK id OPEN IF NODE id BELOW value",
+            ),
+        }
+    }
+
+    let times = times(&mut r);
+    if nodes.is_empty() {
+        r.push(&whole, "junctions", 1, "are missing", "add nodes");
+    }
+    if !r.problems.is_empty() {
+        return Err(Error::Invalid(r.problems));
+    }
+    Ok(Model { nodes, links, patterns, controls, times, headloss, viscosity, weight, multiplier })
+}
+
+impl Link {
+    /// Whether it is open and its setting once `action` is done.
+    pub fn after(&self, action: Action) -> (bool, Option<f64>) {
+        let pump = matches!(self.device, Device::Pump { .. });
+        match (action, &self.device) {
+            // A pump runs at full speed, a valve stands fully open.
+            (Action::Open, _) => (true, pump.then_some(1.0)),
+            (Action::Close, _) => (false, self.setting),
+            // A setting has no meaning for a pipe beyond closing it.
+            (Action::Set(v), Device::Pipe { .. }) => (v != 0.0, None),
+            (Action::Set(v), Device::Pump { .. }) => (v > 0.0, Some(v)),
+            (Action::Set(v), Device::Valve { .. }) => (true, Some(v)),
+        }
+    }
+
+    pub fn act(&mut self, action: Action) {
+        (self.open, self.setting) = self.after(action);
+    }
+
+    /// Whether `action` would change anything.
+    pub fn changes(&self, action: Action) -> bool {
+        self.after(action) != (self.open, self.setting)
+    }
+
+    /// Open, and for a pump also turning.
+    pub fn runs(&self) -> bool {
+        self.open && !(matches!(self.device, Device::Pump { .. }) && self.setting.is_some_and(|s| s <= 0.0))
+    }
+}
+
+fn times(r: &mut Reader) -> Times {
+    let whole = ElementRef::network();
+    let mut t = Times {
+        duration: 0,
+        hydraulic: 3600,
+        pattern: 3600,
+        pattern_start: 0,
+        report: 3600,
+        report_start: 0,
+        clock: 0,
+    };
+    for (line, row) in r.inp.rows("TIMES") {
+        let words: Vec<String> = row.iter().map(|w| w.to_ascii_uppercase()).collect();
+        let first = words.first().map_or("", String::as_str);
+        if first == "STATISTIC" {
+            continue;
+        }
+        let second = words.get(1).map_or("", String::as_str);
+        let skip = 1 + usize::from(second.starts_with(|c: char| c.is_ascii_alphabetic()));
+        let Some(value) = seconds(row.get(skip..).unwrap_or_default()) else {
+            r.push(
+                &whole,
+                "times",
+                line,
+                &format!("holds no time: {}", row.join(" ")),
+                "write hours or H:MM",
+            );
+            continue;
+        };
+        let start = second.starts_with("START");
+        let step = match (first, start) {
+            ("DURATION", _) => {
+                t.duration = value;
+                continue;
+            }
+            ("START", _) => {
+                t.clock = value % DAY;
+                continue;
+            }
+            ("PATTERN", true) => {
+                t.pattern_start = value;
+                continue;
+            }
+            ("REPORT", true) => {
+                t.report_start = value;
+                continue;
+            }
+            ("HYDRAULIC", _) => &mut t.hydraulic,
+            ("PATTERN", _) => &mut t.pattern,
+            ("REPORT", _) => &mut t.report,
+            ("QUALITY" | "RULE", _) => continue,
+            _ => {
+                r.push(
+                    &whole,
+                    "times",
+                    line,
+                    &format!("is unknown: {}", row.join(" ")),
+                    "correct the keyword",
+                );
+                continue;
+            }
+        };
+        *step = value;
+        r.must(value > 0, &whole, "times", line, "must be a positive time step");
+    }
+    t
+}

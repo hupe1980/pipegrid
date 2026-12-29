@@ -47,6 +47,23 @@ def test_examples_run(
         assert len(result) == 8760 and result.failed == 0
 
 
+def test_the_water_guide_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    guide = ROOT / "site" / "content" / "docs" / "water.md"
+    network = re.search(r"```ini\n(.*?)```", guide.read_text(encoding="utf-8"), re.DOTALL)
+    assert network
+    (tmp_path / "town.inp").write_text(network[1], encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    namespace: dict[str, Any] = {}
+    for block in _blocks(guide):
+        exec(compile(block, str(guide), "exec"), namespace)
+    out = capsys.readouterr().out
+    assert "lift closed" in out and "bar" in out
+    assert abs(namespace["day"].residual_m3) < 1e-6
+    assert (tmp_path / "wider.inp").read_text(encoding="utf-8").count("; laid 1978") == 1
+
+
 def test_the_guide_runs(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     guide = ROOT / "site" / "content" / "docs" / "python.md"
     ring = heat_ring()

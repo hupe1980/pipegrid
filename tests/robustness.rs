@@ -6,7 +6,7 @@
 use std::path::Path;
 
 use pipegrid::prelude::*;
-use pipegrid::{Kind, Limits};
+use pipegrid::{Batch, Kind, Limits};
 
 const PIPEGRID: &str = r#"{"format": "pipegrid", "version": 1,
   "junctions": [{}, {"elevation_m": 5}, {}, {}],
@@ -243,4 +243,47 @@ fn add_json_refuses_bad_elements_and_adds_nothing() {
     assert_eq!(both.problems().len(), 1);
     assert_eq!(both.problems()[0].element.index, 1);
     assert_eq!(net.len(), 3);
+}
+
+/// A trunk with two small consumers that return at a fixed temperature.
+fn small_returns(supply: f64, lengths: [f64; 2], heat: [f64; 2]) -> Network {
+    let mut net = Network::new();
+    let [s0, s1, s2, r2, r1, r0] = net.junctions();
+    net.add(Plant::with_lift(r0, s0, bar(8.0), bar(5.0), celsius(supply)));
+    for (a, b, l) in [(s0, s1, lengths[0]), (s1, s2, lengths[1]), (r2, r1, lengths[1]), (r1, r0, lengths[0])]
+    {
+        net.add(Pipe::new(a, b, m(l), mm(80.0)).heat_loss(w_per_mk(0.3)));
+    }
+    net.add(Consumer::with_return_temperature(s1, r1, kw(heat[0]), celsius(45.0)));
+    net.add(Consumer::with_return_temperature(s2, r2, kw(heat[1]), celsius(45.0)));
+    net
+}
+
+/// Whatever a solve reaches by coming down from a larger demand, it reaches from a cold start.
+#[test]
+fn small_demands_with_fixed_returns_solve_from_a_cold_start() {
+    let factors: Vec<f64> = (0..40).map(|i| 20.0_f64.powf(1.0 - f64::from(i) / 39.0)).collect();
+    let (mut solved, mut refused) = (0, 0);
+    for supply in [65.0, 70.0, 80.0, 90.0] {
+        for lengths in [[300.0, 200.0], [500.0, 500.0], [1000.0, 200.0], [1000.0, 1000.0]] {
+            for heat in [[1.0, 0.2], [1.0, 1.0], [5.0, 0.5], [5.0, 2.0], [20.0, 0.2]] {
+                let net = small_returns(supply, lengths, heat);
+                let down = Batch::new(40)
+                    .broadcast(Kind::Consumer, "heat_factor", &[0, 1], factors.clone())
+                    .keep(&[Kind::Consumer]);
+                let reachable = net.solve_batch(&down, &Options::default()).unwrap().ok(39);
+                match net.solve() {
+                    Ok(s) => {
+                        solved += 1;
+                        assert!(s.summary().heat_residual().unwrap().0.abs() < 1.0);
+                    }
+                    Err(e) => {
+                        refused += 1;
+                        assert!(!reachable, "{supply} {lengths:?} {heat:?}: {e}");
+                    }
+                }
+            }
+        }
+    }
+    assert!(solved > 40, "{solved} solved, {refused} refused");
 }

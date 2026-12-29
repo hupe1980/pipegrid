@@ -38,9 +38,9 @@ value = "0.05 K"
 text = "Mean deviation from the DESTEST plug-flow week"
 
 [[extra.stats]]
-label = "Time series"
-value = "35,040 steps"
-text = "A year of quarter-hours in the Schutterwald test"
+label = "Water networks"
+value = "0.6 mm"
+text = "Largest head deviation from EPANET 2.3.5 on its three examples, over a day"
 
 [[extra.stats]]
 label = "Gas mixtures"
@@ -83,6 +83,11 @@ text = "Get hydrogen fraction, calorific value and Wobbe index at every junction
 link = "@/docs/gas.md"
 
 [[extra.features]]
+title = "Simulate EPANET water networks"
+text = "Run an INP file with tanks, pumps and patterns over a day. Change a pipe and save the file with its comments."
+link = "@/docs/water.md"
+
+[[extra.features]]
 title = "Import pandapipes networks"
 text = "Load supported JSON files or Python network objects and check component coverage."
 link = "@/docs/pandapipes.md"
@@ -94,7 +99,7 @@ link = "@/docs/python.md"
 
 [[extra.faq]]
 q = "What does pipegrid calculate?"
-a = "Pressures, flows and temperatures in radial and meshed district heating and gas networks, as steady states or as a series with transport delays. Heat results include pipe losses, heat balance and differential pressure at consumers."
+a = "Pressures, flows and temperatures in radial and meshed district heating, gas and water networks, as steady states or over time. Heat results include pipe losses, heat balance and differential pressure at consumers."
 
 [[extra.faq]]
 q = "How do I check an existing plant schedule?"
@@ -107,6 +112,10 @@ a = "Yes. A heat_factor of 0.5 halves each selected consumer’s base demand. Lo
 [[extra.faq]]
 q = "How is the minimum supply temperature calculated?"
 a = "lowest_supply searches between two temperatures with a default tolerance of 0.01 K. It assumes that increasing supply preserves service."
+
+[[extra.faq]]
+q = "Can pipegrid run EPANET INP files?"
+a = "Yes, in Rust and Python, with tanks, pumps, patterns and simple controls. It agrees with EPANET 2.3.5 within 2 mm of head on EPANET's three examples. Files with pressure control valves, rules, emitters or leakage are refused, naming the line."
 
 [[extra.faq]]
 q = "Which gases does pipegrid support?"

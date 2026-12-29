@@ -1,6 +1,6 @@
 # pipegrid
 
-> A solver for district heating and gas networks in Rust and Python: pressures, flows and temperatures as steady states or as a time series with transport delays, calibration from sensors, and natural gas and hydrogen blends with GERG-2008 up to 350 bar.
+> A solver for district heating, gas and water networks in Rust and Python: pressures, flows and temperatures as steady states or as a time series with transport delays, calibration from sensors, and natural gas and hydrogen blends with GERG-2008 up to 350 bar. Reads, simulates and writes EPANET INP files.
 
 Install with `cargo add pipegrid` (Rust 1.85+) or `pip install pipegrid` (Python 3.11+).
 
@@ -14,10 +14,11 @@ Install with `cargo add pipegrid` (Rust 1.85+) or `pip install pipegrid` (Python
 - [Transport delays in district heating](https://hupe1980.github.io/pipegrid/docs/transport-delays/) — `time_step_s` (Rust `Batch::time_step`) turns scenarios into consecutive steps with plug flow, heat loss and stored heat.
 - [Calibrate a heat network from sensors](https://hupe1980.github.io/pipegrid/docs/calibration/) — `calibrate` fits factors on heat loss, roughness and demand with standard errors. `score` tests them on withheld readings.
 - [Gas networks, natural gas and hydrogen blends](https://hupe1980.github.io/pipegrid/docs/gas/) — `{"composition": {"methane": 0.8, "hydrogen": 0.2}}` with GERG-2008, isothermal, up to 350 bar. A `fluid` on a feed or source mixes gases where they meet; sinks take `power_kw`.
+- [Run EPANET INP files in Python and Rust](https://hupe1980.github.io/pipegrid/docs/water/) — `pipegrid.epanet.load("town.inp").simulate()` (Rust `epanet::Inp`) gives pressures, flows and tank levels over a day. `set` changes one value and keeps the rest of the file. `remarks` lists what is not calculated.
 - [Python guide](https://hupe1980.github.io/pipegrid/docs/python/) — Build or load a network in Python. Read results as NumPy arrays or data frames in pandas or Polars.
 - [Network model and units](https://hupe1980.github.io/pipegrid/docs/model/) — Look up junctions, pipes, plants, consumer controls, JSON fields and result columns.
-- [Solver methods and equations](https://hupe1980.github.io/pipegrid/docs/methods/) — How pipegrid computes pressure, flow, temperature, transport delays and gas properties, with sources for the equations.
-- [Verification and benchmarks](https://hupe1980.github.io/pipegrid/docs/verification/) — Deviations from analytic solutions, pandapipes, OpenModelica, STANET, DESTEST, NIST and GERG-2008, with timings.
+- [Solver methods and equations](https://hupe1980.github.io/pipegrid/docs/methods/) — How pipegrid computes pressure, flow, temperature, transport delays and gas properties and water tanks, with sources for the equations.
+- [Verification and benchmarks](https://hupe1980.github.io/pipegrid/docs/verification/) — Deviations from analytic solutions, EPANET, pandapipes, OpenModelica, STANET, DESTEST, NIST and GERG-2008, with timings.
 - [Import pandapipes networks](https://hupe1980.github.io/pipegrid/docs/pandapipes/) — Load pandapipes networks and check supported components, units and model differences.
 - [Scope and model limits](https://hupe1980.github.io/pipegrid/docs/scope/) — Check supported fluids, network components, operating ranges and platforms.
 

@@ -1,0 +1,347 @@
+//! Water networks in EPANET's INP format: read, change, simulate, write.
+//!
+//! [`Inp`] is the file itself. Every line stays as it was read, comments and unknown sections
+//! included, so writing gives back what was read except for the values changed with
+//! [`Inp::set`]. [`Inp::simulate`] computes pressures and flows over the file's duration;
+//! [`Inp::remarks`] says what the file holds beyond that.
+//!
+//! ```
+//! use pipegrid::epanet::Inp;
+//!
+//! let mut inp = Inp::parse("
+//! [JUNCTIONS]
+//!  town   10   5
+//! [RESERVOIRS]
+//!  lake   60
+//! [PIPES]
+//!  main   lake  town  1000  150  120  ; laid 1978
+//! [OPTIONS]
+//!  Units LPS
+//! ")?;
+//! let day = inp.simulate()?;
+//! let before = day.node("town").unwrap().get("p_bar", 0).unwrap();
+//! inp.set("PIPES", "main", "diameter", "200")?;
+//! assert!(inp.simulate()?.node("town").unwrap().get("p_bar", 0).unwrap() > before);
+//! assert!(inp.to_string().contains("; laid 1978"));
+//! # Ok::<(), pipegrid::Error>(())
+//! ```
+//!
+//! The format and its meaning follow the manual (Rossman, L.A., Woo, H., Tryby, M., Shang, F.,
+//! Janke, R. & Haxton, T. (2020), EPANET 2.2 User Manual, EPA/600/R-20/133, Appendix C, and its
+//! edition for EPANET 2.3 by the Open Water Analytics community).
+#![deny(clippy::indexing_slicing)]
+
+mod model;
+mod run;
+
+use core::fmt;
+
+use crate::error::Error;
+use crate::limits::Limits;
+
+pub use run::{Change, Event, Row, Run, Series};
+
+const FORMAT: &str = "EPANET";
+
+/// The sections of the format.
+const SECTIONS: [&str; 30] = [
+    "TITLE",
+    "JUNCTIONS",
+    "RESERVOIRS",
+    "TANKS",
+    "PIPES",
+    "PUMPS",
+    "VALVES",
+    "CONTROLS",
+    "RULES",
+    "DEMANDS",
+    "SOURCES",
+    "EMITTERS",
+    "LEAKAGE",
+    "PATTERNS",
+    "CURVES",
+    "QUALITY",
+    "STATUS",
+    "ROUGHNESS",
+    "ENERGY",
+    "REACTIONS",
+    "MIXING",
+    "REPORT",
+    "TIMES",
+    "OPTIONS",
+    "COORDINATES",
+    "VERTICES",
+    "LABELS",
+    "BACKDROP",
+    "TAGS",
+    "END",
+];
+
+/// The fields of the sections [`Inp::set`] can change, in column order after the id.
+const FIELDS: [(&str, &[&str]); 6] = [
+    ("JUNCTIONS", &["elevation", "demand", "pattern"]),
+    ("RESERVOIRS", &["head", "pattern"]),
+    (
+        "TANKS",
+        &[
+            "elevation",
+            "initial_level",
+            "min_level",
+            "max_level",
+            "diameter",
+            "min_volume",
+            "volume_curve",
+            "overflow",
+        ],
+    ),
+    ("PIPES", &["from", "to", "length", "diameter", "roughness", "minor_loss", "status"]),
+    ("VALVES", &["from", "to", "diameter", "type", "setting", "minor_loss"]),
+    ("STATUS", &["status"]),
+];
+
+/// Something a file holds that [`Inp::simulate`] does not calculate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Remark {
+    /// The section, such as `QUALITY`.
+    pub section: String,
+    /// The first line it is on, counted from 1.
+    pub line: usize,
+    /// What it is.
+    pub what: String,
+    /// Whether pressures and flows depend on it. [`Inp::simulate`] then refuses the file.
+    pub blocks: bool,
+}
+
+impl fmt::Display for Remark {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let text = crate::error::escape(&self.what);
+        write!(f, "[{}] line {}: {text}", crate::error::escape(&self.section), self.line)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Line {
+    /// The text with its line ending.
+    text: String,
+    /// Index into [`SECTIONS`]; `None` before the first and in unknown sections.
+    section: Option<usize>,
+    /// The line opens its section.
+    header: bool,
+}
+
+/// An EPANET input file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Inp {
+    lines: Vec<Line>,
+    latin1: bool,
+    limits: Limits,
+}
+
+/// The tokens of a line before its comment, with their positions. A token in double quotes may
+/// hold blanks.
+fn tokens(text: &str) -> Vec<(std::ops::Range<usize>, &str)> {
+    let mut out = Vec::new();
+    let mut chars = text.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if c == ';' {
+            break;
+        }
+        if c.is_whitespace() {
+            continue;
+        }
+        let quoted = c == '"';
+        let mut end = text.len();
+        let mut closed = false;
+        while let Some(&(k, d)) = chars.peek() {
+            if quoted && d == '"' {
+                chars.next();
+                (end, closed) = (k, true);
+                break;
+            }
+            if !quoted && (d.is_whitespace() || d == ';') {
+                end = k;
+                break;
+            }
+            chars.next();
+        }
+        let start = if quoted { i + 1 } else { i };
+        let whole = if quoted { i..(end + usize::from(closed)) } else { i..end };
+        out.push((whole, text.get(start..end).unwrap_or_default().trim_end()));
+    }
+    out
+}
+
+/// The section a header names: any spelling that agrees in its first four letters.
+fn section(header: &str) -> Option<usize> {
+    let name: String =
+        header.trim_matches(['[', ']']).chars().take(4).collect::<String>().to_ascii_uppercase();
+    SECTIONS.iter().position(|s| name.len() >= 3 && s.get(..4).unwrap_or(s) == name)
+}
+
+impl Inp {
+    /// Read the text of an INP file.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Limit`] for a file above the default [`Limits`]; [`Error::Parse`] for text
+    /// without a section.
+    pub fn parse(text: &str) -> Result<Inp, Error> {
+        Inp::from_bytes_with(text.as_bytes(), &Limits::default())
+    }
+
+    /// Read a file's bytes: UTF-8, else Latin-1, in which it is written again.
+    ///
+    /// # Errors
+    ///
+    /// As [`Inp::parse`].
+    pub fn from_bytes(bytes: &[u8]) -> Result<Inp, Error> {
+        Inp::from_bytes_with(bytes, &Limits::default())
+    }
+
+    /// [`Inp::from_bytes`] with limits: `bytes` and `elements` of the file, `scenarios` for
+    /// the time steps of a simulation, `result_bytes` for its results.
+    ///
+    /// # Errors
+    ///
+    /// As [`Inp::parse`].
+    pub fn from_bytes_with(bytes: &[u8], limits: &Limits) -> Result<Inp, Error> {
+        limits.check_bytes(bytes.len())?;
+        let utf8 = std::str::from_utf8(bytes);
+        let latin1 = utf8.is_err();
+        let text = utf8.map_or_else(|_| bytes.iter().map(|b| char::from(*b)).collect(), str::to_owned);
+        let mut current = None;
+        let mut any = false;
+        let lines: Vec<Line> = text
+            .split_inclusive('\n')
+            .map(|line| {
+                let start = line.trim_start_matches('\u{feff}').trim();
+                let header = start.starts_with('[') && current != Some(SECTIONS.len() - 1);
+                if header {
+                    current = section(start.split(']').next().unwrap_or(start));
+                    any |= current.is_some();
+                }
+                Line { text: line.to_owned(), section: current, header }
+            })
+            .collect();
+        if !any {
+            return Err(Error::Parse { format: FORMAT, message: "no section such as [JUNCTIONS]".into() });
+        }
+        Ok(Inp { lines, latin1, limits: *limits })
+    }
+
+    /// The file as bytes, in the encoding it was read in.
+    #[must_use]
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let text = self.to_string();
+        if self.latin1 {
+            text.chars().map(|c| u8::try_from(c).unwrap_or(b'?')).collect()
+        } else {
+            text.into_bytes()
+        }
+    }
+
+    /// The data lines of a section: line number from 1 and tokens.
+    fn rows(&self, name: &str) -> impl Iterator<Item = (usize, Vec<&str>)> {
+        let wanted = SECTIONS.iter().position(|s| *s == name);
+        self.lines.iter().enumerate().filter(move |(_, l)| l.section == wanted && !l.header).filter_map(
+            |(i, l)| {
+                let row: Vec<&str> = tokens(&l.text).into_iter().map(|t| t.1).collect();
+                (!row.is_empty()).then_some((i + 1, row))
+            },
+        )
+    }
+
+    /// The position of a value: line and column (0 is the id).
+    fn find(&self, section: &str, id: &str, field: &str) -> Result<(usize, usize), Error> {
+        let no = |what: String| Error::Unsupported { what };
+        let name = section.to_ascii_uppercase();
+        let Some((name, fields)) = FIELDS.iter().find(|(s, _)| *s == name) else {
+            let known: Vec<&str> = FIELDS.iter().map(|f| f.0).collect();
+            return Err(no(format!(
+                "section {section:?} for single values; use one of {}",
+                known.join(", ")
+            )));
+        };
+        let Some(column) = fields.iter().position(|f| *f == field) else {
+            return Err(no(format!("field {field:?} of {name}; use one of {}", fields.join(", "))));
+        };
+        // The last line of an id is the one that counts.
+        let line = self.rows(name).filter(|(_, row)| row.first() == Some(&id)).last();
+        match line {
+            Some((line, _)) => Ok((line - 1, column + 1)),
+            None => Err(no(format!("{name} without a line for {id:?}"))),
+        }
+    }
+
+    /// A value of the file as it is written, in the file's units: section, id and field, such
+    /// as `("PIPES", "12", "diameter")`. `None` where the line ends before the field.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] names the sections, fields and ids there are.
+    pub fn get(&self, section: &str, id: &str, field: &str) -> Result<Option<&str>, Error> {
+        let (line, column) = self.find(section, id, field)?;
+        Ok(self.lines.get(line).and_then(|l| tokens(&l.text).get(column).map(|t| t.1)))
+    }
+
+    /// Change a value, in the file's units. The rest of the line stays as it is. The value is
+    /// checked by the next [`simulate`](Inp::simulate).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Unsupported`] for a section, id or field that does not exist, a field whose
+    /// left neighbour is missing on the line, and a value that is empty or holds a quote, a
+    /// semicolon or a line break.
+    pub fn set(&mut self, section: &str, id: &str, field: &str, value: &str) -> Result<(), Error> {
+        let (line, column) = self.find(section, id, field)?;
+        if value.trim().is_empty() || value.contains(['"', ';']) || value.chars().any(char::is_control) {
+            return Err(Error::Unsupported { what: format!("the value {value:?} in an INP file") });
+        }
+        let value =
+            if value.contains(char::is_whitespace) { format!("\"{value}\"") } else { value.to_owned() };
+        let Some(line) = self.lines.get_mut(line) else { return Ok(()) };
+        let found = tokens(&line.text);
+        let (range, new) = match (found.get(column), found.last()) {
+            (Some((range, _)), _) => {
+                // Columns to the right keep their place where the blanks allow it.
+                let (old, new) = (range.len(), value.chars().count());
+                let blanks =
+                    line.text.get(range.end..).map_or(0, |r| r.len() - r.trim_start_matches(' ').len());
+                let take = new.saturating_sub(old).min(blanks.saturating_sub(1));
+                let pad = if blanks > 0 { old.saturating_sub(new) } else { 0 };
+                (range.start..range.end + take, format!("{value}{}", " ".repeat(pad)))
+            }
+            (None, Some((last, _))) if found.len() == column => (last.end..last.end, format!("  {value}")),
+            _ => {
+                let what =
+                    format!("{field:?} on a line of {} values: set the fields before it first", found.len());
+                return Err(Error::Unsupported { what });
+            }
+        };
+        line.text.replace_range(range, &new);
+        self.latin1 &= value.chars().all(|c| u8::try_from(c).is_ok());
+        Ok(())
+    }
+
+    /// What the file holds that [`Inp::simulate`] does not calculate, in file order. Titles,
+    /// coordinates and other data for drawing are not listed. Everything is kept on writing.
+    #[must_use]
+    pub fn remarks(&self) -> Vec<Remark> {
+        model::remarks(self)
+    }
+}
+
+impl std::str::FromStr for Inp {
+    type Err = Error;
+
+    fn from_str(text: &str) -> Result<Inp, Error> {
+        Inp::parse(text)
+    }
+}
+
+/// The file's text.
+impl fmt::Display for Inp {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.lines.iter().try_for_each(|l| f.write_str(&l.text))
+    }
+}

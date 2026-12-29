@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.11.0 (2026-12-29)
+
+### Breaking changes
+
+- A pump beyond the end of its curve has no lift; it had a negative one.
+- pandapipes import uses the file's `ambient_temperature`. Text in place of a flag, fractional
+  junction references and property tables of unequal length are refused.
+- Supply searches, scores and calibrations refuse `keep`, `columns` and `max_output_bytes`.
+- Python: numbers out of range raise `ValueError` and unknown junctions `IndexError`, not
+  `OverflowError`. `BatchTable` has no public constructor.
+- Rust: new variants `Kind::Reservoir`, `Kind::Tank` and `Error::At`, new field
+  `Limits::result_bytes`; `Error::kind` is not `const`.
+
+### Added
+
+- Simulate, change and write water networks in EPANET's INP format: `pipegrid::epanet`, Python
+  `pipegrid.epanet`. Tanks, pumps, check valves, demand patterns, controls and three friction
+  formulas. `remarks` lists what a file holds that is not calculated.
+
+### Fixed
+
+- Networks with small consumers at a fixed return temperature could be reported as infeasible or not
+  converged.
+- Calibrations on good data could fail with `NotConverged`.
+- A series with a time step could end at a step that needs more than 100 coupling iterations.
+- A custom fluid with a steep peak of heat capacity could give a wrong heat balance.
+- pipegrid JSON that contains the text `_class` could be taken for a pandapipes file.
+- Python: `to_polars` gives name columns the type `String`.
+
 ## 0.10.0 (2026-12-28)
 
 ### Breaking changes

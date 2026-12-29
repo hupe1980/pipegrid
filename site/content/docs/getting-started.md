@@ -80,7 +80,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 [The model](@/docs/model.md) describes the JSON format; [Import pandapipes networks](@/docs/pandapipes.md)
-what is read from a pandapipes file.
+what is read from a pandapipes file. [EPANET files](@/docs/water.md) have a reader of their own.
 
 ## Results
 
@@ -117,7 +117,8 @@ assert_eq!(err.problems().len(), 2);
 | `Infeasible` | the network cannot work as specified: a return temperature above the supply, a pressure below vacuum or at which the water would boil, two fixed pressures joined without loss |
 | `NotConverged` | a stage missed its tolerance; names the stage, iteration, residual and worst element |
 | `Interrupted` | an earlier step of a series with a time step failed, so this one has no start |
-| `Cancelled` | a batch, search or calibration was stopped from outside |
+| `At` | the simulation of an [EPANET file](@/docs/water.md) failed at the time it names |
+| `Cancelled` | a batch, search, calibration or simulation was stopped from outside |
 | `Parse`, `Limit`, `Unsupported` | a file cannot be read, is too large, or uses a component pipegrid does not model |
 
 A part of the network without demand and without a pressure reference is not an error:

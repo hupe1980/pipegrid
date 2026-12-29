@@ -1,6 +1,6 @@
 +++
 title = "Verification and benchmarks"
-description = "How pipegrid compares with analytic solutions, pandapipes, OpenModelica, STANET, DESTEST, NIST and GERG-2008, with timings."
+description = "How pipegrid compares with analytic solutions, EPANET, pandapipes, OpenModelica, STANET, DESTEST, NIST and GERG-2008, with timings."
 weight = 40
 +++
 
@@ -48,6 +48,29 @@ the headers disagree about endpoints.
 
 The spread includes differences in model assumptions. Agreement between simulations
 cannot establish accuracy against field measurements.
+
+## EPANET
+
+EPANET 2.3.5 calculates each file over 24 hours, and CI repeats its run. The suite fails when any node or link
+at any report time is further away than the tolerance.
+
+| Network | Covers | Largest deviation | Tolerance |
+|---|---|---|---|
+| Net1, Net2, Net3 (EPANET's examples) | Hazen-Williams, tanks, pumps, controls, patterns | 0.6 mm, 0.03 L/s | 2 mm, 0.05 L/s |
+| Pumps and valves | check valves, pump curves, constant power, speeds | 2.7 mm, 0.003 L/s | 5 mm, 0.01 L/s |
+| Tanks | full, empty, overflow, pressure control | 1.1 mm, 0.007 L/s | 2 mm, 0.02 L/s |
+| Darcy-Weisbach | | 23 mm, 0.19 L/s | 30 mm, 0.25 L/s |
+| Chezy-Manning | | 39 mm, 0.19 L/s | 50 mm, 0.25 L/s |
+
+The last two differ by choice: pipegrid solves the Colebrook-White equation, EPANET
+approximates it by Swamee and Jain's formula, and EPANET rounds Manning's constant, which makes its
+friction 0.6 % smaller.
+
+Two results of EPANET 2.3.5 are not reproduced. In a file with metric units, a pump of constant
+power delivers 1.341 times its kW, the ratio of kW to horsepower; the comparison corrects for
+it. A tank can go on emptying or filling for one step after it is empty or full
+([issue 936](https://github.com/OpenWaterAnalytics/EPANET/issues/936)); the tank networks use
+steps of 10 seconds, which bounds it.
 
 ## Transport delays
 
@@ -147,6 +170,9 @@ Run `just speed` and `just speed-pandapipes` to compare on your hardware.
 | Gas | 2,559 | 4 ms | 19 ms |
 | Gas, six-component GERG-2008 mixture | 2,559 | 6 ms | |
 | Heat, a year of hours with transport delays | 488 | 7 s | |
+
+A day of EPANET's largest example, Net3 with 97 nodes, takes 2.7 ms from Python. EPANET 2.3.5
+needs 0.9 ms for it, reading the file included.
 
 The Rust benchmark averages ten solves after warm-up. The Python comparison uses the median of
 seven `pipeflow` calls; installing numba does not change it.

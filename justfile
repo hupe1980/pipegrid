@@ -55,6 +55,10 @@ oracle-gerg:
     CARGO_TARGET_DIR=target/gerg cargo run -q --locked --manifest-path oracle/gerg/Cargo.toml > target/gerg.csv
     mv target/gerg.csv tests/data/gerg.csv
 
+# Rewrite the EPANET answers in tests/data/epanet; `--check` compares EPANET with them (needs uv).
+oracle-water *args:
+    uv run --no-project --python 3.11 --with owa-epanet==2.3.5 python oracle/water.py {{args}}
+
 # pandapipes on the networks `just speed` times (needs uv).
 speed-pandapipes:
     uv run --project oracle python oracle/speed.py

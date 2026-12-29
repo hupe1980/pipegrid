@@ -11,7 +11,7 @@ use pipegrid::units::celsius;
 use pipegrid::{
     Batch, BatchSolution as RsBatchSolution, Cancel, Component, ElementRef, Error as RsError, Group,
     JunctionId, Kind, Limits, Network as RsNetwork, Options, PlantId, Quantity, Score, Sensor, SetBy,
-    Solution as RsSolution, Summary, SupplyCurve as RsSupplyCurve, SupplySearch, Table, Values,
+    Solution as RsSolution, Summary, SupplyCurve as RsSupplyCurve, SupplySearch, Table, Values, epanet,
 };
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::Duration;
@@ -126,6 +126,12 @@ fn attributes(py: Python<'_>, value: &Bound<'_, PyAny>, e: &RsError) -> PyResult
         problems.append(d)?;
     }
     value.setattr("problems", problems)?;
+    // The simulation of a water network says when it failed.
+    let (e, time_s) = match e {
+        RsError::At { time_s, error } => (&**error, Some(*time_s)),
+        e => (e, None),
+    };
+    value.setattr("time_s", time_s)?;
     match e {
         RsError::Limit { what, limit, actual } => {
             value.setattr("what", *what)?;
@@ -159,7 +165,8 @@ fn attributes(py: Python<'_>, value: &Bound<'_, PyAny>, e: &RsError) -> PyResult
 /// attributes.
 fn to_py(py: Python<'_>, e: &RsError) -> PyErr {
     let message = e.to_string();
-    let err = match e {
+    let cause = if let RsError::At { error, .. } = e { &**error } else { e };
+    let err = match cause {
         RsError::Parse { .. } => ParseError::new_err(message),
         RsError::Limit { .. } => LimitError::new_err(message),
         RsError::Unsupported { .. } => UnsupportedError::new_err(message),
@@ -190,19 +197,26 @@ fn options((pressure, temperature, iterations, couplings): RawOptions) -> Option
     }
 }
 
-/// Run `f` on `batch` without the GIL. Signals are looked at while it runs: Ctrl-C cancels the
-/// batch and raises `KeyboardInterrupt`.
+/// Run `f` on `batch` without the GIL, until Ctrl-C.
 fn run<T: Send>(
     py: Python<'_>,
     batch: Batch,
     f: impl FnOnce(&Batch) -> Result<T, RsError> + Send,
 ) -> PyResult<T> {
-    let cancel = Cancel::new();
-    let batch = &batch.cancel_on(&cancel);
+    interruptible(py, |cancel| f(&batch.cancel_on(cancel)))
+}
+
+/// Run `f` without the GIL. Signals are looked at while it runs: Ctrl-C cancels it and raises
+/// `KeyboardInterrupt`.
+fn interruptible<T: Send>(
+    py: Python<'_>,
+    f: impl FnOnce(&Cancel) -> Result<T, RsError> + Send,
+) -> PyResult<T> {
+    let cancel = &Cancel::new();
     py.detach(|| {
         std::thread::scope(|scope| {
             let (done, finished) = mpsc::channel();
-            scope.spawn(move || done.send(f(batch)));
+            scope.spawn(move || done.send(f(cancel)));
             loop {
                 match finished.recv_timeout(Duration::from_millis(50)) {
                     Ok(result) => return result.map_err(|e| Python::attach(|py| to_py(py, &e))),
@@ -231,9 +245,9 @@ fn i64_bytes<'py>(py: Python<'py>, values: impl IntoIterator<Item = i64>) -> Bou
 }
 
 /// A column of a table: name, dtype, and bytes for numbers and flags or a list for text.
-type RawTableColumn<'py> = (&'static str, &'static str, Bound<'py, PyAny>);
+type RawColumn<'py> = (&'static str, &'static str, Bound<'py, PyAny>);
 
-fn raw_table<'py>(py: Python<'py>, table: &Table) -> PyResult<Vec<RawTableColumn<'py>>> {
+fn raw_table<'py>(py: Python<'py>, table: &Table) -> PyResult<Vec<RawColumn<'py>>> {
     table
         .columns
         .iter()
@@ -337,9 +351,6 @@ fn output(mut batch: Batch, keep: Option<Vec<String>>, columns: Option<Selection
     Ok(batch)
 }
 
-/// A column as it crosses: (name, dtype, payload).
-type RawColumn<'py> = (&'static str, &'static str, Bound<'py, PyAny>);
-
 /// Validate before allocating any result columns or slicing a scenario list.
 fn scenario_range(len: usize, k: Option<usize>) -> PyResult<std::ops::Range<usize>> {
     match k {
@@ -400,6 +411,94 @@ mod _native {
         let d = Limits::default();
         m.add("MAX_BYTES", d.bytes)?;
         m.add("MAX_ELEMENTS", d.elements)
+    }
+
+    /// An EPANET input file.
+    #[pyclass(module = "pipegrid._native", frozen)]
+    struct Inp(Mutex<epanet::Inp>);
+
+    impl Inp {
+        fn get(&self) -> epanet::Inp {
+            self.0.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        }
+    }
+
+    /// Nodes or links over time: times, ids, kinds and columns as bytes.
+    type RawSeries<'py> =
+        (Vec<u32>, Vec<String>, Vec<&'static str>, Vec<(&'static str, Bound<'py, PyBytes>)>);
+
+    fn raw_series<'py>(py: Python<'py>, s: epanet::Series) -> RawSeries<'py> {
+        let columns = s.columns.into_iter().map(|c| (c.name, f64_bytes(py, c.values))).collect();
+        (s.times_s, s.ids, s.kinds.into_iter().map(Kind::as_str).collect(), columns)
+    }
+
+    #[pymethods]
+    impl Inp {
+        #[new]
+        #[pyo3(signature = (data, max_bytes=None, max_elements=None))]
+        fn new(
+            py: Python<'_>,
+            data: &[u8],
+            max_bytes: Option<u64>,
+            max_elements: Option<u64>,
+        ) -> PyResult<Inp> {
+            epanet::Inp::from_bytes_with(data, &limits(max_bytes, max_elements))
+                .map(|inp| Inp(Mutex::new(inp)))
+                .map_err(|e| to_py(py, &e))
+        }
+
+        fn copy(&self) -> Inp {
+            Inp(Mutex::new(self.get()))
+        }
+
+        fn to_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
+            PyBytes::new(py, &self.get().to_bytes())
+        }
+
+        fn text(&self) -> String {
+            self.get().to_string()
+        }
+
+        fn value(&self, py: Python<'_>, section: &str, id: &str, field: &str) -> PyResult<Option<String>> {
+            self.get().get(section, id, field).map(|v| v.map(str::to_owned)).map_err(|e| to_py(py, &e))
+        }
+
+        fn set(&self, py: Python<'_>, section: &str, id: &str, field: &str, value: &str) -> PyResult<()> {
+            let result = self.0.lock().unwrap_or_else(PoisonError::into_inner).set(section, id, field, value);
+            result.map_err(|e| to_py(py, &e))
+        }
+
+        /// Section, line, what and whether it blocks a simulation.
+        fn remarks(&self) -> Vec<(String, usize, String, bool)> {
+            self.get().remarks().into_iter().map(|r| (r.section, r.line, r.what, r.blocks)).collect()
+        }
+
+        /// Nodes, links, events (time, kind, id, change), volumes and the number of steps.
+        #[allow(clippy::type_complexity)]
+        fn simulate<'py>(
+            &self,
+            py: Python<'py>,
+            solver: RawOptions,
+        ) -> PyResult<(
+            RawSeries<'py>,
+            RawSeries<'py>,
+            Vec<(u32, &'static str, String, String)>,
+            (f64, f64, f64, f64),
+            usize,
+        )> {
+            let (inp, solver) = (self.get(), options(solver));
+            let run = interruptible(py, |cancel| inp.simulate_with(&solver, cancel))?;
+            let events = run.events.into_iter().map(|e| {
+                (e.time_s, e.element.kind.as_str(), e.element.name.unwrap_or_default(), e.change.to_string())
+            });
+            Ok((
+                raw_series(py, run.nodes),
+                raw_series(py, run.links),
+                events.collect(),
+                (run.supplied_m3, run.drawn_m3, run.stored_m3, run.spilled_m3),
+                run.steps,
+            ))
+        }
     }
 
     /// A network being built or loaded. A solve works on a snapshot, so another thread may go on
@@ -651,7 +750,7 @@ mod _native {
         }
 
         /// One table as (column, dtype, payload) triples.
-        fn table<'py>(&self, py: Python<'py>, name: &str) -> PyResult<Vec<RawTableColumn<'py>>> {
+        fn table<'py>(&self, py: Python<'py>, name: &str) -> PyResult<Vec<RawColumn<'py>>> {
             raw_table(py, &py.detach(|| table_kind(name).map(|k| self.0.table(k)))?)
         }
 
@@ -661,7 +760,7 @@ mod _native {
             py: Python<'py>,
             junction: usize,
             from: bool,
-        ) -> PyResult<Option<Vec<RawTableColumn<'py>>>> {
+        ) -> PyResult<Option<Vec<RawColumn<'py>>>> {
             self.known(junction)?;
             let id = JunctionId::from_index(junction);
             let route = py.detach(|| if from { self.0.route_from(id) } else { self.0.route_to(id) });

@@ -1,17 +1,17 @@
 cff-version: 1.2.0
 message: "If you use pipegrid in research, please cite it as below."
 type: software
-title: "pipegrid: simulation of district heating and gas networks"
+title: "pipegrid: simulation of district heating, gas and water networks"
 abstract: >-
-  Hydraulic and thermal simulation of district heating and gas networks in
+  Hydraulic and thermal simulation of district heating, gas and water networks in
   Rust and Python: pressures, flows, heat losses, transport delays, service
-  margins, calibration from sensors, and natural gas and hydrogen blends.
+  margins, calibration from sensors, natural gas and hydrogen blends, and EPANET files.
 authors:
   - family-names: Hübner
     given-names: Frank
     alias: hupe1980
-version: 0.10.0
-date-released: 2026-12-28
+version: 0.11.0
+date-released: 2026-12-29
 license:
   - MIT
   - Apache-2.0
@@ -29,4 +29,6 @@ keywords:
   - gas quality
   - hydrogen
   - supply temperature
+  - water distribution
+  - EPANET
   - pandapipes

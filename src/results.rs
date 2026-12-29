@@ -493,9 +493,7 @@ impl Table {
                     }
                     Values::Text(v) => {
                         if let Some(Some(s)) = v.get(row) {
-                            out.push('"');
-                            out.push_str(&s.replace('"', "\"\""));
-                            out.push('"');
+                            out.push_str(&csv_text(s));
                         }
                     }
                 }
@@ -755,7 +753,14 @@ mod tables {
                     col("heat_kw", f(&s.consumers, |r| r.heat.kw())),
                 ],
             },
-            Kind::Network | Kind::Fluid => Table { name: kind.as_str(), columns: Vec::new() },
+            Kind::Network | Kind::Fluid | Kind::Reservoir | Kind::Tank => {
+                Table { name: kind.as_str(), columns: Vec::new() }
+            }
         }
     }
+}
+
+/// Text as a quoted CSV field (RFC 4180, §2).
+pub(crate) fn csv_text(text: &str) -> String {
+    format!("\"{}\"", text.replace('"', "\"\""))
 }
