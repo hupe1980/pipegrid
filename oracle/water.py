@@ -69,13 +69,15 @@ def answers(path: Path) -> dict:
 
 
 def difference(a, b, at="") -> str | None:
-    """Where two answers differ, beyond the last digits EPANET's builds disagree in."""
+    """Where two answers differ, beyond the last digits EPANET's builds disagree in: up to
+    0.0002 L/s and 0.02 mm between Linux and macOS, at control valves."""
     if isinstance(a, dict) and a.keys() == b.keys():
         pairs = ((a[k], b[k], f"{at}/{k}") for k in a if k != "epanet")
     elif isinstance(a, list) and len(a) == len(b):
         pairs = ((x, y, f"{at}[{i}]") for i, (x, y) in enumerate(zip(a, b)))
     elif isinstance(a, float):
-        return f"{at}: {a}, stored {b}" if abs(a - b) > max(1e-4, 1e-5 * abs(a)) else None
+        least = 1e-4 if at.startswith("/head_m") else 5e-4
+        return f"{at}: {a}, stored {b}" if abs(a - b) > max(least, 1e-5 * abs(a)) else None
     else:
         return f"{at}: {a}, stored {b}" if a != b else None
     return next(filter(None, (difference(*p) for p in pairs)), None)

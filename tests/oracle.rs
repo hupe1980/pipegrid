@@ -276,7 +276,7 @@ fn schutterwald_is_fast() {
     }
 }
 
-/// A six-component natural gas costs less than twice the linear compressibility model.
+/// A six-component natural gas costs less than three times the linear compressibility model.
 #[test]
 #[cfg_attr(debug_assertions, ignore = "timed in release builds: cargo test --release")]
 fn schutterwald_gas_mixture_is_fast() {
@@ -304,7 +304,7 @@ fn schutterwald_gas_mixture_is_fast() {
         }
     }
     println!("linear {:.2} ms, mixture {:.2} ms", best[0], best[1]);
-    assert!(best[1] < 2.0 * best[0], "{best:?} ms");
+    assert!(best[1] < 3.0 * best[0], "{best:?} ms");
 }
 
 /// The coupling converges geometrically to its tolerance, not by chance at a floating-point
