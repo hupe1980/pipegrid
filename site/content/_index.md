@@ -84,7 +84,7 @@ link = "@/docs/gas.md"
 
 [[extra.features]]
 title = "Simulate EPANET water networks"
-text = "Run an INP file with tanks, pumps and patterns over a day. Change a pipe and save the file with its comments."
+text = "Run an INP file with tanks, pumps, control valves and rules over a day. Change a pipe and save the file with its comments."
 link = "@/docs/water.md"
 
 [[extra.features]]
@@ -115,7 +115,11 @@ a = "lowest_supply searches between two temperatures with a default tolerance of
 
 [[extra.faq]]
 q = "Can pipegrid run EPANET INP files?"
-a = "Yes, in Rust and Python, with tanks, pumps, patterns and simple controls. It agrees with EPANET 2.3.5 within 2 mm of head on EPANET's three examples. Files with pressure control valves, rules, emitters or leakage are refused, naming the line."
+a = "Yes, in Rust and Python, without installing EPANET: tanks, pumps, every control valve, patterns, rules, emitters and pressure-driven demand. It agrees with EPANET 2.3.5 within 2 mm of head on EPANET's three examples. Water quality is not calculated, and files with pipe leakage are refused."
+
+[[extra.faq]]
+q = "How does pipegrid compare with pandapipes?"
+a = "pipegrid loads pandapipes networks and is checked against pandapipes on 55 of them. It solves a water network of 2,559 junctions in 3 ms, pandapipes 0.19 in 23 ms on the same machine. It adds the lowest supply temperature, calibration from sensors and EPANET files; compressors and heat exchangers are left to pandapipes."
 
 [[extra.faq]]
 q = "Which gases does pipegrid support?"

@@ -36,7 +36,7 @@ def test_invalid_selector(ring: pipegrid.Network) -> None:
     for index in (-1, 1, 2**100):
         with pytest.raises(IndexError, match="plants"):
             ring.element("plants", index)
-    for invalid in (False, np.bool_(True), 0.1, "0"):
+    for invalid in (False, np.bool_(True), 0.1):
         with pytest.raises(TypeError):
             ring.element("plants", invalid)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="no table"):
@@ -92,8 +92,7 @@ def test_update_replaces_a_control() -> None:
     assert "lift_bar" not in net.element("plants", 0)
     assert net.element("pumps", 0)["lift_bar"] == [2, 0, 0]
     with pytest.raises(pipegrid.InvalidNetworkError, match=r"consumer 0.*exactly one"):
-        net.update("consumers", 0, dt_k=20, return_c=40, mdot_kg_per_s=None, heat_kw=1)
-        net.update("consumers", 0, return_c=None)
+        net.update("consumers", 0, dt_k=None)
 
 
 def test_a_refused_update_changes_nothing(ring: pipegrid.Network) -> None:
@@ -119,3 +118,31 @@ def test_every_kind_of_element_updates(ring: pipegrid.Network) -> None:
         ring.update(table, 0, name="renamed")
         before[table][0]["name"] = "renamed"
         assert json.loads(ring.to_json()) == before
+
+
+def test_a_unique_name_stands_for_an_id(ring: pipegrid.Network) -> None:
+    school = ring.junction(name="school")
+    assert ring.index("junctions", "school") == school == ring.index("junctions", school)
+    ring.update("junctions", "school", elevation_m=7)
+    assert ring.element("junctions", "school")["elevation_m"] == 7
+    with pytest.raises(KeyError, match="no elements of junctions are named 'pool'"):
+        ring.update("junctions", "pool", elevation_m=7)
+    ring.junction(name="school")
+    with pytest.raises(KeyError, match="2 elements of junctions"):
+        ring.element("junctions", "school")
+
+
+def test_controls_exclude_each_other(ring: pipegrid.Network) -> None:
+    before = ring.to_json()
+    with pytest.raises(TypeError, match="dt_k and return_c exclude"):
+        ring.update("consumers", 0, dt_k=20, return_c=40)
+    assert ring.to_json() == before
+
+
+def test_the_ambient_temperature_can_change(ring: pipegrid.Network) -> None:
+    cold = ring.copy()
+    cold.ambient_c = -5
+    assert (cold.ambient_c, ring.ambient_c) == (-5, 8)
+    assert cold.solve().summary["heat_loss_kw"] > ring.solve().summary["heat_loss_kw"]
+    with pytest.raises(AttributeError):
+        ring.ambient = 5  # type: ignore[attr-defined]

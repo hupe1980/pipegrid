@@ -50,14 +50,14 @@ fn values(s: &Solution) -> Vec<f64> {
 #[test]
 fn heat_network() {
     let net = pandapipes(include_str!("data/oracle/schutterwald_heat_stanet.json"));
-    check("schutterwald heat", &values(&net.solve().unwrap()), 0x5f88_0fbd_c241_8e57);
+    check("schutterwald heat", &values(&net.solve().unwrap()), 0xee0f_0355_f151_fc5d);
 }
 
 /// The Schutterwald gas network: a linear K number, the atmosphere by height.
 #[test]
 fn gas_network() {
     let net = pandapipes(include_str!("data/oracle/schutterwald_gas.json"));
-    check("schutterwald gas", &values(&net.solve().unwrap()), 0xf77b_60e2_a601_9329);
+    check("schutterwald gas", &values(&net.solve().unwrap()), 0x5bbc_001d_d0aa_6fa7);
 }
 
 /// Natural gas with hydrogen at 70 bar: the GERG equation's powers, exponentials and root.
@@ -74,7 +74,7 @@ fn gas_mixture() {
     net.add(Feed::gas(a, bar(70.0)));
     net.add(Pipe::new(a, b, m(2000.0), mm(100.0)));
     net.add(Sink::new(b, kg_per_s(2.5)));
-    check("gas mixture", &values(&net.solve().unwrap()), 0x215b_3d8a_e5f6_1427);
+    check("gas mixture", &values(&net.solve().unwrap()), 0x8714_0c83_da07_0eb1);
 }
 
 /// Hydrogen met halfway in a loop: the mixing system, calorific values by mole.
@@ -95,7 +95,7 @@ fn gas_quality() {
         let gas = sol.gas(j).unwrap();
         all.extend([gas.fraction(Component::Hydrogen), gas.wobbe_index().unwrap().0]);
     }
-    check("gas quality", &all, 0x4ed4_3875_ebb9_7f7b);
+    check("gas quality", &all, 0x8023_e547_aa6f_8994);
 }
 
 /// A day of the lowest supply temperature on the Schutterwald heat network, every consumer
@@ -115,7 +115,7 @@ fn supply_search() {
         .lowest_supply(&batch, &SupplySearch::new(celsius(55.0), celsius(95.0)), &Options::default())
         .unwrap();
     let supply: Vec<f64> = (0..24).map(|k| curve.supply(k).unwrap().0).collect();
-    check("supply search", &supply, 0x5758_1c0e_aff3_7475);
+    check("supply search", &supply, 0xaebf_63c8_96ef_8d55);
 }
 
 /// Six hours of transport delays in the Schutterwald heat network after a colder plant and a
@@ -130,7 +130,7 @@ fn transport_delays() {
         .broadcast(Kind::Consumer, "heat_factor", &(0..net.consumers.len()).collect::<Vec<_>>(), factors)
         .time_step(std::time::Duration::from_secs(900));
     let run = net.solve_batch(&batch, &Options::default()).unwrap();
-    check("transport delays", &values(&run.solution(23).unwrap()), 0x6a4c_262f_7db5_bc2a);
+    check("transport delays", &values(&run.solution(23).unwrap()), 0x203a_d6ea_2ab2_d59b);
 }
 
 #[test]
@@ -181,7 +181,7 @@ fn open_boundary_heat() {
     let flux = summary.boundary_heat.unwrap().0;
     let residual = summary.heat_residual().unwrap().0;
     assert!(residual.abs() < 1e-6);
-    check("open boundary heat", &[flux, residual], 0x8d9a_ebb6_f4fb_c401);
+    check("open boundary heat", &[flux, residual], 0xd6e9_2308_fd54_f441);
 }
 
 /// A day of EPANET's third example: Hazen–Williams powers, pump curves, tanks and controls.
@@ -191,5 +191,5 @@ fn water_network() {
     let run = inp.simulate().unwrap();
     let mut all = run.nodes.column("head_m").unwrap().to_vec();
     all.extend(run.links.column("flow_l_per_s").unwrap());
-    check("water", &all, 0xbf5e_0f19_7577_fc74);
+    check("water", &all, 0x7996_81ef_bc79_9653);
 }

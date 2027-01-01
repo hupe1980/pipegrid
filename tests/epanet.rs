@@ -2,8 +2,8 @@
 // Test inputs and references may use the platform's functions; the crate does not.
 #![allow(clippy::disallowed_methods)]
 
-use pipegrid::epanet::{Change, Inp, Run};
-use pipegrid::{Cancel, Error, Kind, Limits, Options};
+use pipegrid::epanet::{Change, Inp, Options, Run};
+use pipegrid::{Cancel, Error, Kind, Limits};
 
 struct Case {
     run: Run,
@@ -76,6 +76,37 @@ fn check_valves_pumps_and_valves() {
 }
 
 #[test]
+fn pressure_reducing_valves() {
+    check("prv", 24, 0.001, 0.005);
+    // Over the day a valve throttles, stands fully open and is closed by the pressure behind it.
+    let run = case("prv").run;
+    let at = |id: &str, k: usize| {
+        let l = run.link(id).unwrap();
+        [l.get("flow_l_per_s", k).unwrap(), l.get("headloss_m", k).unwrap(), l.get("open", k).unwrap()]
+    };
+    let outlet = |k: usize| run.node("A1").unwrap().get("head_m", k).unwrap();
+    assert!((outlet(0) - (12.0 + 45.0)).abs() < 1e-4 && at("zone", 0)[1] > 1.0);
+    assert!(outlet(12) < 12.0 + 70.0 && at("zone", 12)[0] > 1.0 && at("zone", 12)[1] < 0.1);
+    let [flow, loss, open] = at("second", 20);
+    assert!(flow == 0.0 && loss.abs() > 0.1 && open == 0.0, "{flow} {loss} {open}");
+}
+
+#[test]
+fn every_control_valve() {
+    check("valves", 24, 0.002, 0.01);
+}
+
+#[test]
+fn rules_over_a_day() {
+    check("rules", 24, 0.002, 0.01);
+}
+
+#[test]
+fn demand_that_depends_on_pressure() {
+    check("pressure", 24, 0.002, 0.01);
+}
+
+#[test]
 fn full_empty_and_spilling_tanks() {
     check("tanks", 24, 0.002, 0.02);
 }
@@ -92,7 +123,8 @@ fn darcy_weisbach() {
     check("darcy", 24, 0.03, 0.25);
 }
 
-const FILES: [&str; 7] = ["Net1", "Net2", "Net3", "devices", "tanks", "darcy", "manning"];
+const FILES: [&str; 11] =
+    ["Net1", "Net2", "Net3", "devices", "tanks", "prv", "valves", "rules", "pressure", "darcy", "manning"];
 
 fn text(name: &str) -> String {
     std::fs::read_to_string(format!("{}/tests/data/epanet/{name}.inp", env!("CARGO_MANIFEST_DIR"))).unwrap()
@@ -174,11 +206,7 @@ fn what_is_not_calculated_is_said() {
     assert!(remarks.iter().all(|r| !r.blocks));
     assert!(remarks.windows(2).all(|w| w[0].line <= w[1].line));
     for (more, says) in [
-        ("[VALVES]\n v lake town 100 PRV 40 0", "the PRV v"),
-        ("[RULES]\n RULE 1", "rule-based controls"),
-        ("[EMITTERS]\n town 0.5", "outflow that depends on pressure at town"),
-        ("[LEAKAGE]\n main 0.1 0", "leakage from pipes at main"),
-        (" Demand Model PDA", "demand that depends on pressure"),
+        ("[LEAKAGE]\n main 0.1 0", "leakage from pipe main"),
         (" Turbo 3", "an option pipegrid does not know"),
         ("[SURPRISE]\n town 1", "a section pipegrid does not know"),
         ("[ROUGHNESS]\n main 100", "roughness values"),
@@ -212,7 +240,7 @@ fn what_is_not_calculated_is_said() {
     // Without effect: no emitter, a valve held open, a disabled control.
     for more in [
         "[EMITTERS]\n town 0",
-        "[VALVES]\n v lake town 100 PRV 40 0\n[STATUS]\n v Open",
+        "[VALVES]\n v lake town 100 PSV 40 0\n[STATUS]\n v Open",
         "[CONTROLS]\n LINK main CLOSED AT TIME 0 DISABLED",
         " Demand Model DDA",
     ] {
@@ -235,7 +263,6 @@ fn every_problem_is_reported_with_its_line() {
         "is the node it starts from (line 8)",
         "names the curve \"c\", which does not exist (line 10)",
         "is not a control (line 12)",
-        "must be a positive time step (line 14)",
         "holds no time: Duration 1:75 (line 15)",
         "`headloss` is \"X\" (line 18)",
     ] {
@@ -276,6 +303,17 @@ fn one_pipe_by_hand() {
     let loss = 10.667 * 120f64.powf(-1.852) * 0.15f64.powf(-4.871) * 1000.0 * 0.005f64.powf(1.852);
     let head = pressure(&small("")) * 1e5 / 9806.65;
     assert!((head - (50.0 - loss)).abs() < 1e-3, "{head} {loss}");
+}
+
+/// Two old spellings in widely copied files.
+#[test]
+fn old_options_are_read() {
+    let with = |options: &str| pressure(&small(&format!("[OPTIONS]\n {options}\n")));
+    let expected = with("Units LPS");
+    assert_eq!(with("Units SI"), expected);
+    assert_eq!(with("Units LPS\n Specific Viscosity 1"), expected);
+    let t = small("[OPTIONS]\n Specific Viscosity 2\n");
+    assert!(matches!(Inp::parse(&t).unwrap().simulate(), Err(Error::Unsupported { .. })));
 }
 
 #[test]
@@ -363,6 +401,542 @@ fn one_way_links_close() {
     assert_eq!(run.link("cv").unwrap().get("open", 0), Some(0.0));
 }
 
+/// Two check valves in a row that were closed open again when their piece in between has no
+/// pressure of its own.
+#[test]
+fn closed_links_in_a_row_open_again() {
+    let t = "[JUNCTIONS]\n a 0 0\n b 0 0\n[RESERVOIRS]\n left 20 turn\n right 15\n[PIPES]\n in left a 100 150 100 0 CV\n\
+             out a b 100 150 100 0 CV\n end b right 100 150 100\n[PATTERNS]\n turn 0.5 1\n[TIMES]\n Duration 1\n[OPTIONS]\n Units LPS\n";
+    let run = Inp::parse(t).unwrap().simulate().unwrap();
+    let q = run.link("out").unwrap().values("flow_l_per_s").unwrap();
+    assert!(q[0].abs() < 1e-6 && q[1] > 10.0, "{q:?}");
+}
+
+/// The lift of a pump of constant power has no bound as its flow falls: where its water has nowhere
+/// to go it stands still, and what only it supplies has no pressure.
+#[test]
+fn constant_power_pumps_stand_still_before_a_dead_end() {
+    let file = |demand: u32, lake: u32| {
+        format!(
+            "[JUNCTIONS]\n a 0 5\n dead 0 {demand}\n i 0 0\n o 0 0\n b 0 5\n[RESERVOIRS]\n low 30\n high {lake}\n\
+             [PIPES]\n p low a 100 200 120\n p2 o b 100 200 120\n p3 high b 1000 100 120\n\
+             [PUMPS]\n lone a dead POWER 5\n boost a i POWER 5\n\
+             [VALVES]\n v i o 200 PRV 40 0\n[OPTIONS]\n Units LPS\n"
+        )
+    };
+    let get = |demand, lake| {
+        let run = Inp::parse(&file(demand, lake)).unwrap().simulate().unwrap();
+        let q = |id| run.link(id).unwrap().get("flow_l_per_s", 0).unwrap();
+        let h = |id| run.node(id).unwrap().get("head_m", 0).unwrap();
+        ([q("lone"), q("boost"), q("v")], [h("dead"), h("o")])
+    };
+    // The zone behind the valve is above its pressure: it is closed, and its pump stands still.
+    let (q, h) = get(0, 60);
+    assert_eq!(q, [0.0; 3]);
+    assert!(h[0].is_nan() && h[1] > 50.0);
+    // The zone is below it: 5 kW lift the water, and the valve holds 40 m.
+    let (q, h) = get(5, 35);
+    assert!((q[0] - 5.0).abs() < 1e-6 && h[0] > 100.0, "{h:?}");
+    assert!(q[1] > 5.0 && (q[1] - q[2]).abs() < 1e-6 && (h[1] - 40.0).abs() < 1e-3, "{q:?} {h:?}");
+}
+
+/// A valve behind `lake` and a town that draws 5 L/s.
+fn reduced(units: &str, setting: &str, more: &str) -> String {
+    format!(
+        "[JUNCTIONS]\n in 0 0\n out 10 0\n town 10 5\n[RESERVOIRS]\n lake 60\n[PIPES]\n main lake in 1000 150 120\n\
+         street out town 100 150 120\n[VALVES]\n v in out 150 PRV {setting}\n[OPTIONS]\n Units LPS\n{units}\n{more}\n"
+    )
+}
+
+#[test]
+fn a_reducing_valves_setting_is_a_pressure_in_the_files_unit() {
+    let bar = |t: &str, k: usize| {
+        Inp::parse(t).unwrap().simulate().unwrap().node("out").unwrap().get("p_bar", k).unwrap()
+    };
+    for (units, setting, expected) in [
+        ("", "30", 30.0 * 0.098_066_5),
+        (" Pressure kPa", "250", 2.5),
+        (" Pressure psi", "40", 40.0 * 0.068_947_572_931_68),
+        (" Specific Gravity 0.9", "30", 30.0 * 0.098_066_5),
+    ] {
+        assert!((bar(&reduced(units, setting, ""), 0) - expected).abs() < 1e-5, "{units} {setting}");
+    }
+    // [STATUS] and controls set it, open it fully and close it.
+    let t = reduced(
+        " Pressure bar",
+        "9",
+        "[STATUS]\n v 2\n[CONTROLS]\n LINK v 3 AT TIME 1\n LINK v OPEN AT TIME 2\n[TIMES]\n Duration 2",
+    );
+    assert!((bar(&t, 0) - 2.0).abs() < 1e-5 && (bar(&t, 1) - 3.0).abs() < 1e-5 && bar(&t, 2) > 4.0);
+    let run = Inp::parse(&t).unwrap().simulate().unwrap();
+    let changes: Vec<Change> = run.events.iter().map(|e| e.change).collect();
+    assert!(matches!(changes[..], [Change::Set(p), Change::Opened] if (p - 3.0).abs() < 1e-9), "{changes:?}");
+    // One held open reduces nothing.
+    assert!(bar(&reduced("", "30", "[STATUS]\n v Open"), 0) > 4.0);
+}
+
+#[test]
+fn reducing_valves_need_nodes_of_their_own() {
+    for (more, says) in [
+        ("[VALVES]\n w lake town 100 PRV 20", "`from` is a tank or reservoir"),
+        ("[VALVES]\n w in out 100 PRV 20", "`to` is the outlet of another PRV"),
+        ("[JUNCTIONS]\n end 0\n[VALVES]\n w out end 100 PRV 20", "`from` is the outlet of another PRV"),
+        ("[VALVES]\n w in town 100 PRV", "`setting` is missing"),
+    ] {
+        let e = Inp::parse(&reduced("", "30", more)).unwrap().simulate().unwrap_err().to_string();
+        assert!(e.contains(says), "{e}");
+    }
+    let held = "[VALVES]\n w in out 100 PRV 20\n[STATUS]\n w Closed";
+    Inp::parse(&reduced("", "30", held)).unwrap().simulate().unwrap();
+}
+
+/// `lake` over `in`, a valve and `out` to a town that draws 5 L/s, with a second way `past`.
+fn valve(kind: &str, more: &str) -> String {
+    format!(
+        "[JUNCTIONS]\n in 0 0\n out 0 0\n town 10 5\n[RESERVOIRS]\n lake 60\n[PIPES]\n main lake in 1000 150 120\n\
+         street out town 100 150 120\n[VALVES]\n v in out 150 {kind}\n[OPTIONS]\n Units LPS\n{more}\n"
+    )
+}
+
+const PAST: &str = "[PIPES]\n past lake town 1000 150 120";
+
+fn message(text: &str) -> String {
+    Inp::parse(text).unwrap().simulate().unwrap_err().to_string()
+}
+
+#[test]
+fn every_valve_by_hand() {
+    let flow_and_loss = |kind: &str, more: &str| {
+        let run = Inp::parse(&valve(kind, more)).unwrap().simulate().unwrap();
+        let v = run.link("v").unwrap();
+        (v.get("flow_l_per_s", 0).unwrap(), v.get("headloss_m", 0).unwrap(), run)
+    };
+    let speed: f64 = 0.005 / (std::f64::consts::PI / 4.0 * 0.15 * 0.15);
+    let own = |k: f64| k * speed * speed / (2.0 * 9.806_65);
+    // One way only: 5 L/s pass, and the loss is the law of each.
+    for (kind, more, loss) in [
+        ("TCV 10 0", "", own(10.0)),
+        ("PBV 7 0", "", 7.0),
+        ("PBV 0 10", "", own(10.0)),
+        ("GPV c", "[CURVES]\n c 0 0\n c 4 2\n c 6 6", 4.0),
+        // Half open: (100 / 50)² of the minor loss, or 100 / 20 squared by its curve.
+        ("PCV 50 10", "", own(40.0)),
+        ("PCV 50 10 c", "[CURVES]\n c 0 0\n c 50 20\n c 100 100", own(250.0)),
+        ("FCV 6 10", "", own(10.0)),
+    ] {
+        let (q, h, _) = flow_and_loss(kind, more);
+        assert!((q - 5.0).abs() < 1e-6 && (h - loss).abs() < 1e-3, "{kind}: {q} L/s, {h} m for {loss}");
+    }
+    // With another way an FCV holds its flow, set to 0 it is closed.
+    let (q, ..) = flow_and_loss("FCV 1.5 0", PAST);
+    assert!((q - 1.5).abs() < 1e-4, "{q}");
+    let (q, _, run) = flow_and_loss("FCV 0 0", PAST);
+    assert!(q.abs() < 1e-6 && run.node("town").unwrap().get("p_bar", 0).unwrap() > 4.0, "{q}");
+    // A PSV holds the pressure before it and passes what is left.
+    let (q, _, run) = flow_and_loss("PSV 59.9 0", PAST);
+    assert!(q > 0.1 && q < 2.4 && (run.node("in").unwrap().get("head_m", 0).unwrap() - 59.9).abs() < 1e-4);
+    // Its setting is a pressure in the file's unit, that of an FCV a flow.
+    let t = valve("PSV 5.87 0", PAST).replace("[OPTIONS]", "[OPTIONS]\n Pressure bar");
+    let run = Inp::parse(&t).unwrap().simulate().unwrap();
+    assert!((run.node("in").unwrap().get("p_bar", 0).unwrap() - 5.87).abs() < 1e-5);
+}
+
+#[test]
+fn what_a_valve_cannot_do_is_an_error() {
+    let e = message(&valve("FCV 3 0", ""));
+    assert!(e.contains("valve 0 \"v\"") && e.contains("3.000 L/s") && e.contains("5.000 L/s"), "{e}");
+    let e = message(&valve("PSV 80 0", ""));
+    assert!(e.contains("cannot hold the pressure before it"), "{e}");
+    for (kind, more, says) in [
+        ("XYZ 1", "", "`type` is \"XYZ\" (line 11)"),
+        ("GPV nowhere", "", "names the curve \"nowhere\""),
+        ("GPV c", "[CURVES]\n c 0 5\n c 4 2", "names a curve that does not rise"),
+        ("GPV c", "[CURVES]\n c 0 0\n c 4 2\n[STATUS]\n v 3", "(line 18)"),
+        ("PCV 120", "", "`setting`"),
+        ("PCV 50 0 c", "[CURVES]\n c 0 0\n c 50 120", "within 0 to 100 percent"),
+        ("FCV -1", "", "`setting`"),
+        ("PSV 30", "[VALVES]\n w in town 100 PSV 20", "`from` is the inlet of another PSV"),
+        ("PSV 30", "[VALVES]\n w town in 100 PSV 20", "`to` is the inlet of another PSV"),
+        ("PRV 30", "[VALVES]\n w out town 100 PSV 20", "`from` is the outlet of another PRV"),
+    ] {
+        let e = message(&valve(kind, more));
+        assert!(e.contains(says), "{kind}: {e}");
+    }
+}
+
+#[test]
+fn outlets_follow_the_pressure() {
+    let run = |t: &str| Inp::parse(t).unwrap().simulate().unwrap();
+    let at = |r: &Run, c: &str| r.node("town").unwrap().get(c, 0).unwrap();
+    // c·p^γ by hand, in every unit of pressure the same: c is the flow at 1 m.
+    for option in ["", " Pressure kPa", " Pressure psi"] {
+        let r = run(&small(&format!("{option}\n Emitter Exponent 0.6\n[EMITTERS]\n town 0.5")));
+        let p = at(&r, "head_m") - 10.0;
+        assert!((at(&r, "demand_l_per_s") - 5.0 - 0.5 * p.powf(0.6)).abs() < 1e-5, "{option}");
+    }
+    // Below the ground an emitter lets water in, unless that is switched off.
+    let high = small("[EMITTERS]\n town 0.5").replace("town 10 5", "town 65 0");
+    assert!(at(&run(&high), "demand_l_per_s") < -0.1);
+    let shut = high.replace("[OPTIONS]", "[OPTIONS]\n Emitter Backflow NO");
+    assert!(at(&run(&shut), "demand_l_per_s").abs() < 1e-6);
+    // Too thin for its demand: an error that names the way out, and what arrives with it.
+    let thin = small("[TIMES]\n Duration 2").replace(" 150 ", " 50 ");
+    assert!(message(&thin).contains("DEMAND MODEL PDA"));
+    let driven = thin.replace("[OPTIONS]", "[OPTIONS]\n Demand Model PDA\n Required Pressure 20");
+    let r = run(&driven);
+    let (p, q, less) = (at(&r, "head_m") - 10.0, at(&r, "demand_l_per_s"), at(&r, "missing_l_per_s"));
+    assert!((q - 5.0 * (p / 20.0).sqrt()).abs() < 1e-5 && (q + less - 5.0).abs() < 1e-9, "{p} {q} {less}");
+    assert!((r.missing_m3 - less * 7.2).abs() < 1e-6 && (r.drawn_m3 - q * 7.2).abs() < 1e-6);
+    // Cut off, all of it is missing.
+    let r = run(&format!("{driven}[STATUS]\n main Closed\n"));
+    assert!(
+        at(&r, "head_m").is_nan()
+            && (at(&r, "missing_l_per_s") - 5.0).abs() < 1e-12
+            && r.drawn_m3.abs() < 1e-12
+    );
+}
+
+#[test]
+fn rules_are_read_and_decide() {
+    let run = |rules: &str| {
+        let t = format!(
+            "{PAST}\n[TIMES]\n Duration 4\n Rule Timestep 0:10\n Start ClockTime 6 AM\n[RULES]\n{rules}\n"
+        );
+        Inp::parse(&small(&t)).unwrap().simulate()
+    };
+    let changes = |rules: &str| -> Vec<(u32, String)> {
+        let events = run(rules).unwrap_or_else(|e| panic!("{rules}: {e}")).events;
+        events.iter().map(|e| (e.time_s, format!("{:?}", e.change))).collect()
+    };
+    let closed = |t: u32| vec![(t, "Closed".to_owned())];
+    let then = "THEN PIPE past STATUS IS CLOSED";
+    assert_eq!(changes(&format!("RULE a\nIF SYSTEM TIME >= 2:00\n{then}")), closed(7200));
+    assert_eq!(changes(&format!("RULE a\nIF SYSTEM CLOCKTIME >= 7 AM\n{then}")), closed(3600));
+    // OR binds more tightly than AND.
+    let or =
+        format!("IF NODE town PRESSURE > 1\nAND NODE town PRESSURE > 900\nOR SYSTEM TIME >= 1:00\n{then}");
+    assert_eq!(changes(&format!("RULE a\n{or}")), closed(3600));
+    // ELSE, and the higher priority of two.
+    let e = "IF LINK main FLOW > 900\nTHEN PIPE main STATUS IS CLOSED\nELSE PIPE past STATUS IS CLOSED";
+    assert_eq!(changes(&format!("RULE a\n{e}")), closed(600));
+    let two = format!(
+        "RULE a\n{e}\nPRIORITY 1\nRULE b\nIF SYSTEM TIME > 0\nTHEN PIPE past STATUS IS OPEN\nPRIORITY 2"
+    );
+    assert_eq!(changes(&two), []);
+    for (rules, says) in [
+        ("IF SYSTEM TIME > 1", "stands before the first RULE (line 16)"),
+        (
+            "RULE a\nIF NODE gone PRESSURE > 1\nTHEN PIPE past STATUS IS OPEN",
+            "\"gone\", which does not exist (line 17)",
+        ),
+        ("RULE a\nIF NODE town COLOUR > 1\nTHEN PIPE past STATUS IS OPEN", "(line 17)"),
+        ("RULE a\nIF SYSTEM TIME > 1\nTHEN PIPE past COLOUR IS OPEN", "(line 18)"),
+        ("RULE a\nIF SYSTEM TIME > 1\nPRIORITY 3", "(line 18)"),
+    ] {
+        let e = run(rules).unwrap_err().to_string();
+        assert!(e.contains(says), "{rules}: {e}");
+    }
+}
+
+/// Pipes of 0.0001 mm stand for ones that are not there, in files for the choice of diameters.
+#[test]
+fn placeholder_pipes_carry_nothing() {
+    let run = Inp::parse(&small("[PIPES]\n later lake town 1000 0.0001 120")).unwrap().simulate().unwrap();
+    assert!(run.link("later").unwrap().get("flow_l_per_s", 0).unwrap().abs() < 1e-9);
+}
+
+/// One that must carry water is named, with what is wrong with it.
+#[test]
+fn a_pipe_too_thin_for_its_flow_is_named() {
+    for formula in ["H-W", "D-W"] {
+        let t = small(&format!(" Headloss {formula}")).replace(" 150 ", " 0.0001 ");
+        let e = message(&t);
+        assert!(e.contains("pipe 0 \"main\": is 0.0001 mm wide and has to carry 5 L/s"), "{e}");
+    }
+}
+
+/// EPANET tells tanks and reservoirs apart by the columns of their lines, not by the section.
+#[test]
+fn tanks_and_reservoirs_go_by_their_columns() {
+    let day = "[TIMES]\n Duration 3\n[PIPES]\n up town t 100 100 120\n";
+    let usual = small(&format!("{day}[TANKS]\n t 40 5 0 10 8 0"));
+    let swapped =
+        usual.replace("[TANKS]", "[X]").replace("[RESERVOIRS]", "[TANKS]").replace("[X]", "[RESERVOIRS]");
+    let run = |t: &str| Inp::parse(t).unwrap().simulate().unwrap();
+    assert_eq!(run(&usual), run(&swapped));
+    assert_eq!(run(&swapped).nodes.kinds, [Kind::Junction, Kind::Reservoir, Kind::Tank]);
+    assert_eq!(Inp::parse(&swapped).unwrap().remarks(), []);
+    assert!(message(&small("[TANKS]\n t 40 5 0")).contains("`max_level` is missing"));
+}
+
+/// A time step of 0 is EPANET's default, for the report that of the patterns.
+#[test]
+fn a_time_step_of_0_is_the_default() {
+    let day = |steps: &str| {
+        let t = small(&format!("[TIMES]\n Duration 3\n{steps}[PATTERNS]\n 1 1 2 3 1 2 1"));
+        Inp::parse(&t).unwrap().simulate().unwrap()
+    };
+    let zeros = " Hydraulic Timestep 0\n Pattern Timestep 0:00\n Report Timestep 0\n Rule Timestep 0\n";
+    assert_eq!(day(zeros), day(""));
+    assert_eq!(day(" Pattern Timestep 0:30\n Report Timestep 0\n").nodes.times_s[..3], [0, 1800, 3600]);
+}
+
+/// Below vacuum is an error that names the worst junction, or on request an event for each one.
+#[test]
+fn below_vacuum_is_an_error_or_an_event() {
+    let t = small(
+        "[TIMES]\n Duration 3\n[PATTERNS]\n 1 1 1 9 9\n[JUNCTIONS]\n hill 40 1\n[PIPES]\n up town hill 100 150 120",
+    );
+    let inp = Inp::parse(&t).unwrap();
+    let e = inp.simulate().unwrap_err().to_string();
+    assert!(e.starts_with("at 2:00:00: junction 1 \"hill\": its pressure would be -"), "{e}");
+    assert!(e.contains("below vacuum, as at 1 other junction;") && e.contains("allow_below_vacuum"), "{e}");
+    let run = inp
+        .simulate_with(&Options { allow_below_vacuum: true, ..Options::default() }, &Cancel::new())
+        .unwrap();
+    let events: Vec<_> =
+        run.events.iter().map(|e| (e.time_s, e.element.name.as_deref().unwrap(), e.change)).collect();
+    assert_eq!(events, [(7200, "town", Change::BelowVacuum), (7200, "hill", Change::BelowVacuum)]);
+    assert!(run.node("hill").unwrap().get("p_bar", 3).unwrap() < -1.0);
+    let bad = Options { pressure_tolerance: pipegrid::prelude::Pascals(f64::NAN), ..Options::default() };
+    assert_eq!(inp.simulate_with(&bad, &Cancel::new()).unwrap_err().kind(), "unsupported");
+}
+
+/// Water that stands still above what the pressure carries leaves the place and nothing else.
+#[test]
+fn a_dry_hilltop_has_no_pressure() {
+    let hill = "[JUNCTIONS]\n top 80 0\n[PIPES]\n up town top 100 100 120";
+    let run = Inp::parse(&small(hill)).unwrap().simulate().unwrap();
+    let p = |id: &str| run.node(id).unwrap().get("p_bar", 0).unwrap();
+    assert!(p("top").is_nan() && (p("town") - pressure(&small(""))).abs() < 1e-9);
+}
+
+/// Random networks with every kind of valve, emitters and, in half of them, demand that depends on
+/// pressure: each result meets every equation. `PIPEGRID_MESHES` sets how many.
+#[test]
+fn valves_and_outlets_on_random_meshes() {
+    use std::fmt::Write as _;
+    let mut seed = 23u64;
+    let mut random = move |n: usize| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) as usize % n
+    };
+    let meshes = std::env::var("PIPEGRID_MESHES").map_or(2000, |v| v.parse().unwrap());
+    let mut states = std::collections::BTreeMap::new();
+    let [mut solved, mut refused, mut failed] = [0; 3];
+    for mesh in 0..meshes {
+        let (mut nodes, mut pipes, mut valves) = (String::new(), String::new(), String::new());
+        let mut emitters = String::new();
+        let driven = random(2) == 0;
+        // The demands and elevations of the nodes in order, the emitters' coefficients.
+        let mut list: Vec<(String, f64, f64, f64)> = Vec::new();
+        let mut node = |id: String, z: usize, d: usize, c: usize| {
+            let _ = writeln!(nodes, " {id} {z} {d}");
+            if c > 0 {
+                let _ = writeln!(emitters, " {id} 0.{c}");
+            }
+            list.push((id, z as f64, d as f64, c as f64 / 10.0));
+        };
+        let mut set = Vec::new();
+        let zones = 2 + random(4);
+        for z in 0..zones {
+            for i in 0..4 {
+                let c = if random(6) == 0 { 1 + random(4) } else { 0 };
+                node(format!("z{z}n{i}"), random(8), random(5), c);
+                let to = if i == 0 { 3 } else { random(i) };
+                let (l, d) = (50 + random(500), 100 + random(150));
+                let _ = writeln!(pipes, " p{z}{i} z{z}n{i} z{z}n{to} {l} {d} 120");
+            }
+            for _ in 0..if z == 0 { 0 } else { 1 + random(3) } {
+                let (k, from, minor) = (set.len(), random(z), random(5));
+                let (kind, setting) = match random(6) {
+                    0 => ("PRV", 20 + random(40)),
+                    1 => ("PSV", 20 + random(40)),
+                    2 => ("PBV", random(25)),
+                    3 => ("FCV", 1 + random(12)),
+                    4 => ("TCV", random(300)),
+                    _ => ("PCV", 20 + random(80)),
+                };
+                node(format!("i{k}"), random(6), 0, 0);
+                node(format!("o{k}"), random(6), 0, 0);
+                let _ = writeln!(
+                    pipes,
+                    " a{k} z{from}n{} i{k} 50 150 120\n b{k} o{k} z{z}n{} 50 150 120",
+                    random(4),
+                    random(4)
+                );
+                let _ = writeln!(valves, " v{k} i{k} o{k} 100 {kind} {setting} {minor}");
+                set.push((kind, setting as f64, minor as f64));
+            }
+        }
+        for k in 0..random(3) {
+            let to = 1 + random(zones - 1);
+            let _ = writeln!(pipes, " short{k} z0n{} z{to}n{} 800 100 120", 1 + k, random(4));
+        }
+        let model =
+            if driven { " Demand Model PDA\n Required Pressure 25\n Minimum Pressure 5\n" } else { "" };
+        let t = format!(
+            "[JUNCTIONS]\n{nodes}[RESERVOIRS]\n lake {}\n[PIPES]\n{pipes} main lake z0n0 100 300 120\n[VALVES]\n{valves}[EMITTERS]\n{emitters}[OPTIONS]\n Units LPS\n{model}",
+            60 + random(50)
+        );
+        let run = match Inp::parse(&t).unwrap().simulate() {
+            Ok(run) => run,
+            Err(e) if e.to_string().contains("did not converge") => {
+                println!("{mesh}: {e}");
+                if std::env::var("PIPEGRID_MESHES").is_ok() {
+                    std::fs::write(std::env::temp_dir().join(format!("mesh{mesh}.inp")), &t).unwrap();
+                }
+                failed += 1;
+                continue;
+            }
+            Err(Error::At { error, .. })
+                if matches!(*error, Error::Infeasible { .. } | Error::Unsupplied { .. }) =>
+            {
+                refused += 1;
+                continue;
+            }
+            Err(e) => panic!("{mesh}: {e}\n{t}"),
+        };
+        solved += 1;
+        let node = |id: &str, column: &str| run.node(id).unwrap().get(column, 0).unwrap();
+        // What each junction draws is what its pressure gives.
+        for (id, z, d, c) in &list {
+            let p = node(id, "head_m") - z;
+            if p.is_nan() {
+                continue;
+            }
+            let share = if driven { ((p - 5.0) / 20.0).clamp(0.0, 1.0).sqrt() } else { 1.0 };
+            let expected = d * share + c * p.abs().sqrt().copysign(p);
+            let drawn = node(id, "demand_l_per_s");
+            // Next to its edge a square root is steep.
+            assert!((drawn - expected).abs() < 2e-2, "{mesh} {id}: {drawn} for {expected} at {p} m\n{t}");
+            if driven {
+                assert!((node(id, "missing_l_per_s") - (d - d * share)).abs() < 2e-2, "{mesh} {id}");
+            }
+        }
+        for (k, (kind, setting, minor)) in set.iter().enumerate() {
+            let z = |id: &String| list.iter().find(|n| n.0 == *id).unwrap().1;
+            let (i, o) = (format!("i{k}"), format!("o{k}"));
+            let (inlet, outlet) = (node(&i, "head_m"), node(&o, "head_m"));
+            if inlet.is_nan() || outlet.is_nan() {
+                continue;
+            }
+            let q = run.link(&format!("v{k}")).unwrap().get("flow_l_per_s", 0).unwrap();
+            let v = q / 1e3 / (std::f64::consts::PI * 0.0025);
+            let own = |k: f64| k * v * v.abs() / (2.0 * 9.806_65);
+            let loss = inlet - outlet;
+            let (state, miss) = match *kind {
+                "PRV" if q > 1e-5 => {
+                    let left = inlet - own(*minor);
+                    let most = z(&o) + setting;
+                    (if left > most { "throttles" } else { "open" }, outlet - left.min(most))
+                }
+                "PRV" => ("closed", (inlet.min(z(&o) + setting) - outlet).max(0.0) + (-q - 1e-5).max(0.0)),
+                "PSV" if q > 1e-5 => {
+                    let least = z(&i) + setting;
+                    let open = outlet + own(*minor);
+                    (if open < least { "throttles" } else { "open" }, inlet - open.max(least))
+                }
+                "PSV" => ("closed", (inlet - outlet.max(z(&i) + setting)).max(0.0) + (-q - 1e-5).max(0.0)),
+                "PBV" => {
+                    ("open", loss - if *setting > 0.0 { own(*minor).max(*setting) } else { own(*minor) })
+                }
+                "FCV" if q > setting - 1e-4 => {
+                    ("throttles", (own(*minor) - loss).max(0.0) + (q - setting - 1e-4).max(0.0))
+                }
+                "FCV" => ("open", loss - own(*minor)),
+                "TCV" => ("open", loss - own(*setting)),
+                _ => ("open", loss - own(minor * (100.0 / setting).powi(2))),
+            };
+            assert!(miss.abs() < 2e-3, "{mesh} v{k} {kind} {state}: misses {miss} m at {q} L/s\n{t}");
+            *states.entry((*kind, state)).or_insert(0) += 1;
+        }
+    }
+    println!("{solved} solved, {refused} impossible, {failed} not converged, {states:?}");
+    assert!(states.len() == 11 || meshes < 2000, "{states:?}");
+    assert!(states.values().all(|n| *n > 5) && failed * 1000 <= meshes, "{failed}");
+}
+
+/// On random meshes of pressure zones every valve throttles, is fully open or is closed as its
+/// pressures demand, checked without EPANET.
+#[test]
+fn reducing_valves_on_random_meshes() {
+    use std::fmt::Write as _;
+    let mut seed = 11u64;
+    let mut random = move |n: usize| {
+        seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+        (seed >> 33) as usize % n
+    };
+    let [mut throttling, mut open, mut closed, mut failed] = [0; 4];
+    for mesh in 0..600 {
+        let (mut nodes, mut pipes, mut valves) = (String::new(), String::new(), String::new());
+        let mut settings = Vec::new();
+        let zones = 2 + random(4);
+        for z in 0..zones {
+            for i in 0..4 {
+                let _ = writeln!(nodes, " z{z}n{i} {} {}", random(8), random(4));
+                let to = if i == 0 { 3 } else { random(i) };
+                let _ = writeln!(
+                    pipes,
+                    " p{z}{i} z{z}n{i} z{z}n{to} {} {} 120",
+                    50 + random(500),
+                    100 + random(150)
+                );
+            }
+            for _ in 0..if z == 0 { 0 } else { 1 + random(3) } {
+                let (k, from, setting) = (settings.len(), random(z), 20 + random(40));
+                let (elevation, minor) = (random(10), random(5));
+                let _ = writeln!(nodes, " i{k} 0 0\n o{k} {elevation} 0");
+                let _ = writeln!(
+                    pipes,
+                    " a{k} z{from}n{} i{k} 50 150 120\n b{k} o{k} z{z}n{} 50 150 120",
+                    random(4),
+                    random(4)
+                );
+                let _ = writeln!(valves, " v{k} i{k} o{k} 100 PRV {setting} {minor}");
+                settings.push(((elevation + setting) as f64, minor as f64));
+            }
+        }
+        if random(2) == 0 {
+            let _ = writeln!(pipes, " short z0n1 z{}n2 800 100 120", zones - 1);
+        }
+        let t = format!(
+            "[JUNCTIONS]\n{nodes}[RESERVOIRS]\n lake {}\n[PIPES]\n{pipes} main lake z0n0 100 300 120\n[VALVES]\n{valves}[OPTIONS]\n Units LPS\n",
+            80 + random(30)
+        );
+        let run = match Inp::parse(&t).unwrap().simulate() {
+            Ok(run) => run,
+            Err(e) if e.to_string().contains("did not converge") => {
+                failed += 1;
+                continue;
+            }
+            Err(e) if e.to_string().contains("below vacuum") => continue,
+            Err(e) => panic!("{mesh}: {e}\n{t}"),
+        };
+        assert!(run.residual_m3().abs() < 1e-9);
+        for (k, (most, minor)) in settings.iter().enumerate() {
+            let head = |id: String| run.node(&id).unwrap().get("head_m", 0).unwrap();
+            let (inlet, outlet) = (head(format!("i{k}")), head(format!("o{k}")));
+            let q = run.link(&format!("v{k}")).unwrap().get("flow_l_per_s", 0).unwrap();
+            assert!(q > -1e-5, "{mesh} v{k}: {q}");
+            let v = q / 1e3 / (std::f64::consts::PI * 0.0025);
+            let left = inlet - minor * v * v / (2.0 * 9.806_65);
+            if q > 1e-6 {
+                assert!(
+                    (outlet - left.min(*most)).abs() < 1e-3,
+                    "{mesh} v{k}: {outlet}, {left}, {most}\n{t}"
+                );
+                *(if left > *most { &mut throttling } else { &mut open }) += 1;
+            } else {
+                assert!(outlet > left.min(*most) - 1e-3, "{mesh} v{k}: {outlet}, {left}, {most}\n{t}");
+                closed += 1;
+            }
+        }
+    }
+    println!("{throttling} throttling, {open} open, {closed} closed, {failed} networks not converged");
+    assert!(throttling > 300 && open > 50 && closed > 300 && failed <= 2);
+}
+
 #[test]
 fn limits_and_cancelling() {
     let t = text("Net1");
@@ -397,9 +971,10 @@ fn wild_files_never_panic() {
     ];
     let limits = Limits { scenarios: 200, result_bytes: 10_000_000, ..Limits::default() };
     let mut solved = 0;
-    for name in ["Net1", "devices", "tanks"] {
+    let names = ["Net1", "devices", "tanks", "prv", "valves", "rules", "pressure"];
+    for name in names {
         let words: Vec<String> = text(name).split_inclusive([' ', '\n']).map(str::to_owned).collect();
-        for _ in 0..400 {
+        for _ in 0..300 {
             let mut w = words.clone();
             for _ in 0..=random(3) {
                 let i = random(w.len());
@@ -412,12 +987,22 @@ fn wild_files_never_panic() {
             let Ok(inp) = Inp::from_bytes_with(w.concat().as_bytes(), &limits) else { continue };
             assert_eq!(inp.to_string(), w.concat());
             let _ = inp.remarks();
-            if let Ok(run) = inp.simulate() {
+            // Also what the default refuses, with each junction named once.
+            let options = Options { allow_below_vacuum: true, ..Options::default() };
+            if let Ok(run) = inp.simulate_with(&options, &Cancel::new()) {
                 solved += 1;
+                let mut below: Vec<_> = (run.events.iter())
+                    .filter(|e| e.change == Change::BelowVacuum)
+                    .map(|e| e.element.index)
+                    .collect();
+                let events = below.len();
+                below.sort_unstable();
+                below.dedup();
+                assert_eq!(events, below.len());
                 assert!(run.residual_m3().abs() < 1e-3 * (1.0 + run.drawn_m3.abs() + run.supplied_m3.abs()));
             }
         }
     }
-    println!("{solved} of 1200 solved");
-    assert!(solved > 200);
+    println!("{solved} of 2100 solved");
+    assert!(solved > 300);
 }

@@ -12,7 +12,7 @@
     ...  Units LPS
     ... ''')
     >>> day = inp.simulate()
-    >>> round(float(day.nodes.get("town", "p_bar")[0]), 3)
+    >>> round(float(day.nodes.of("town", "p_bar")[0]), 3)
     4.82
 
 A file keeps its comments, its order and everything pipegrid does not calculate;
@@ -23,12 +23,12 @@ from __future__ import annotations
 
 import os
 from collections.abc import Iterator, Mapping
-from typing import TYPE_CHECKING, Any, NamedTuple, Unpack
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 import numpy.typing as npt
 
-from . import SolverOptions, _native, _no_column, _read, _solver
+from . import _count, _native, _no_column, _read
 
 if TYPE_CHECKING:
     import pandas
@@ -47,14 +47,16 @@ class Remark(NamedTuple):
 
 
 class Event(NamedTuple):
-    """What a control or the level of a tank did."""
+    """What a control, a rule, the level of a tank or a pressure below vacuum did."""
 
     time_s: int
     element: str
-    """``pipe``, ``pump``, ``valve`` or ``tank``."""
+    """``pipe``, ``pump``, ``valve``, ``tank`` or ``junction``."""
     id: str
     change: str
-    """``opened``, ``closed``, ``set to …``, ``full`` or ``empty``."""
+    """``opened``, ``closed``, ``set to …`` (speed; of a valve the pressure in bar, the flow in
+    L/s, the loss coefficient or the opening in percent), ``full``, ``empty`` or
+    ``below vacuum``."""
 
 
 class Series(Mapping[str, "npt.NDArray[np.float64]"]):
@@ -82,7 +84,7 @@ class Series(Mapping[str, "npt.NDArray[np.float64]"]):
     def __len__(self) -> int:
         return len(self._columns)
 
-    def get(self, id: str, column: str) -> npt.NDArray[np.float64]:  # type: ignore[override]
+    def of(self, id: str, column: str) -> npt.NDArray[np.float64]:
         """One element's values over time."""
         if id not in self._index:
             raise KeyError(f"no element {id!r}")
@@ -103,16 +105,27 @@ class Run:
     """The results of :meth:`Inp.simulate`.
 
     ``nodes`` has ``head_m``, ``p_bar`` and ``demand_l_per_s``, for a tank or reservoir the flow
-    into it. ``links`` has ``flow_l_per_s``, ``velocity_m_per_s``, ``headloss_m`` and ``open``.
+    into it; with pressure-driven demand also ``missing_l_per_s``. ``links`` has
+    ``flow_l_per_s``, ``velocity_m_per_s``, ``headloss_m`` and ``open``.
     """
 
-    def __init__(self, native: _native.Inp, options: SolverOptions) -> None:
-        nodes, links, events, volumes, steps = native.simulate(_solver(options))
+    def __init__(
+        self,
+        native: _native.Inp,
+        pressure_tolerance_pa: float | None,
+        max_iterations: int | None,
+        allow_below_vacuum: bool,
+    ) -> None:
+        nodes, links, events, volumes, steps = native.simulate(
+            pressure_tolerance_pa, _count(max_iterations, "max_iterations"), allow_below_vacuum
+        )
         self.nodes = Series(nodes)
         self.links = Series(links)
         self.events: list[Event] = [Event(*e) for e in events]
-        """What controls and tank levels did, also between report times."""
-        self.supplied_m3, self.drawn_m3, self.stored_m3, self.spilled_m3 = volumes
+        """What controls, rules and tank levels did, also between report times, and the junctions
+        below vacuum."""
+        self.supplied_m3, self.drawn_m3, self.stored_m3, self.spilled_m3, self.missing_m3 = volumes
+        """The last is the demand not met, with pressure-driven demand."""
         self.steps: int = steps
         """The number of instants solved."""
 
@@ -153,13 +166,27 @@ class Inp:
 
     def set(self, section: str, id: str, field: str, value: Any) -> None:
         """Change a value, in the file's units. The rest of the file stays as it is."""
+        if value is None:
+            raise TypeError("a value is a number or text, not None")
         # NumPy scalars are written as plain numbers.
         value = value.item() if isinstance(value, np.generic) else value
         self._native.set(section, id, field, str(value))
 
-    def simulate(self, **options: Unpack[SolverOptions]) -> Run:
-        """Pressures and flows over the file's duration, at every report step."""
-        return Run(self._native, options)
+    def simulate(
+        self,
+        *,
+        pressure_tolerance_pa: float | None = None,
+        max_iterations: int | None = None,
+        allow_below_vacuum: bool = False,
+    ) -> Run:
+        """Pressures and flows over the file's duration, at every report step.
+
+        ``pressure_tolerance_pa`` is the largest pressure residual (default 1 mPa),
+        ``max_iterations`` the limit of each hydraulic solve (default 100). A pressure below
+        vacuum is an :class:`InfeasibleError`; with ``allow_below_vacuum`` the run goes on and
+        its events name each such junction once.
+        """
+        return Run(self._native, pressure_tolerance_pa, max_iterations, allow_below_vacuum)
 
     def copy(self) -> Inp:
         """An independent copy."""
@@ -177,15 +204,20 @@ class Inp:
         return f"<Inp {len(str(self).splitlines())} lines>"
 
 
+def _parse(data: bytes, max_bytes: int | None, max_elements: int | None) -> Inp:
+    limits = _count(max_bytes, "max_bytes", 64), _count(max_elements, "max_elements", 64)
+    return Inp(_native.Inp(data, *limits))
+
+
 def loads(text: str, *, max_bytes: int | None = None, max_elements: int | None = None) -> Inp:
     """Read the text of an INP file."""
     if not isinstance(text, str):
         raise TypeError(f"loads takes text (str), not {type(text).__name__}")
-    return Inp(_native.Inp(text.encode(), max_bytes, max_elements))
+    return _parse(text.encode(), max_bytes, max_elements)
 
 
 def load(
     path: str | os.PathLike[str], *, max_bytes: int | None = None, max_elements: int | None = None
 ) -> Inp:
     """Read an INP file: UTF-8, else Latin-1."""
-    return Inp(_native.Inp(_read(path, max_bytes), max_bytes, max_elements))
+    return _parse(_read(path, max_bytes), max_bytes, max_elements)

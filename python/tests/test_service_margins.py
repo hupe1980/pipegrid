@@ -58,7 +58,8 @@ def test_year_matches_full_scan_with_failures_and_ties() -> None:
         np.testing.assert_allclose(group[column][valid], margins.min(axis=1), atol=1e-10, rtol=0)
         np.testing.assert_array_equal(group["consumer"][valid], margins.argmin(axis=1))
         assert group.checked == group.violated == 8758
-        assert group.worst == 0
+        # The first hour with the least margin.
+        assert group.worst == np.flatnonzero(valid)[margins.min(axis=1).argmin()]
 
 
 def test_summary_without_details() -> None:

@@ -324,3 +324,45 @@ fn batches_of_gas_scenarios_match_single_solves() {
         assert!((p - q).abs() < 1e-7, "hour {k}: {p} vs {q}");
     }
 }
+
+/// Compressibility falls with hydrogen's pressure along a long pipe. Taken at the feed's pressure,
+/// it puts the outlet below vacuum although the network works.
+#[test]
+fn high_pressure_hydrogen_solves_near_its_largest_flow() {
+    let net = |mass: f64| {
+        let mut net = Network::with_fluid(Fluid::hydrogen());
+        let [a, b] = net.junctions();
+        net.add(Feed::gas(a, bar(300.0)));
+        net.add(Pipe::new(a, b, m(50_000.0), mm(300.0)));
+        net.add(Sink::new(b, kg_per_s(mass)));
+        (net, b)
+    };
+    let mut last = f64::INFINITY;
+    // A fixed-point calculation outside the crate gives 86.617 and 66.350 bar absolute at 35 and
+    // 35.7 kg/s.
+    for (mass, expected) in [(35.0, 86.617), (35.7, 66.350), (36.0, 55.379), (36.5, 28.951)] {
+        let (net, b) = net(mass);
+        let p = net.solve().unwrap().pressure(b).unwrap().0 + atmosphere(m(0.0)).0;
+        assert!((p / 1e5 - expected).abs() < 1e-3 && p < last, "{mass}: {p}");
+        last = p;
+    }
+    let refused = net(37.0).0.solve().unwrap_err().to_string();
+    assert!(refused.contains("below vacuum") || refused.contains("faster than"), "{refused}");
+}
+
+/// Isothermal gas leaves a pipe at √(p/ρ) at most: 383 m/s for methane at 10 °C.
+#[test]
+fn gas_cannot_outrun_its_pressure_wave() {
+    let net = |mass: f64| {
+        let mut net = Network::with_fluid(Fluid::methane());
+        let [a, b] = net.junctions();
+        net.add(Feed::gas(a, bar(5.0)));
+        net.add(Pipe::new(a, b, m(20.0), mm(50.0)));
+        net.add(Sink::new(b, kg_per_s(mass)));
+        net.solve()
+    };
+    assert!(net(0.8).is_ok());
+    let error = net(1.0).unwrap_err();
+    assert_eq!(error.kind(), "infeasible");
+    assert!(error.to_string().contains("383 m/s"), "{error}");
+}

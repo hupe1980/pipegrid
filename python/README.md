@@ -6,7 +6,7 @@
 **Simulate district heating, gas and water networks in Python.** The
 [Rust solver](https://crates.io/crates/pipegrid) computes pressures, flows and
 temperatures in radial or meshed networks, with transport delays, calibration from sensors, and
-natural gas and hydrogen blends, and reads and writes EPANET files. Results are read-only NumPy arrays.
+natural gas and hydrogen blends. It simulates and edits EPANET files. Results are read-only NumPy arrays.
 
 ## Status
 
@@ -109,7 +109,7 @@ inp = epanet.loads("""
 [OPTIONS]
  Units LPS
 """)  # or epanet.load("town.inp")
-inp.simulate().nodes.get("town", "p_bar")  # over the file's duration, here one instant
+inp.simulate().nodes.of("town", "p_bar")  # over the file's duration, here one instant
 inp.set("PIPES", "main", "diameter", 200)  # comments and all other sections stay
 inp.save("wider.inp")
 ```

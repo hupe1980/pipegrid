@@ -67,6 +67,10 @@ speed-pandapipes:
 python:
     tools/python-check.sh
 
+# Take the latest versions of the tools `just python` uses (needs uv).
+python-lock:
+    cd python && uv pip compile -q --upgrade --universal --python-version 3.11 --group pyproject.toml:dev -o requirements-dev.txt
+
 # Licences, advisories, sources (deny.toml).
 deny:
     cargo deny --all-features check

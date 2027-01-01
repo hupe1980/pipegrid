@@ -399,7 +399,10 @@ mod _native {
     fn init(m: &Bound<'_, PyModule>) -> PyResult<()> {
         let py = m.py();
         m.add("__version__", env!("CARGO_PKG_VERSION"))?;
-        m.add("Error", py.get_type::<Error>())?;
+        // What every error has, also one raised in Python.
+        let error = py.get_type::<Error>();
+        error.setattr("time_s", py.None())?;
+        m.add("Error", error)?;
         m.add("ParseError", py.get_type::<ParseError>())?;
         m.add("LimitError", py.get_type::<LimitError>())?;
         m.add("UnsupportedError", py.get_type::<UnsupportedError>())?;
@@ -418,8 +421,10 @@ mod _native {
     struct Inp(Mutex<epanet::Inp>);
 
     impl Inp {
-        fn get(&self) -> epanet::Inp {
-            self.0.lock().unwrap_or_else(PoisonError::into_inner).clone()
+        /// Read the file. The lock is free again before a Python exception is made, as in
+        /// [`Network::change`].
+        fn with<T>(&self, read: impl FnOnce(&epanet::Inp) -> T) -> T {
+            read(&self.0.lock().unwrap_or_else(PoisonError::into_inner))
         }
     }
 
@@ -442,25 +447,27 @@ mod _native {
             max_bytes: Option<u64>,
             max_elements: Option<u64>,
         ) -> PyResult<Inp> {
-            epanet::Inp::from_bytes_with(data, &limits(max_bytes, max_elements))
+            let l = limits(max_bytes, max_elements);
+            py.detach(|| epanet::Inp::from_bytes_with(data, &l))
                 .map(|inp| Inp(Mutex::new(inp)))
                 .map_err(|e| to_py(py, &e))
         }
 
         fn copy(&self) -> Inp {
-            Inp(Mutex::new(self.get()))
+            Inp(Mutex::new(self.with(Clone::clone)))
         }
 
         fn to_bytes<'py>(&self, py: Python<'py>) -> Bound<'py, PyBytes> {
-            PyBytes::new(py, &self.get().to_bytes())
+            PyBytes::new(py, &self.with(epanet::Inp::to_bytes))
         }
 
         fn text(&self) -> String {
-            self.get().to_string()
+            self.with(ToString::to_string)
         }
 
         fn value(&self, py: Python<'_>, section: &str, id: &str, field: &str) -> PyResult<Option<String>> {
-            self.get().get(section, id, field).map(|v| v.map(str::to_owned)).map_err(|e| to_py(py, &e))
+            self.with(|inp| inp.get(section, id, field).map(|v| v.map(str::to_owned)))
+                .map_err(|e| to_py(py, &e))
         }
 
         fn set(&self, py: Python<'_>, section: &str, id: &str, field: &str, value: &str) -> PyResult<()> {
@@ -470,7 +477,8 @@ mod _native {
 
         /// Section, line, what and whether it blocks a simulation.
         fn remarks(&self) -> Vec<(String, usize, String, bool)> {
-            self.get().remarks().into_iter().map(|r| (r.section, r.line, r.what, r.blocks)).collect()
+            let remarks = self.with(epanet::Inp::remarks);
+            remarks.into_iter().map(|r| (r.section, r.line, r.what, r.blocks)).collect()
         }
 
         /// Nodes, links, events (time, kind, id, change), volumes and the number of steps.
@@ -478,16 +486,24 @@ mod _native {
         fn simulate<'py>(
             &self,
             py: Python<'py>,
-            solver: RawOptions,
+            pressure_tolerance_pa: Option<f64>,
+            max_iterations: Option<u32>,
+            allow_below_vacuum: bool,
         ) -> PyResult<(
             RawSeries<'py>,
             RawSeries<'py>,
             Vec<(u32, &'static str, String, String)>,
-            (f64, f64, f64, f64),
+            (f64, f64, f64, f64, f64),
             usize,
         )> {
-            let (inp, solver) = (self.get(), options(solver));
-            let run = interruptible(py, |cancel| inp.simulate_with(&solver, cancel))?;
+            let inp = self.with(Clone::clone);
+            let d = epanet::Options::default();
+            let options = epanet::Options {
+                pressure_tolerance: pressure_tolerance_pa.map_or(d.pressure_tolerance, Pascals),
+                max_iterations: max_iterations.unwrap_or(d.max_iterations),
+                allow_below_vacuum,
+            };
+            let run = interruptible(py, |cancel| inp.simulate_with(&options, cancel))?;
             let events = run.events.into_iter().map(|e| {
                 (e.time_s, e.element.kind.as_str(), e.element.name.unwrap_or_default(), e.change.to_string())
             });
@@ -495,7 +511,7 @@ mod _native {
                 raw_series(py, run.nodes),
                 raw_series(py, run.links),
                 events.collect(),
-                (run.supplied_m3, run.drawn_m3, run.stored_m3, run.spilled_m3),
+                (run.supplied_m3, run.drawn_m3, run.stored_m3, run.spilled_m3, run.missing_m3),
                 run.steps,
             ))
         }
@@ -562,6 +578,23 @@ mod _native {
         /// The name of every element of a table.
         fn names(&self, table: &str) -> PyResult<Vec<Option<String>>> {
             Ok(self.get().names(table_kind(table)?).into_iter().map(|n| n.map(str::to_owned)).collect())
+        }
+
+        /// The ids of a table's elements with this name.
+        fn named(&self, table: &str, name: &str) -> PyResult<Vec<usize>> {
+            let (net, k) = (self.get(), table_kind(table)?);
+            let names = net.names(k).into_iter().enumerate();
+            Ok(names.filter(|(_, n)| *n == Some(name)).map(|(i, _)| i).collect())
+        }
+
+        #[getter]
+        fn ambient_c(&self) -> f64 {
+            self.get().ambient.celsius()
+        }
+
+        #[setter]
+        fn set_ambient_c(&self, value: f64) {
+            self.change(|net| net.ambient = pipegrid::units::celsius(value));
         }
 
         /// The network as pipegrid JSON.

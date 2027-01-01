@@ -612,9 +612,12 @@ impl Fluid {
         }
     }
 
-    /// Whether all properties are finite and positive at `t`.
+    /// Whether `t` and all properties at it are finite and positive.
     pub(crate) fn valid_at(&self, t: Kelvin) -> bool {
         let ok = |v: f64| v.is_finite() && v > 0.0;
+        if !ok(t.0) {
+            return false;
+        }
         if self.is_gas() {
             return ok(self.density(t)) && ok(self.viscosity(t));
         }

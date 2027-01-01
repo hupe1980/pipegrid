@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import time
 from pathlib import Path
 
 import numpy as np
@@ -27,11 +28,33 @@ def test_a_day_matches_epanet() -> None:
     assert epanet.Event(3600, "pump", "10", "opened") in day.events
     frame = day.nodes.to_pandas("p_bar")
     assert frame.shape == (25, 97) and frame.index[1] == 1.0
-    np.testing.assert_array_equal(frame["River"], day.nodes.get("River", "p_bar"))
+    np.testing.assert_array_equal(frame["River"], day.nodes.of("River", "p_bar"))
     with pytest.raises(KeyError, match="use one of head_m"):
         day.nodes["pressure"]
     with pytest.raises(KeyError, match="no element"):
-        day.nodes.get("Atlantis", "p_bar")
+        day.nodes.of("Atlantis", "p_bar")
+
+
+def test_demand_falls_with_the_pressure() -> None:
+    inp = epanet.loads("""
+[JUNCTIONS]
+ town   10   5
+[RESERVOIRS]
+ lake   60
+[PIPES]
+ main   lake  town  1000  50  120
+[OPTIONS]
+ Units              LPS
+ Demand Model       PDA
+ Required Pressure  20
+[TIMES]
+ Duration           24
+""")
+    day = inp.simulate()
+    got, less = (float(day.nodes.of("town", f"{c}_l_per_s")[0]) for c in ("demand", "missing"))
+    assert got + less == pytest.approx(5.0)
+    assert (day.drawn_m3, day.missing_m3) == pytest.approx((got * 86.4, less * 86.4))
+    assert "missing_l_per_s" not in epanet.load(DATA / "Net1.inp").simulate().nodes
 
 
 def test_change_and_save(tmp_path: Path) -> None:
@@ -54,8 +77,8 @@ def test_change_and_save(tmp_path: Path) -> None:
 
 def test_errors() -> None:
     text = (DATA / "Net1.inp").read_text(encoding="utf-8")
-    with pytest.raises(pipegrid.UnsupportedError, match="outflow that depends on pressure"):
-        epanet.loads(text.replace("[EMITTERS]", "[EMITTERS]\n 10 1")).simulate()
+    with pytest.raises(pipegrid.UnsupportedError, match="leakage from pipe 10"):
+        epanet.loads(text.replace("[END]", "[LEAKAGE]\n 10 1 0\n[END]")).simulate()
     with pytest.raises(pipegrid.ParseError):
         epanet.loads("{}")
     with pytest.raises(pipegrid.LimitError):
@@ -67,3 +90,41 @@ def test_errors() -> None:
     with pytest.raises(pipegrid.UnsuppliedError, match=r"^at 2:00:00") as cut:
         epanet.loads(re.sub(r"(?s)\[CONTROLS\].*?(?=\n\[)", closed, text)).simulate()
     assert cut.value.time_s == 7200
+
+
+def test_below_vacuum() -> None:
+    inp = epanet.loads(
+        "[JUNCTIONS]\n town 10 5\n hill 90 1\n[RESERVOIRS]\n lake 60\n[PIPES]\n"
+        " main lake town 1000 150 120\n up town hill 100 150 120\n[OPTIONS]\n Units LPS\n"
+    )
+    with pytest.raises(pipegrid.InfeasibleError, match=r"below vacuum.*allow_below_vacuum"):
+        inp.simulate()
+    run = inp.simulate(allow_below_vacuum=True, pressure_tolerance_pa=1e-2, max_iterations=50)
+    assert run.events == [epanet.Event(0, "junction", "hill", "below vacuum")]
+    assert run.nodes.of("hill", "p_bar")[0] < -3
+    with pytest.raises(TypeError, match="temperature_tolerance_k"):
+        inp.simulate(temperature_tolerance_k=1)  # type: ignore[call-arg]
+
+
+def test_values_and_limits_have_their_type() -> None:
+    inp = epanet.load(DATA / "Net1.inp")
+    with pytest.raises(TypeError, match="not None"):
+        inp.set("PIPES", "10", "diameter", None)
+    for load in (pipegrid.load, epanet.load):
+        with pytest.raises(ValueError, match="max_bytes: expected a whole number"):
+            load(DATA / "Net1.inp", max_bytes=-1)
+        with pytest.raises(pipegrid.LimitError) as error:
+            load(DATA / "Net1.inp", max_bytes=1)
+        assert error.value.time_s is None
+
+
+def test_many_changes_take_little_time() -> None:
+    """Reading and setting a value does not copy or search the file."""
+    n = 20_000
+    pipes = "\n".join(f" p{i} a b 100 {100 + i % 7} 120" for i in range(n))
+    inp = epanet.loads(f"[JUNCTIONS]\n a 0\n b 0\n[PIPES]\n{pipes}\n")
+    start = time.perf_counter()
+    for i in range(n):
+        inp.set("PIPES", f"p{i}", "diameter", float(inp.get("PIPES", f"p{i}", "diameter") or 0) + 1)
+    assert time.perf_counter() - start < 5
+    assert inp.get("PIPES", f"p{n - 1}", "diameter") == str(101.0 + (n - 1) % 7)

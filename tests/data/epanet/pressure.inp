@@ -1,0 +1,53 @@
+[TITLE]
+Demand that depends on pressure, and emitters.
+
+[JUNCTIONS]
+ a     12   9    day
+ b     20   11   day
+ c     31   7    day
+ d     44   4    day
+ e     38   5    day
+ spring 15  -2
+ leak  14   0
+ dry   50   1
+
+[RESERVOIRS]
+ lake  62   level
+
+[PIPES]
+ p1    lake   a     700  250  120  0  Open
+ p2    a      b     600  150  120  0  Open
+ p3    b      c     600  120  110  0  Open
+ p4    c      d     500  100  110  0  Open
+ p5    d      e     400  100  110  0  Open
+ p6    e      a     900  120  110  0  Open
+ p7    spring b     300  100  120  0  Open
+ p8    a      leak  200  80   120  0  Open
+ p9    d      dry   300  80   120  0  Open
+
+[EMITTERS]
+ leak  0.45
+ c     0.1
+
+[PATTERNS]
+ day    0.5  0.4  0.9  1.8  1.4  1.0  1.6  0.8
+ level  1    1    1    0.92 0.9  0.96 1    1
+
+[TIMES]
+ Duration            24:00
+ Hydraulic Timestep  1:00
+ Pattern Timestep    3:00
+ Report Timestep     1:00
+
+[OPTIONS]
+ Units              LPS
+ Headloss           H-W
+ Demand Model       PDA
+ Minimum Pressure   4
+ Required Pressure  22
+ Pressure Exponent  0.5
+ Emitter Exponent   0.6
+ Accuracy           0.000001
+ Trials             200
+
+[END]

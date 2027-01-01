@@ -1,9 +1,10 @@
-//! Sparse LU: a fixed pattern with a fill-reducing order computed once, refilled values, and
-//! solves.
+//! Sparse direct solvers: a fixed pattern with a fill-reducing order computed once, refilled
+//! values, and solves. [`Symmetric`] is for the pressures, whose matrix is symmetric and positive
+//! definite, [`Pattern`] for the temperatures, whose matrix is not.
 //!
 //! Network matrices are structurally symmetric and very sparse. The columns are ordered by
 //! approximate minimum degree on the pattern of `A + Aᵀ` (Amestoy, Davis & Duff 1996, SIAM J.
-//! Matrix Anal. Appl. 17(4), see [`minimum_degree`]) and factorised by left-looking sparse LU,
+//! Matrix Anal. Appl. 17(4), see [`minimum_degree`]) and [`Pattern`] is factorised by left-looking sparse LU,
 //! whose work is proportional to the arithmetic (Gilbert & Peierls 1988, SIAM J. Sci. Stat.
 //! Comput. 9(5)). Pivots are chosen by threshold partial pivoting that prefers the diagonal,
 //! which keeps the order's low fill (Duff, Erisman & Reid 2017, *Direct Methods for Sparse
@@ -162,6 +163,201 @@ impl Pattern {
             *r = step_of[*r as usize];
         }
         Ok(f)
+    }
+}
+
+/// The pattern of a symmetric positive definite matrix, with the order and the places of the
+/// entries of `L` in `P·A·Pᵀ = L·D·Lᵀ` found once. The factorisation goes row by row, each row by a
+/// sparse triangular solve (Davis, T.A. (2005), Algorithm 849: a concise sparse Cholesky
+/// factorization package, ACM Trans. Math. Softw. 31(4):587–591, doi:10.1145/1114268.1114277).
+pub(crate) struct Symmetric {
+    n: usize,
+    /// The variable eliminated at each step.
+    order: Vec<u32>,
+    /// Where each entry's value is added: below `n` the diagonal of that step, else a place in
+    /// `left` after it.
+    slots: Vec<u32>,
+    /// By step: the earlier steps with an entry in `A`.
+    left: Lists,
+    /// By step: the earlier steps with an entry in its row of `L`, rising.
+    row: Lists,
+    /// By step: the later steps with an entry in its column of `L`, rising.
+    column: Lists,
+}
+
+/// Lists of steps, one after another: list `i` is `items[starts[i]..starts[i + 1]]`.
+struct Lists {
+    starts: Vec<u32>,
+    items: Vec<u32>,
+}
+
+impl Lists {
+    fn new() -> Lists {
+        Lists { starts: vec![0], items: Vec::new() }
+    }
+
+    fn close(&mut self) {
+        self.starts.push(self.items.len() as u32);
+    }
+
+    #[inline]
+    fn range(&self, i: usize) -> core::ops::Range<usize> {
+        self.starts[i] as usize..self.starts[i + 1] as usize
+    }
+}
+
+impl Symmetric {
+    /// A pattern of `n × n` with one triangle of the entries, each as (row, column) or (column,
+    /// row); duplicates are summed.
+    pub fn new(n: usize, entries: &[(usize, usize)]) -> Result<Symmetric, Singular> {
+        if n + entries.len() >= NONE as usize || entries.iter().any(|&(r, c)| r >= n || c >= n) {
+            return Err(Singular);
+        }
+        let order = minimum_degree(n, entries);
+        let mut step_of = vec![0u32; n];
+        for (k, &v) in order.iter().enumerate() {
+            step_of[v] = k as u32;
+        }
+        // The entries by their later step, then by the earlier one.
+        let steps = |&(r, c): &(usize, usize)| (step_of[r].max(step_of[c]), step_of[r].min(step_of[c]));
+        let mut sorted: Vec<((u32, u32), usize)> =
+            entries.iter().enumerate().map(|(i, e)| (steps(e), i)).collect();
+        sorted.sort_unstable();
+        let mut slots = vec![0; entries.len()];
+        let mut left = Lists::new();
+        let mut last = None;
+        for ((k, step), i) in sorted {
+            while left.starts.len() <= k as usize {
+                left.close();
+            }
+            if step < k && last != Some((k, step)) {
+                left.items.push(step);
+                last = Some((k, step));
+            }
+            slots[i] = if step < k { (n + left.items.len() - 1) as u32 } else { k };
+        }
+        while left.starts.len() <= n {
+            left.close();
+        }
+        // Row `k` of `L` has an entry at every step on the way up the elimination tree from an
+        // entry of `A` (Liu, J.W.H. (1990), SIAM J. Matrix Anal. Appl. 11(1):134–172, §3).
+        let (mut parent, mut mark) = (vec![NONE; n], vec![NONE; n]);
+        let mut row = Lists::new();
+        let mut column = Lists { starts: vec![0; n + 1], items: Vec::new() };
+        for k in 0..n as u32 {
+            let from = row.items.len();
+            mark[k as usize] = k;
+            for &start in &left.items[left.range(k as usize)] {
+                let mut i = start;
+                while mark[i as usize] != k {
+                    mark[i as usize] = k;
+                    row.items.push(i);
+                    column.starts[i as usize + 1] += 1;
+                    if parent[i as usize] == NONE {
+                        parent[i as usize] = k;
+                    }
+                    i = parent[i as usize];
+                }
+            }
+            if row.items.len() >= NONE as usize {
+                return Err(Singular);
+            }
+            row.items[from..].sort_unstable();
+            row.close();
+        }
+        for i in 0..n {
+            column.starts[i + 1] += column.starts[i];
+        }
+        let mut next = column.starts.clone();
+        column.items = vec![0; row.items.len()];
+        for k in 0..n {
+            for &i in &row.items[row.range(k)] {
+                column.items[next[i as usize] as usize] = k as u32;
+                next[i as usize] += 1;
+            }
+        }
+        Ok(Symmetric { n, order: order.iter().map(|&v| v as u32).collect(), slots, left, row, column })
+    }
+
+    /// The numeric factors of the pattern filled with `values` (one per entry, in entry order).
+    /// [`Singular`] where a diagonal entry is not a positive number.
+    pub fn factor(&self, values: &[f64]) -> Result<Cholesky<'_>, Singular> {
+        if values.len() != self.slots.len() {
+            return Err(Singular);
+        }
+        let n = self.n;
+        let mut a = vec![0.0; n + self.left.items.len()];
+        for (&slot, &v) in self.slots.iter().zip(values) {
+            a[slot as usize] += v;
+        }
+        let mut l = vec![0.0; self.column.items.len()];
+        let mut inverse = vec![0.0; n];
+        // The place of the next entry of each column.
+        let mut next = self.column.starts.clone();
+        let mut x = vec![0.0; n];
+        for k in 0..n {
+            let mut pivot = a[k];
+            for p in self.left.range(k) {
+                x[self.left.items[p] as usize] = a[n + p];
+            }
+            for &i in &self.row.items[self.row.range(k)] {
+                let i = i as usize;
+                let v = core::mem::take(&mut x[i]);
+                let done = self.column.starts[i] as usize..next[i] as usize;
+                for (&j, &lj) in self.column.items[done.clone()].iter().zip(&l[done.clone()]) {
+                    x[j as usize] -= lj * v;
+                }
+                let entry = v * inverse[i];
+                pivot -= entry * v;
+                l[done.end] = entry;
+                next[i] += 1;
+            }
+            // Round-off can take all of a pivot where weights differ by more than the arithmetic
+            // resolves. The least it can be keeps the factors positive definite.
+            inverse[k] = 1.0 / pivot.max(f64::EPSILON * a[k]);
+            if !(a[k] > 0.0 && inverse[k] > 0.0 && inverse[k].is_finite()) {
+                return Err(Singular);
+            }
+        }
+        Ok(Cholesky { pattern: self, l, inverse })
+    }
+}
+
+/// The factors `L` and `D⁻¹` of a [`Symmetric`] matrix.
+pub(crate) struct Cholesky<'a> {
+    pattern: &'a Symmetric,
+    l: Vec<f64>,
+    inverse: Vec<f64>,
+}
+
+impl Cholesky<'_> {
+    /// Solve in place for one vector of length `n` (another length is left unchanged).
+    pub fn solve_vec(&self, x: &mut [f64]) {
+        let p = self.pattern;
+        if x.len() != p.n {
+            return;
+        }
+        let mut work: Vec<f64> = p.order.iter().map(|&v| x[v as usize]).collect();
+        for k in 0..p.n {
+            let v = work[k];
+            let column = p.column.range(k);
+            for (&j, l) in p.column.items[column.clone()].iter().zip(&self.l[column]) {
+                work[j as usize] -= l * v;
+            }
+            work[k] = v * self.inverse[k];
+        }
+        for k in (0..p.n).rev() {
+            let column = p.column.range(k);
+            let sum: f64 = p.column.items[column.clone()]
+                .iter()
+                .zip(&self.l[column])
+                .map(|(&j, l)| l * work[j as usize])
+                .sum();
+            work[k] -= sum;
+        }
+        for (&v, &value) in p.order.iter().zip(&work) {
+            x[v as usize] = value;
+        }
     }
 }
 
@@ -372,7 +568,9 @@ fn eliminate(i: usize, order: &mut Vec<usize>, merged: &mut [Vec<u32>]) {
 /// eliminated variable becomes an element that stands for the clique of its neighbours; elements
 /// next to a new one are absorbed (§2), degrees are bounded from above by the sizes of the
 /// elements outside the new one (§4), and variables with the same neighbours are eliminated
-/// together (§3).
+/// together (§3). Each elimination next to a variable reads its neighbours: one with very many of
+/// them is left out and comes last (Amestoy, Davis & Duff 2004, ACM Trans. Math. Softw. 30(3),
+/// §2).
 fn minimum_degree(n: usize, entries: &[(usize, usize)]) -> Vec<usize> {
     let (starts, mut list, mut length) = neighbours(n, entries);
     // The elements next to a variable; the variables of an element.
@@ -388,8 +586,15 @@ fn minimum_degree(n: usize, entries: &[(usize, usize)]) -> Vec<usize> {
         degree: vec![0; n],
         lowest: 0,
     };
+    let dense = (10.0 * (n as f64).sqrt()).max(16.0) as u32;
+    let mut last = Vec::new();
     for i in (0..n).rev() {
-        queue.put(i as u32, length[i]);
+        if length[i] > dense {
+            weight[i] = 0;
+            last.push(i);
+        } else {
+            queue.put(i as u32, length[i]);
+        }
     }
     let mut mark = vec![NONE; n];
     // Per element: the pivot that measured it last, and its weight outside that pivot's element.
@@ -502,12 +707,59 @@ fn minimum_degree(n: usize, entries: &[(usize, usize)]) -> Vec<usize> {
         }
         members[pivot] = element;
     }
+    order.extend(last);
     order
+}
+
+/// Solve a small dense system, given as rows with their right-hand sides, by Gaussian
+/// elimination with partial pivoting (Golub, G.H. & Van Loan, C.F. (2013), Matrix Computations,
+/// 4th ed., Johns Hopkins University Press, §3.4). `None` where it is singular.
+pub(crate) fn solve_dense(mut rows: Vec<(Vec<f64>, f64)>) -> Option<Vec<f64>> {
+    let n = rows.len();
+    for k in 0..n {
+        let size = |r: &(Vec<f64>, f64)| r.0.get(k).map_or(0.0, |v| v.abs());
+        let pivot = (k..n)
+            .max_by(|&a, &b| rows.get(a).map_or(0.0, size).total_cmp(&rows.get(b).map_or(0.0, size)))?;
+        rows.swap(k, pivot);
+        let (above, below) = rows.split_at_mut(k + 1);
+        let (row, right) = above.last()?;
+        let diagonal = *row.get(k)?;
+        if diagonal.is_nan() || diagonal.abs() < 1e-12 {
+            return None;
+        }
+        for (other, r) in below {
+            let factor = *other.get(k)? / diagonal;
+            for (x, y) in other.iter_mut().zip(row.iter()).skip(k) {
+                *x -= factor * y;
+            }
+            *r -= factor * *right;
+        }
+    }
+    let mut x = vec![0.0; n];
+    for (k, (row, right)) in rows.iter().enumerate().rev() {
+        let known: f64 = row.iter().zip(&x).skip(k + 1).map(|(a, b)| a * b).sum();
+        *x.get_mut(k)? = (right - known) / row.get(k)?;
+    }
+    Some(x)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_dense_system_needs_a_pivot() {
+        let x = solve_dense(vec![
+            (vec![0.0, 2.0, 1.0], 7.0),
+            (vec![1.0, 1.0, 0.0], 3.0),
+            (vec![2.0, 0.0, 1.0], 5.0),
+        ]);
+        for (a, b) in x.unwrap().iter().zip([1.0, 2.0, 3.0]) {
+            assert!((a - b).abs() < 1e-14);
+        }
+        assert_eq!(solve_dense(vec![(vec![1.0, 2.0], 1.0), (vec![2.0, 4.0], 2.0)]), None);
+        assert_eq!(solve_dense(Vec::new()), Some(Vec::new()));
+    }
 
     /// A small deterministic generator (`SplitMix64`; Steele, Lea & Flood 2014, OOPSLA).
     struct Rng(u64);
@@ -597,6 +849,69 @@ mod tests {
         let values: Vec<f64> = entries.iter().map(|(r, c)| if r == c { 50.0 } else { -1.0 }).collect();
         let f = Pattern::new(n, &entries).unwrap().factor(&values).unwrap();
         assert_eq!((f.l.index.len(), f.u.index.len()), (n - 1, n - 1));
+    }
+
+    /// Two hubs with 5,000 neighbours each, some of them shared, come last.
+    #[test]
+    fn hubs_come_last() {
+        let (n, mut rng) = (10_002, Rng(5));
+        let mut entries: Vec<(usize, usize)> = (0..n).map(|i| (i, i)).collect();
+        for i in 2..n {
+            entries.extend([(i, i % 2), (i % 2, i)]);
+            if rng.below(10) == 0 {
+                entries.extend([(i, 1 - i % 2), (1 - i % 2, i)]);
+            }
+        }
+        let pattern = Pattern::new(n, &entries).unwrap();
+        let mut hubs = pattern.order[n - 2..].to_vec();
+        hubs.sort_unstable();
+        assert_eq!(hubs, [0, 1]);
+        let values: Vec<f64> = entries.iter().map(|(r, c)| if r == c { 6000.0 } else { -1.0 }).collect();
+        let f = pattern.factor(&values).unwrap();
+        assert!(f.l.index.len() <= entries.len() / 2);
+    }
+
+    /// Random networks with weights over 12 orders of magnitude: the residual is at rounding level,
+    /// and what is not positive definite is refused.
+    #[test]
+    fn solves_random_networks() {
+        let mut rng = Rng(9);
+        for _ in 0..400 {
+            let n = 1 + rng.below(80);
+            let mut entries: Vec<(usize, usize)> = (0..n).map(|i| (i, i)).collect();
+            let mut values = vec![1e-6; n];
+            for _ in 0..rng.below(4 * n) {
+                let (a, b) = (rng.below(n), rng.below(n));
+                if a != b {
+                    let g = crate::math::pow(10.0, rng.below(13) as f64 - 6.0);
+                    entries.push((a, b));
+                    values.push(-g);
+                    values[a] += g;
+                    values[b] += g;
+                }
+            }
+            let pattern = Symmetric::new(n, &entries).unwrap();
+            let b: Vec<f64> = (0..n).map(|_| rng.number()).collect();
+            let mut x = b.clone();
+            pattern.factor(&values).unwrap().solve_vec(&mut x);
+            let (mut r, mut size) = (b.clone(), vec![1.0; n]);
+            for (&(i, j), v) in entries.iter().zip(&values) {
+                for (i, j) in if i == j { vec![(i, j)] } else { vec![(i, j), (j, i)] } {
+                    r[i] -= v * x[j];
+                    size[i] += (v * x[j]).abs();
+                }
+            }
+            assert!(r.iter().zip(&size).all(|(r, s)| r.abs() < 1e-12 * s), "n {n}");
+            values[0] = -1.0;
+            assert!(pattern.factor(&values).is_err());
+        }
+        let nothing = Symmetric::new(0, &[]).unwrap();
+        nothing.factor(&[]).unwrap().solve_vec(&mut []);
+        assert!(Symmetric::new(2, &[(0, 2)]).is_err());
+        assert!(Symmetric::new(2, &[(0, 0)]).unwrap().factor(&[1.0]).is_err(), "an empty row");
+        for v in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+            assert!(Symmetric::new(1, &[(0, 0)]).unwrap().factor(&[v]).is_err(), "{v}");
+        }
     }
 
     #[test]

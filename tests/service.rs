@@ -96,3 +96,28 @@ fn aggregate_existing_service_results() {
     let empty = pipegrid::ServiceReport::from_hours(Vec::new());
     assert_eq!(empty.status(), ServiceStatus::Unconstrained);
 }
+
+/// Warm enough, but only with a pump of its own: not served.
+#[test]
+fn a_negative_differential_pressure_is_no_service() {
+    let mut net = Network::new();
+    let [s, a, b, r] = net.junctions();
+    net.add(Plant::with_lift(r, s, bar(12.0), bar(0.5), celsius(70.0)));
+    net.add(Pipe::new(s, a, m(1000.0), mm(50.0)));
+    net.add(Pipe::new(b, r, m(1000.0), mm(50.0)));
+    let c = net.add(Consumer::with_return_temperature(a, b, kw(200.0), celsius(40.0)));
+    net.consumers[c.index()].min_supply = Some(celsius(60.0));
+    let sol = net.solve().unwrap();
+    assert!(sol.consumer(c).unwrap().differential_pressure.0 < 0.0);
+    let service = sol.service().unwrap();
+    assert_eq!(
+        (service.temperature.violated, service.pressure.checked, service.pressure.violated),
+        (0, 1, 1)
+    );
+    let search = pipegrid::SupplySearch::new(celsius(55.0), celsius(95.0));
+    // Hotter water needs less flow and with it less pressure.
+    let curve = net.lowest_supply(&Batch::new(1), &search, &pipegrid::Options::default()).unwrap();
+    if let Some(supply) = curve.supply(0) {
+        assert!(supply > celsius(60.5), "{supply:?}");
+    }
+}

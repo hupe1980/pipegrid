@@ -83,7 +83,7 @@ jobs:
         if: matrix.test
         run: |
           wheel=$(ls python/dist/*.whl)
-          for py in 3.11 3.14; do
+          for py in 3.11 3.15; do
             uv run -q --isolated --no-project --python "$py" --with "$wheel" \
               --with pytest --with pandas --with polars -- python -m pytest -q python/tests
           done
@@ -104,6 +104,12 @@ jobs:
           command: sdist
           working-directory: python
           args: --out dist
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      # A platform without a wheel builds the package from it.
+      - name: Build and test the sdist
+        run: |
+          uv run -q --isolated --no-project --python 3.13 --with "$(ls python/dist/*.tar.gz)" \
+            --with pytest --with pandas --with polars -- python -m pytest -q python/tests
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: python-sdist

@@ -1,0 +1,88 @@
+[TITLE]
+Every kind of control valve over a day.
+
+[JUNCTIONS]
+ main   20    2    day
+ f1     18    0
+ f2     18    0
+ flow   16    12   day
+ s1     30    0
+ s2     30    0
+ sust   10    14   day
+ b1     15    0
+ b2     15    0
+ brk    12    3    day
+ g1     14    0
+ g2     14    0
+ gen    12    4    day
+ p1     16    0
+ p2     16    0
+ pos    12    3    day
+ far    10    2
+
+[RESERVOIRS]
+ lake   75    level
+
+[TANKS]
+ tower  48    3    0.5  14   9    0
+
+[PIPES]
+ feed   lake   main   900   300  120  0  Open
+ a1     main   f1     100   200  120  0  Open
+ a2     f2     flow   300   200  120  0  Open
+ fill   flow   tower  400   200  120  0  Open
+ c1     main   s1     700   150  110  0  Open
+ c2     s2     sust   400   200  120  0  Open
+ c3     main   sust   900   150  120  0  Open
+ d1     main   b1     100   150  120  0  Open
+ d2     b2     brk    300   150  120  0  Open
+ e1     main   g1     100   150  120  0  Open
+ e2     g2     gen    300   150  120  0  Open
+ h1     main   p1     100   150  120  0  Open
+ h2     p2     pos    300   150  120  0  Open
+ ring   brk    gen    800   100  120  0  Open
+ end    pos    far    500   100  120  0  Open
+
+[VALVES]
+ limit    f1  f2  150  FCV  10    2
+ sustain  s1  s2  150  PSV  38    1
+ break    b1  b2  100  PBV  9     3
+ general  g1  g2  100  GPV  loss
+ partly   p1  p2  100  PCV  60    4    share
+ throttle s1  main 80  TCV  400
+
+[CURVES]
+ loss    0    0
+ loss    3    2
+ loss    6    7
+ loss    12   20
+ share   0    0
+ share   30   10
+ share   60   35
+ share   100  100
+
+[PATTERNS]
+ day     0.6  0.5  0.8  1.4  1.1  1.0  1.2  0.7
+ level   1    1    0.97 0.9  0.85 0.95 1    1
+
+[CONTROLS]
+ LINK limit 14 AT TIME 9
+ LINK limit OPEN AT TIME 15
+ LINK limit 6 AT TIME 18
+ LINK sustain 33 AT TIME 12
+ LINK break 4 AT TIME 10
+ LINK partly 90 AT TIME 13
+
+[TIMES]
+ Duration            24:00
+ Hydraulic Timestep  1:00
+ Pattern Timestep    3:00
+ Report Timestep     1:00
+
+[OPTIONS]
+ Units      LPS
+ Headloss   H-W
+ Accuracy   0.000001
+ Trials     200
+
+[END]

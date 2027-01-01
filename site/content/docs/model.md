@@ -133,4 +133,5 @@ sources also have `power_kw`, junctions the [quality of their gas](@/docs/gas.md
 
 `net.solve_with(&Options { .. })` changes the tolerances and iteration limits. The defaults
 need no tuning: 1 mPa for pressures and mass balance, 0.1 mK for temperatures, 100 hydraulic
-and 100 coupling iterations (2,000 in a step of a [time series with delays](@/docs/transport-delays.md)). A gas network's coupling converges on the pressure tolerance.
+and 100 coupling iterations (500 for a steady state of a liquid, 2,000 in a step of a
+[time series with delays](@/docs/transport-delays.md)). A gas network's coupling converges on the pressure tolerance.

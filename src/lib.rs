@@ -46,14 +46,16 @@
 //! - Temperatures: the exact exponential decay along each pipe (Frederiksen & Werner 2013)
 //!   and enthalpy mixing, solved as one sparse linear system.
 //! - Water properties depend on temperature (Popiel & Wojtkowiak 1998); hydraulics and
-//!   temperatures alternate until they agree.
+//!   temperatures alternate until they agree, or are solved at once by Newton–GMRES where that
+//!   does not settle (Knoll & Keyes 2004).
 //! - Gas: isothermal flow in the squared pressure (Osiadacz 1987; Menon 2005), real-gas
 //!   compressibility of natural gas and hydrogen mixtures by GERG-2008 (Kunz & Wagner
 //!   2012, ISO 20765-2), checked against NIST data and an independent implementation.
 //! - Transport delays ([`Batch::time_step`]): water keeps its order in every pipe and cools by
 //!   the time it spends there (van der Heijde et al. 2017).
 //! - Water networks ([`epanet`]): Hazen–Williams, Darcy–Weisbach or Manning, tanks by explicit
-//!   Euler steps, pumps and check valves as one-way links (Piller et al. 2020).
+//!   Euler steps, pumps, check valves and control valves as one-way links, bounds and losses in the
+//!   same solver (Piller et al. 2020; Deuerlein et al. 2023).
 //! - Calibration ([`Network::calibrate`]): weighted least squares by Levenberg–Marquardt
 //!   (Marquardt 1963).
 //!

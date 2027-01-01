@@ -32,14 +32,17 @@
 #![deny(clippy::indexing_slicing)]
 
 mod model;
+mod rules;
 mod run;
 
 use core::fmt;
+use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use crate::error::Error;
 use crate::limits::Limits;
 
-pub use run::{Change, Event, Row, Run, Series};
+pub use run::{Change, Event, Options, Row, Run, Series};
 
 const FORMAT: &str = "EPANET";
 
@@ -130,11 +133,20 @@ struct Line {
 }
 
 /// An EPANET input file.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct Inp {
     lines: Vec<Line>,
     latin1: bool,
     limits: Limits,
+    /// The last line of every id by section, made when first asked for. [`Inp::set`] moves none.
+    ids: OnceLock<HashMap<(usize, String), usize>>,
+}
+
+/// The same text, encoding and limits.
+impl PartialEq for Inp {
+    fn eq(&self, other: &Inp) -> bool {
+        (&self.lines, self.latin1, &self.limits) == (&other.lines, other.latin1, &other.limits)
+    }
 }
 
 /// The tokens of a line before its comment, with their positions. A token in double quotes may
@@ -226,7 +238,7 @@ impl Inp {
         if !any {
             return Err(Error::Parse { format: FORMAT, message: "no section such as [JUNCTIONS]".into() });
         }
-        Ok(Inp { lines, latin1, limits: *limits })
+        Ok(Inp { lines, latin1, limits: *limits, ids: OnceLock::new() })
     }
 
     /// The file as bytes, in the encoding it was read in.
@@ -265,10 +277,20 @@ impl Inp {
         let Some(column) = fields.iter().position(|f| *f == field) else {
             return Err(no(format!("field {field:?} of {name}; use one of {}", fields.join(", "))));
         };
-        // The last line of an id is the one that counts.
-        let line = self.rows(name).filter(|(_, row)| row.first() == Some(&id)).last();
-        match line {
-            Some((line, _)) => Ok((line - 1, column + 1)),
+        let ids = self.ids.get_or_init(|| {
+            let mut ids = HashMap::new();
+            for (i, line) in self.lines.iter().enumerate().filter(|(_, l)| !l.header) {
+                let known = line.section.filter(|s| FIELDS.iter().any(|f| SECTIONS.get(*s) == Some(&f.0)));
+                if let (Some(section), Some((_, id))) = (known, tokens(&line.text).first()) {
+                    // The last line of an id is the one that counts.
+                    ids.insert((section, (*id).to_owned()), i);
+                }
+            }
+            ids
+        });
+        let section = SECTIONS.iter().position(|s| s == name).unwrap_or_default();
+        match ids.get(&(section, id.to_owned())) {
+            Some(&line) => Ok((line, column + 1)),
             None => Err(no(format!("{name} without a line for {id:?}"))),
         }
     }

@@ -58,13 +58,27 @@ at any report time is further away than the tolerance.
 |---|---|---|---|
 | Net1, Net2, Net3 (EPANET's examples) | Hazen-Williams, tanks, pumps, controls, patterns | 0.6 mm, 0.03 L/s | 2 mm, 0.05 L/s |
 | Pumps and valves | check valves, pump curves, constant power, speeds | 2.7 mm, 0.003 L/s | 5 mm, 0.01 L/s |
+| Pressure-reducing valves | throttling, open, closed, settings changed by controls | 0.3 mm, 0.002 L/s | 1 mm, 0.005 L/s |
+| Control valves | FCV, PSV, PBV, GPV and PCV throttling, open and closed; settings changed by controls | 1.0 mm, 0.002 L/s | 2 mm, 0.01 L/s |
+| Rules | time, clock, level, pressure and flow; ELSE, priorities | 0.05 mm, 0.0001 L/s | 2 mm, 0.01 L/s |
+| Outlets | emitters, pressure-driven demand | 0.09 mm, 0.0001 L/s | 2 mm, 0.01 L/s |
 | Tanks | full, empty, overflow, pressure control | 1.1 mm, 0.007 L/s | 2 mm, 0.02 L/s |
 | Darcy-Weisbach | | 23 mm, 0.19 L/s | 30 mm, 0.25 L/s |
 | Chezy-Manning | | 39 mm, 0.19 L/s | 50 mm, 0.25 L/s |
 
-The last two differ by choice: pipegrid solves the Colebrook-White equation, EPANET
+Valves and outlets are also checked without EPANET. On 2,600 random meshes with every kind of valve,
+emitters and pressure-driven demand, each valve holds its pressure or flow, stands open or is closed
+as the pressures beside it demand, and each outlet gives what its pressure calls for. Of 10,000 such
+meshes, 4 ended in an error for lack of convergence.
+
+Darcy-Weisbach and Chezy-Manning differ by choice: pipegrid solves the Colebrook-White equation, EPANET
 approximates it by Swamee and Jain's formula, and EPANET rounds Manning's constant, which makes its
 friction 0.6 % smaller.
+
+The premises of a rule with `<`, `>` and `=` have a margin of 0.001 in the file's unit, as in EPANET;
+`<=` and `>=` are exact, where EPANET misses an equal value
+([pull request 979](https://github.com/OpenWaterAnalytics/EPANET/pull/979)). Where a level passes the value just at a rule step, a rule can act one step
+earlier or later than in EPANET.
 
 Two results of EPANET 2.3.5 are not reproduced. In a file with metric units, a pump of constant
 power delivers 1.341 times its kW, the ratio of kW to horsepower; the comparison corrects for
@@ -112,7 +126,7 @@ program.
 
 pandapipes ships example networks with results from OpenModelica and STANET. The test
 suite loads 55 networks from pandapipes' own files (the heat and water examples, the gas
-examples without a compressor, the Schutterwald networks three heat rings and insulated pipes), solves
+examples without a compressor, the Schutterwald networks, three heat rings and insulated pipes), solves
 each, and compares with pandapipes' solution of the same file and with the reference
 values. The two gas examples with a compressor are refused, by name. pandapipes is run
 outside the crate to produce the fixtures; it is a test reference only.
@@ -156,6 +170,9 @@ the balance of every component on the Schutterwald gas network and on random mes
   either read or refused with an error, never a panic.
 - Validation reports out-of-range values by element and field. File loading checks
   byte limits before parsing.
+- 750 random heating meshes on hills of 10, 30 and 100 m, at full and at a tenth of their load: each is
+  solved or refused because water cools too far on its way. Mass and heat balance at every junction,
+  the heat within 1 W, calculated from the results alone.
 - Replay preserves the original starts, including on meshes with multiple flow patterns.
 
 ## Speed
@@ -167,12 +184,14 @@ Run `just speed` and `just speed-pandapipes` to compare on your hardware.
 |---|---:|---:|---:|
 | Water | 2,559 | 3 ms | 23 ms |
 | Heat | 488 | 0.8 ms | 20 ms |
-| Gas | 2,559 | 4 ms | 19 ms |
-| Gas, six-component GERG-2008 mixture | 2,559 | 6 ms | |
+| Gas | 2,559 | 3 ms | 19 ms |
+| Gas, six-component GERG-2008 mixture | 2,559 | 5 ms | |
 | Heat, a year of hours with transport delays | 488 | 7 s | |
 
-A day of EPANET's largest example, Net3 with 97 nodes, takes 2.7 ms from Python. EPANET 2.3.5
-needs 0.9 ms for it, reading the file included.
+A day of EPANET's largest example, Net3 with 97 nodes, takes 1.0 ms. EPANET 2.3.5
+needs 0.9 ms for it, reading the file included. On larger public models EPANET took between a sixth of
+pipegrid's time and 20 times as long. It stops at the file's accuracy, usually a change of the flows by
+0.1 %; pipegrid solves every step to 1 mPa.
 
 The Rust benchmark averages ten solves after warm-up. The Python comparison uses the median of
 seven `pipeflow` calls; installing numba does not change it.

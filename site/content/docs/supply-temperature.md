@@ -82,8 +82,8 @@ the floor. The consumer index identifies the station responsible, if one is.
 | Python | Rust | Meaning |
 |---|---|---|
 | `supply` | `Supply` | The inlet was colder than its minimum. |
-| `dp` | `DifferentialPressure` | Differential pressure fell below the target. |
-| `infeasible` | `Infeasible` | The network could not work at all: a station's supply fell to its fixed return temperature, or its flow needed more pressure than the plant holds. |
+| `dp` | `DifferentialPressure` | Differential pressure fell below the target, or below 0 without one. |
+| `infeasible` | `Infeasible` | The network could not work at all: a station's supply fell to its fixed return temperature, or a pressure below vacuum. |
 | `floor` | `Floor` | The floor itself worked. |
 
 For the margins **at** the answer, use `curve.service()` in either language.
@@ -109,7 +109,7 @@ lift = net.element("plants", 0)["lift_bar"] - study.pressure["margin_bar"]  # ba
 ## What the answer means
 
 - **Served.** Every consumer that draws heat gets at least `min_supply_c` at its inlet and
-  `min_dp_bar` across it. Consumers without requirements, without demand or out of service
+  `min_dp_bar` across it, never less than 0. Consumers without requirements, without demand or out of service
   impose nothing. Without any requirement the answer is the lowest temperature the network can
   work at.
 - **Within the tolerance.** The answer serves every consumer and the answer minus the

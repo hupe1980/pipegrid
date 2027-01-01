@@ -1,0 +1,73 @@
+[TITLE]
+Written for pipegrid: pressure-reducing valves that throttle, stand fully open and close.
+
+[JUNCTIONS]
+;ID    Elev  Demand  Pattern
+ main  20    0
+ hill  45    6       day
+ A1    12    0
+ A2    10    8       day
+ A3    8     5       night
+ B1    15    0
+ B2    14    7       day
+ C1    11    0
+ C2    9     4       day
+ D1    5     0
+ D2    4     3       off
+
+[RESERVOIRS]
+ lake  95    level
+ low   46
+
+[TANKS]
+;ID    Elev  Init  Min  Max  Diam  MinVol
+ T     70    3     0.5  5    14    0
+
+[PIPES]
+;ID   From  To    Length Diam  C    Minor  Status
+ P1   lake  main  1200   300   120  0      Open
+ P2   main  hill  800    200   110  0      Open
+ P3   hill  T     500    200   120  0      Open
+ P4   A1    A2    400    200   120  0      Open
+ P5   A2    A3    600    150   110  0      Open
+ P6   B1    B2    500    100   100  0      Open
+ P7   B2    A3    900    100   100  0      Open
+ P8   C1    C2    300    150   120  0      Open
+ P9   C2    low   700    150   120  0      Open
+ P10  D1    D2    300    100   120  0      Open
+
+[VALVES]
+;ID      From  To  Diam Type Setting Minor
+ zone    main  A1  200  PRV  45      2
+ second  hill  B1  100  PRV  38      5
+ backup  main  C1  150  PRV  30      0
+ last    A3    D1  80   PRV  25      1
+
+[CONTROLS]
+ LINK zone 38 AT TIME 6
+ LINK zone 70 AT TIME 12
+ LINK backup 42 AT TIME 8
+ LINK backup CLOSED AT TIME 16
+ LINK backup OPEN AT TIME 18
+ LINK backup 30 AT TIME 20
+ LINK last 20 IF NODE T BELOW 1
+
+[PATTERNS]
+ day    0.4 0.8 1.6 1.2 1.5 0.6
+ night  1.5 1.2 0.6 0.4 0.8 1.4
+ off    1 0 1 1 0 1
+ level  1.0 0.98 0.9 0.8 0.93 1.0
+
+[TIMES]
+ Duration            24:00
+ Hydraulic Timestep  1:00
+ Pattern Timestep    4:00
+ Report Timestep     1:00
+
+[OPTIONS]
+ Units     LPS
+ Headloss  H-W
+ Accuracy  0.00001
+ Trials    200
+
+[END]

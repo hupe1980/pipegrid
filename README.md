@@ -1,6 +1,6 @@
 # pipegrid
 
-**Simulate district heating, gas and water networks in Rust and Python.** Pressures, flows and temperatures in radial or meshed networks, with transport delays, calibration from sensors, and natural gas and hydrogen blends up to 350 bar that mix where they meet. Reads and writes EPANET files.
+**Simulate district heating, gas and water networks in Rust and Python.** Pressures, flows and temperatures in radial or meshed networks, with transport delays, calibration from sensors, and natural gas and hydrogen blends up to 350 bar that mix where they meet. Simulates and edits EPANET files.
 
 [![crates.io](https://img.shields.io/crates/v/pipegrid)](https://crates.io/crates/pipegrid)
 [![PyPI](https://img.shields.io/pypi/v/pipegrid)](https://pypi.org/project/pipegrid/)
@@ -203,7 +203,7 @@ inp = epanet.loads("""
 [OPTIONS]
  Units LPS
 """)  # or epanet.load("town.inp")
-inp.simulate().nodes.get("town", "p_bar")  # over the file's duration, here one instant
+inp.simulate().nodes.of("town", "p_bar")  # over the file's duration, here one instant
 inp.set("PIPES", "main", "diameter", 200)  # comments and all other sections stay
 inp.save("wider.inp")
 ```

@@ -1,4 +1,4 @@
-"""Simulate district heating and gas networks, backed by the Rust crate ``pipegrid``.
+"""Simulate district heating, gas and water networks, backed by the Rust crate ``pipegrid``.
 
     >>> import pipegrid
     >>> net = pipegrid.Network()
@@ -253,8 +253,8 @@ class SolverOptions(TypedDict, total=False):
     max_iterations: int
     """Limit of each hydraulic solve (default 100)."""
     max_coupling_iterations: int
-    """Limit of the coupling of hydraulics and temperatures (default 100); a step of a series
-    with ``time_step_s`` may take 20 times as many."""
+    """Limit of the coupling of hydraulics and temperatures (default 100); a steady state of a
+    liquid may take 5 times as many, a step of a series with ``time_step_s`` 20 times."""
 
 
 def _count(value: Any, name: str, bits: int = 32) -> int | None:
@@ -909,6 +909,9 @@ class Network:
     network is solved, all problems at once.
     """
 
+    # A misspelt attribute is an error.
+    __slots__ = ("__weakref__", "_native")
+
     def __init__(
         self, *, ambient_c: float = 10.0, fluid: str | Mapping[str, Any] = "water"
     ) -> None:
@@ -931,6 +934,15 @@ class Network:
         net = cls.__new__(cls)
         net._native = native
         return net
+
+    @property
+    def ambient_c(self) -> float:
+        """The temperature around the pipes, °C; a gas flows at it."""
+        return self._native.ambient_c
+
+    @ambient_c.setter
+    def ambient_c(self, value: float) -> None:
+        self._native.ambient_c = float(value)
 
     def _add(self, kind: str, plain: Mapping[str, Any] | None = None, /, **fields: Any) -> int:
         element = {k: _value(v, kind, k) for k, v in fields.items() if v is not None}
@@ -1471,31 +1483,46 @@ class Network:
             raise ValueError("no table 'network', use an element table such as 'plants'")
         return self._native.count(table)
 
-    def element(self, table: str, index: int | np.integer[Any]) -> dict[str, Any]:
-        """Read one input row in pipegrid JSON units without solving or exporting the network.
-
-        IDs start at zero. Editing the returned dictionary leaves the network unchanged.
-        """
-        if isinstance(index, bool) or not isinstance(index, int | np.integer):
-            raise TypeError("expected an integer element ID")
-        i = int(index)
+    def index(self, table: str, element: int | np.integer[Any] | str) -> int:
+        """The id of an element, given by its id or by a name no other one of its table has."""
+        if isinstance(element, str):
+            found = self._native.named(table, element)
+            if len(found) != 1:
+                raise KeyError(f"{len(found) or 'no'} elements of {table} are named {element!r}")
+            return found[0]
+        if isinstance(element, bool) or not isinstance(element, int | np.integer):
+            raise TypeError("expected an integer element ID or a name")
+        i = int(element)
         count = self.count(table)
         if not 0 <= i < count:
             raise IndexError(f"{table} has {count} rows, no element at index {i}")
+        return i
+
+    def element(self, table: str, index: int | np.integer[Any] | str) -> dict[str, Any]:
+        """Read one input row in pipegrid JSON units without solving or exporting the network.
+
+        ``index`` is its ID, from zero, or its name. Editing the returned dictionary leaves the
+        network unchanged.
+        """
+        i = self.index(table, index)
         return cast(dict[str, Any], json.loads(self._native.element_json(table, i)))
 
-    def update(self, table: str, index: int | np.integer[Any], **fields: Any) -> None:
+    def update(self, table: str, index: int | np.integer[Any] | str, **fields: Any) -> None:
         """Change fields of one element, named as in :meth:`element` (``from_`` for ``from``).
 
         ``None`` takes a field back to its default. A control replaces the other one of its
         choice: ``dt_k`` that of a consumer with ``return_c``. Values are checked when the
         network is solved.
         """
-        element = self.element(table, index)
+        i = self.index(table, index)
+        element = self.element(table, i)
         kind = table.removesuffix("s")
+        choice = _CHOICES.get(kind, set())
+        controls = sorted(f for f in choice if fields.get(f) is not None)
+        if len(controls) > 1:
+            raise TypeError(f"{' and '.join(controls)} exclude each other: give one of them")
         for field, value in fields.items():
             field = "from" if field == "from_" else field
-            choice = _CHOICES.get(kind, set())
             if field in choice and value is not None:
                 element = {k: v for k, v in element.items() if k not in choice}
             if value is None:
@@ -1506,7 +1533,7 @@ class Network:
                 element[field] = _curve(value)
             else:
                 element[field] = _value(value, kind, field)
-        self._native.replace(table, int(index), json.dumps(element))
+        self._native.replace(table, i, json.dumps(element))
 
     def copy(self) -> Network:
         """An independent copy, for a variant to change. It shares memory until one changes."""
@@ -1551,6 +1578,7 @@ def _limit_error(limit: int, actual: int) -> LimitError:
 
 def _read(path: str | os.PathLike[str], max_bytes: int | None) -> bytes:
     """The bytes of a file, unless it is above the limit."""
+    max_bytes = _count(max_bytes, "max_bytes", 64)
     limit = _native.MAX_BYTES if max_bytes is None else max_bytes
     size = os.stat(path).st_size
     if size > limit:
@@ -1567,7 +1595,8 @@ def loads(text: str, *, max_bytes: int | None = None, max_elements: int | None =
     """
     if not isinstance(text, str):
         raise TypeError(f"loads takes text (str), not {type(text).__name__}")
-    return Network._wrap(_native.Network.from_json(text, max_bytes, max_elements))
+    limits = _count(max_bytes, "max_bytes", 64), _count(max_elements, "max_elements", 64)
+    return Network._wrap(_native.Network.from_json(text, *limits))
 
 
 def load(

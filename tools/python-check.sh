@@ -10,7 +10,7 @@ cargo clippy --locked -p pipegrid-python --all-targets -- -D warnings
 venv="${PIPEGRID_VENV:-$PWD/target/python}"
 uv venv -q --allow-existing --python 3.11 "$venv"
 cd python
-VIRTUAL_ENV="$venv" uv pip install -q --group pyproject.toml:dev
+VIRTUAL_ENV="$venv" uv pip install -q -r requirements-dev.txt
 VIRTUAL_ENV="$venv" "$venv/bin/maturin" develop -q --uv --locked
 "$venv/bin/ruff" format --check .
 "$venv/bin/ruff" check .

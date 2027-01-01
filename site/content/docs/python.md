@@ -1,7 +1,7 @@
 +++
 title = "Python guide"
 description = "Simulate district heating, gas and water networks in Python: build or load a network, solve it, try variants and read results in NumPy, pandas or Polars."
-weight = 60
+weight = 11
 +++
 
 ```sh
@@ -11,7 +11,18 @@ pip install pipegrid  # Python 3.11+, wheels for Linux, macOS and Windows
 The package is the Rust crate behind a typed Python layer: the same model, the same solver,
 the same results bit for bit. NumPy is its only dependency; pandas and polars are optional.
 
-## Build a network
+```python
+import pipegrid
+
+net = pipegrid.Network()
+a, b = net.junctions(2)
+net.feed(a, pressure_bar=3, temperature_c=70)
+net.pipe(a, b, length_m=200, inner_diameter_mm=80)
+net.sink(b, mdot_kg_per_s=2)
+print(net.solve().junctions["p_bar"][b].round(4))  # 2.9525
+```
+
+## Build a heat network
 
 ```python
 import pipegrid
@@ -57,7 +68,9 @@ variant.update("consumers", 0, dt_k=30)  # replaces return_c
 ```
 
 `update` names fields as `element` does and leaves the others alone. `None` takes one back to
-its default.
+its default. A name that no other element of its table has stands for the id:
+`variant.update("pipes", "station road", inner_diameter_mm=125)`. The temperature around the pipes
+is `variant.ambient_c`.
 
 ## Load and save
 
@@ -77,7 +90,7 @@ Water networks in EPANET's format load with [`pipegrid.epanet`](@/docs/water.md)
 
 ## How do I inspect an input before solving?
 
-Use a plural table name and a zero-based ID. Counts include inactive elements.
+Use a plural table name and a zero-based ID or a name. Counts include inactive elements.
 Each call reads one base input, with defaults applied and units as in
 [pipegrid JSON](@/docs/model.md). Editing the dictionary leaves the network unchanged.
 
@@ -122,8 +135,8 @@ and a data frame names them in its columns, by id or name. `"id"` selects elemen
 value (`NaN`, `None`, a mask) is an error that names the scenario.
 
 `independent=True` starts [every scenario on its own](@/docs/time-series.md#should-i-use-independent-scenarios).
-`net.batch_output_bytes(profiles, columns={"junctions": ["p_bar"]})` tells what a batch will keep
-in memory.
+`keep=["consumers"]` stores only the tables named, `columns={"junctions": ["p_bar"]}` only these
+columns; `net.batch_output_bytes(profiles, …)` tells how much memory that takes.
 
 For liquids, [check the heat balance](@/docs/methods.md#how-do-i-check-the-heat-balance)
 with `boundary_heat_kw` and `heat_residual_kw`. Both are `None` for gas and
@@ -159,8 +172,8 @@ except pipegrid.NotConvergedError as e:
 Every failure is a subclass of `pipegrid.Error` (itself a `ValueError`): `ParseError`,
 `LimitError`, `UnsupportedError`, `InvalidNetworkError`, `UnsuppliedError` (with
 `junctions`), `InfeasibleError` (with `element` and `fix`), `NotConvergedError` and
-`InterruptedSeriesError` (with `step`). A failed simulation of an EPANET file has `time_s`. The
-message is the crate's, with control characters escaped.
+`InterruptedSeriesError` (with `step`). A failed simulation of an EPANET file has `time_s`.
+The message is the crate's, with control characters escaped.
 
 Parsing and solving release the GIL, so other threads keep running. Ctrl-C stops a batch, a
 search, a calibration or a simulation.

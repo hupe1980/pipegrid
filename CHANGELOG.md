@@ -1,5 +1,57 @@
 # Changelog
 
+## 0.12.0 (2027-01-01)
+
+### Breaking changes
+
+- `Inp::simulate_with` takes `epanet::Options`: pressure tolerance, iteration limit and
+  `allow_below_vacuum`. Python's `simulate` takes the same three keywords.
+- Python: `Series.get(id, column)` of water networks is `Series.of(id, column)`. `Network` takes no
+  unknown attributes. `update` with two controls that exclude each other is a `TypeError`.
+- Service checks and supply searches count a consumer that draws heat at a negative differential
+  pressure as not served, also without `min_dp`.
+- Gas that would leave a pipe faster than its pressure wave (√(p/ρ), 383 m/s for methane at 10 °C)
+  is an error.
+
+### Added
+
+- EPANET files: every control valve (PRV, PSV, FCV, PBV, GPV, PCV), rules, emitters and
+  pressure-driven demand, with `missing_l_per_s` and `missing_m3` for what did not arrive. Of what
+  pressures and flows depend on, only pipe leakage is refused.
+- EPANET files: `allow_below_vacuum` continues below vacuum and names each junction in the events.
+- EPANET files: reservoirs in `[TANKS]`, tanks in `[RESERVOIRS]`, time steps of 0, `Units SI` and
+  `Specific Viscosity 1` are read as EPANET reads them.
+- Python: `net.ambient_c` can be read and set; `element`, `update` and the new `index` take a name;
+  every error has `time_s`.
+
+### Changed
+
+- Water networks solve up to three times as fast, gas networks a third faster, heat networks up to a
+  quarter.
+- A steady heat network that does not settle is solved for flows and temperatures at once. It may
+  take 5 times `max_coupling_iterations`.
+
+### Fixed
+
+- Meshed heat networks on uneven ground often did not converge, nor did some at 1 % of their load.
+- An hour without demand could fail in a mesh without heat loss, or give the plant's junction a wrong
+  temperature.
+- In a time series, networks cooler than the ground did not deliver what their heat pumps take.
+- A pipe without flow could show the wrong end as warm.
+- Gas near the largest flow of a pipe was reported as below vacuum, mainly hydrogen at high pressure.
+- A custom liquid could get temperatures below absolute zero.
+- Demand in a part without supply was not reported where a source at the same junction covered it.
+- A very thin pipe could stop the solve from converging.
+- Solve time grew with the square of the number of pipes at one junction.
+- EPANET files: two check valves in a row that had both closed could stay closed, with no flow where
+  water should run.
+- EPANET files: a part without demand behind a closed link had no pressure, and a pump of constant
+  power before a dead end lifted water by kilometres.
+- EPANET files: a junction without demand above the water's reach ended the run in an error.
+- EPANET files: a pipe too thin for its flow is named instead of an error about convergence.
+- Python: `net.ambient_c = x` had no effect. Access to many values of an INP file copied the file each
+  time. `epanet.loads` held the GIL. A negative `max_bytes` was an `OverflowError`.
+
 ## 0.11.0 (2026-12-29)
 
 ### Breaking changes

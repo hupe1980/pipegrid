@@ -1,0 +1,105 @@
+[TITLE]
+Rules with every kind of premise over a day.
+
+[JUNCTIONS]
+ in     5     0
+ a      20    8    day
+ b      22    5    day
+ v1     18    0
+ v2     18    0
+ low    8     6    day
+
+[RESERVOIRS]
+ well   6
+
+[TANKS]
+ tower  60    2    0.5  5    11   0
+
+[PIPES]
+ rise   in    a      600   250  120  0  Open
+ up     a     tower  300   250  120  0  Open
+ cross  a     b      500   150  120  0  Open
+ back   b     tower  700   150  120  0  Open
+ z1     b     v1     100   150  120  0  Open
+ z2     v2    low    300   150  120  0  Open
+ spare  a     low    900   80   120  0  Closed
+
+[PUMPS]
+ one    well  in     HEAD lift
+ two    well  in     HEAD lift  SPEED 0.95
+
+[VALVES]
+ zone   v1    v2     100   PRV  40   1
+
+[CURVES]
+ lift   14    64
+
+[PATTERNS]
+ day    0.5  0.4  0.9  1.6  1.2  1.0  1.5  0.7
+
+[STATUS]
+ two    Closed
+
+[RULES]
+RULE second_on
+IF   TANK tower LEVEL < 1.6
+AND  SYSTEM CLOCKTIME >= 5 AM
+AND  SYSTEM CLOCKTIME < 10 PM
+THEN PUMP two STATUS IS OPEN
+PRIORITY 2
+
+RULE second_off
+IF   TANK tower LEVEL ABOVE 3.4
+OR   SYSTEM CLOCKTIME >= 10:00 PM
+THEN PUMP two STATUS = CLOSED
+PRIORITY 2
+
+RULE first
+IF   TANK tower HEAD >= 64.2
+THEN PUMP one STATUS IS CLOSED
+RULE first_again
+IF   TANK tower PRESSURE <= 3.1
+AND  PUMP one STATUS IS CLOSED
+THEN PUMP one STATUS IS OPEN
+AND  PUMP one SETTING IS 1.02
+
+RULE night
+IF   SYSTEM DEMAND < 10
+THEN VALVE zone SETTING IS 28
+ELSE VALVE zone SETTING IS 40
+
+RULE help
+IF   JUNCTION low PRESSURE < 45.3
+AND  LINK z2 FLOW > 5
+THEN PIPE spare STATUS IS OPEN
+ELSE PIPE spare STATUS IS CLOSED
+
+RULE never
+IF   SYSTEM TIME = 7:30
+AND  TANK tower DRAINTIME < 0.1
+THEN PIPE cross STATUS IS CLOSED
+PRIORITY 5
+
+RULE once
+IF   SYSTEM TIME = 13:20
+THEN PIPE back STATUS IS CLOSED
+RULE filled
+IF   TANK tower FILLTIME < 1.2
+AND  NODE a DEMAND < 13
+THEN PIPE back STATUS IS OPEN
+
+[TIMES]
+ Duration            24:00
+ Hydraulic Timestep  1:00
+ Pattern Timestep    3:00
+ Report Timestep     1:00
+ Rule Timestep       0:05
+ Start ClockTime     2 AM
+
+[OPTIONS]
+ Units      LPS
+ Headloss   H-W
+ Accuracy   0.000001
+ Trials     200
+
+[END]

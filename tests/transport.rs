@@ -393,3 +393,23 @@ fn pandapipes_transient_converges_to_pipegrid() {
     assert!(tolerance < 0.3, "a reference this coarse proves nothing: {tolerance} K");
     assert!(extrapolated.0.0 <= tolerance, "{extrapolated:?} against {tolerance}");
 }
+
+/// Heat pumps at a network cooler than the ground take water further below it, as in the steady
+/// state.
+#[test]
+fn cool_networks_deliver_over_a_time_step() {
+    for supply in [8.0, 12.0] {
+        let mut net = Network::new();
+        let [s, a, b, r] = net.junctions();
+        net.add(Plant::with_lift(r, s, bar(6.0), bar(2.0), celsius(supply)));
+        for (x, y) in [(s, a), (b, r)] {
+            net.add(Pipe::new(x, y, m(200.0), mm(100.0)).heat_loss(w_per_mk(0.5)));
+        }
+        net.add(Consumer::with_temperature_drop(a, b, kw(50.0), k(4.0)));
+        let batch = Batch::new(6).time_step(Duration::from_secs(900)).keep(&[Kind::Consumer]);
+        let run = net.solve_batch(&batch, &pipegrid::Options::default()).unwrap();
+        for heat in column(&run, Kind::Consumer, "heat_kw", 0) {
+            assert!((heat - 50.0).abs() < 1e-6, "{supply} °C: {heat} kW");
+        }
+    }
+}

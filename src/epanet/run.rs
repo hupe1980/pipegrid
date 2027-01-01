@@ -10,18 +10,38 @@
 //! them close is found in two solves: one in which they resist reverse flow very steeply, a
 //! convex problem with one answer, and one without the closed ones. The second is checked: no
 //! open one runs backwards, no closed one would run forwards.
+//!
+//! A flow-control valve (FCV) is a bound on the flow of its link, an emitter a link from its junction
+//! to a node without pressure, and demand that depends on pressure such a link with the bounds 0
+//! and the full demand. All of them increase with the pressure that drives them, so the problem
+//! stays convex and has one answer (Piller et al. 2020, see [`Bounds`]). An emitter gives
+//! `q = c·p^γ`, a demand `d·((p − p_min)/(p_req − p_min))^e` (Wagner, J.M., Shamir, U. & Marks, D.H.
+//! (1988), Water distribution reliability: simulation methods, J. Water Resour. Plann. Manage.
+//! 114(3):276–294, doi:10.1061/(ASCE)0733-9496(1988)114:3(276)).
+//!
+//! A pressure-reducing valve (PRV) lets water pass one way and adds the loss `ℓ` that keeps its
+//! outlet at its pressure `s`: `ℓ = max(0, p_in − R(q) − s)`. With `ℓ` given, the network is the
+//! convex problem above, so the valve's three states are one equation for `ℓ` instead of guesses:
+//! fully open at `ℓ = 0`, throttling at `ℓ > 0`, and closed where the outlet is above both `s` and
+//! what is left of the inlet's pressure. A PRV has no content of its own to minimise (Deuerlein,
+//! J., Simpson, A.R. & Dempe, S. (2009), J. Hydraul. Eng. 135(11):970–982,
+//! doi:10.1061/(ASCE)HY.1943-7900.0000108); [`Simulation::solve`] finds `ℓ` by Newton's method.
+//! A pressure-sustaining valve (PSV) is its mirror image: `ℓ = max(0, s − p_out − R(q))` keeps its
+//! inlet at `s`.
 
 use std::collections::HashMap;
 
 use super::Inp;
-use super::model::{Action, Curve, DAY, Device, G, Headloss, Link, Model, RHO, When, read};
+use super::model::{
+    Action, Control, Curve, DAY, Device, G, Headloss, Link, Model, RHO, Valve, When, line, read,
+};
+use super::rules::{self, Quantity};
 use crate::batch::{BatchColumn, Cancel};
 use crate::error::{ElementRef, Error, Kind, NotConverged, Stage};
 use crate::limits::Limits;
 use crate::math::pow;
-use crate::solve::Options;
-use crate::solve::hydraulic::{self, Edge, Failure, Law, Settings, System};
-use crate::units::ATMOSPHERE;
+use crate::solve::hydraulic::{self, Bounds, Edge, Failure, Law, Outcome, Settings, System};
+use crate::units::{ATMOSPHERE, Pascals};
 
 /// Pa per metre of head in the solver.
 const WEIGHT: f64 = RHO * G;
@@ -30,26 +50,68 @@ const LEVEL: f64 = 1e-9;
 /// Below this velocity a pipe's power law is taken as linear, m/s: less than 1e-7 m of head
 /// per 100 m of pipe.
 const CREEP: f64 = 1e-4;
+/// How far beyond an FCV's setting a flow can only be forced, by more than 100 bar.
+const FORCED: f64 = 1e-5;
 /// A valve without loss: 1 m³/s takes 0.01 mm of head.
 const NO_LOSS: f64 = 1e-5;
+/// Less than this flow through a junction is none, kg/s.
+const STILL: f64 = 1e-5;
 /// Flow a one-way link may carry backwards (kg/s) and pressure it may withhold (Pa).
 const BACKWARDS: f64 = 1e-6;
 const WITHHELD: f64 = 0.1;
+/// How far a step may take a valve's loss beyond the one that closes it at the present inlet
+/// pressure, Pa: 1 m of head.
+const BEYOND: f64 = WEIGHT;
+/// Rounds of Newton's method for the losses of the valves that hold a pressure.
+const VALVE_ROUNDS: u32 = 120;
+/// Rounds after which a valve whose loss still outruns its bound is closed.
+const PATIENCE: u32 = 8;
+
+/// A pipe that would lose this much pressure at its flow is too thin for it, Pa: 1,000 km of head.
+const ABSURD: f64 = 1e10;
+
+/// Settings of [`Inp::simulate_with`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Options {
+    /// Largest pressure residual (default 1 mPa).
+    pub pressure_tolerance: Pascals,
+    /// Limit of the iterations of each hydraulic solve (default 100).
+    pub max_iterations: u32,
+    /// Go on where a pressure falls below vacuum (default `false`: an error). No water flows like
+    /// that, so such a result only shows where and how much pressure is missing;
+    /// [`Change::BelowVacuum`] names the junctions.
+    pub allow_below_vacuum: bool,
+}
+
+impl Default for Options {
+    fn default() -> Options {
+        let d = crate::Options::default();
+        Options {
+            pressure_tolerance: d.pressure_tolerance,
+            max_iterations: d.max_iterations,
+            allow_below_vacuum: false,
+        }
+    }
+}
 
 /// What happened to an element during a run.
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
 pub enum Change {
-    /// A control opened a link or switched a pump on.
+    /// A control or rule opened a link or switched a pump on.
     Opened,
-    /// A control closed a link or switched a pump off.
+    /// A control or rule closed a link or switched a pump off.
     Closed,
-    /// A control set a pump's speed or a valve's loss coefficient.
+    /// A control or rule set a pump's speed, the pressure of a PRV, PSV or PBV in bar, the flow of
+    /// an FCV in L/s, the loss coefficient of a TCV or the opening of a PCV in percent.
     Set(f64),
     /// A tank reached its maximum level: it takes no more water, or spills if it may overflow.
     Full,
     /// A tank reached its minimum level: it gives no more water.
     Empty,
+    /// The pressure of a junction fell below vacuum for the first time
+    /// ([`Options::allow_below_vacuum`]).
+    BelowVacuum,
 }
 
 impl core::fmt::Display for Change {
@@ -60,6 +122,7 @@ impl core::fmt::Display for Change {
             Change::Set(v) => write!(f, "set to {v}"),
             Change::Full => f.write_str("full"),
             Change::Empty => f.write_str("empty"),
+            Change::BelowVacuum => f.write_str("below vacuum"),
         }
     }
 }
@@ -69,14 +132,15 @@ impl core::fmt::Display for Change {
 pub struct Event {
     /// Seconds from the start.
     pub time_s: u32,
-    /// The link or tank.
+    /// The link, tank or junction.
     pub element: ElementRef,
     /// What happened.
     pub change: Change,
 }
 
 /// Results of all nodes or all links over time. A column holds `times · ids` values, time by
-/// time; `NaN` where a node is cut off from every tank and reservoir.
+/// time; `NaN` where a node is cut off from every tank and reservoir, or stands without flow higher
+/// than the pressure carries water.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Series {
     /// Seconds from the start.
@@ -86,8 +150,9 @@ pub struct Series {
     /// The kind of each element.
     pub kinds: Vec<Kind>,
     /// The columns. Nodes: `head_m`, `p_bar` and `demand_l_per_s`, for a tank or reservoir the
-    /// flow into it. Links: `flow_l_per_s`, `velocity_m_per_s`, `headloss_m` (negative across a
-    /// pump) and `open`, 1 or 0.
+    /// flow into it; under pressure-driven demand also `missing_l_per_s`, the demand not met.
+    /// Links: `flow_l_per_s`, `velocity_m_per_s`, `headloss_m` (negative across a pump) and `open`,
+    /// 1 or 0.
     pub columns: Vec<BatchColumn>,
     index: HashMap<String, usize>,
 }
@@ -180,7 +245,8 @@ pub struct Run {
     pub nodes: Series,
     /// Pipes, pumps and valves, in this order, at the report times.
     pub links: Series,
-    /// What controls and tank levels did, also between report times.
+    /// What controls, rules and tank levels did, also between report times, and the junctions below
+    /// vacuum.
     pub events: Vec<Event>,
     /// Water from reservoirs, less what flowed back into them, m³.
     pub supplied_m3: f64,
@@ -188,6 +254,8 @@ pub struct Run {
     pub drawn_m3: f64,
     /// Water the tanks hold more at the end than at the start, m³.
     pub stored_m3: f64,
+    /// Water customers wanted and did not get under pressure-driven demand, m³.
+    pub missing_m3: f64,
     /// Water spilled by tanks that may overflow, m³.
     pub spilled_m3: f64,
     /// The number of instants solved.
@@ -226,14 +294,17 @@ impl Inp {
         self.simulate_with(&Options::default(), &Cancel::new())
     }
 
-    /// [`Inp::simulate`] with solver options (`pressure_tolerance` and `max_iterations`), until
-    /// `cancel` stops it.
+    /// [`Inp::simulate`] with [`Options`], until `cancel` stops it.
     ///
     /// # Errors
     ///
     /// As [`Inp::simulate`], and [`Error::Cancelled`].
     pub fn simulate_with(&self, options: &Options, cancel: &Cancel) -> Result<Run, Error> {
-        crate::validate::options(options)?;
+        crate::validate::options(&crate::Options {
+            pressure_tolerance: options.pressure_tolerance,
+            max_iterations: options.max_iterations,
+            ..crate::Options::default()
+        })?;
         Simulation::new(read(self)?, options, &self.limits)?.run(cancel)
     }
 }
@@ -246,9 +317,47 @@ struct Layout {
     system: System,
 }
 
+/// A valve that keeps its outlet at most at a pressure, or `sustains` it at its inlet, Pa.
+struct Holder {
+    link: usize,
+    pressure: f64,
+    sustains: bool,
+}
+
+/// A valve in one step of Newton's method for its loss.
+struct Active {
+    link: usize,
+    /// The node to bring to the valve's pressure; `None` where the loss is to become 0.
+    node: Option<usize>,
+    /// The pressure missing there, or the change that brings the loss to 0, Pa.
+    miss: f64,
+    /// The loss its pressures call for less the present one.
+    more: f64,
+    /// The most the loss may become.
+    ceiling: f64,
+}
+
+/// A way out of a junction that depends on its pressure, a link to the node without pressure.
+struct Outlet {
+    node: usize,
+    law: OutletLaw,
+}
+
+enum OutletLaw {
+    Emitter(f64),
+    /// Its demand under pressure-driven demand.
+    Demand,
+}
+
 struct Simulation {
     model: Model,
+    /// They follow the links wherever a value per link is kept.
+    outlets: Vec<Outlet>,
+    /// Per link its law and a flow to start from, at its present setting.
+    laws: Vec<(Law, f64)>,
     settings: Settings,
+    /// Per node whether its pressure was below vacuum; `None` where that is an error.
+    vacuum: Option<Vec<bool>>,
     max_steps: u64,
     /// The tanks' volumes, m³ (0 for other nodes).
     volume: Vec<f64>,
@@ -259,6 +368,10 @@ struct Simulation {
     p: Vec<f64>,
     /// One-way links that are closed.
     shut: Vec<bool>,
+    /// Per link the pressure a pressure-reducing valve takes off beyond its own loss, Pa.
+    reduced: Vec<f64>,
+    /// The links of the last solve and its outcome.
+    last: Option<(Vec<bool>, Outcome)>,
     /// Layouts by the links in them, the latest ones.
     layouts: HashMap<Vec<bool>, Layout>,
     run: Run,
@@ -294,6 +407,11 @@ fn multiplier(model: &Model, pattern: Option<usize>, t: u32) -> f64 {
         .unwrap_or(1.0)
 }
 
+/// Three significant digits, also of a very small number.
+fn digits(x: f64) -> f64 {
+    format!("{x:.2e}").parse().unwrap_or(x)
+}
+
 fn area(d: f64) -> f64 {
     core::f64::consts::PI * d * d / 4.0
 }
@@ -303,16 +421,17 @@ impl Simulation {
         let (nodes, links) = (&model.nodes, &model.links);
         let times = &model.times;
         let reports = u64::from(times.duration.saturating_sub(times.report_start) / times.report) + 1;
-        let row = 3 * nodes.len() as u64 + 4 * links.len() as u64;
+        let columns: &[&'static str] = match model.pressure_driven {
+            Some(_) => &["head_m", "p_bar", "demand_l_per_s", "missing_l_per_s"],
+            None => &["head_m", "p_bar", "demand_l_per_s"],
+        };
+        let row = (columns.len() * nodes.len()) as u64 + 4 * links.len() as u64;
         let bytes = reports.saturating_mul(row).saturating_mul(8);
         if bytes > limits.result_bytes {
             return Err(Error::Limit { what: "result bytes", limit: limits.result_bytes, actual: bytes });
         }
         let run = Run {
-            nodes: Series::new(
-                nodes.iter().map(|n| (n.id.as_str(), n.kind)),
-                &["head_m", "p_bar", "demand_l_per_s"],
-            ),
+            nodes: Series::new(nodes.iter().map(|n| (n.id.as_str(), n.kind)), columns),
             links: Series::new(
                 links.iter().map(|l| (l.id.as_str(), l.kind)),
                 &["flow_l_per_s", "velocity_m_per_s", "headloss_m", "open"],
@@ -321,20 +440,39 @@ impl Simulation {
             supplied_m3: 0.0,
             drawn_m3: 0.0,
             stored_m3: 0.0,
+            missing_m3: 0.0,
             spilled_m3: 0.0,
             steps: 0,
         };
+        let mut outlets: Vec<Outlet> =
+            (model.emitters.iter()).map(|e| Outlet { node: e.node, law: OutletLaw::Emitter(e.c) }).collect();
+        if model.pressure_driven.is_some() {
+            let draws = nodes
+                .iter()
+                .enumerate()
+                .filter(|(_, n)| n.kind == Kind::Junction && n.demands.iter().any(|(base, _)| *base != 0.0));
+            outlets.extend(draws.map(|(node, _)| Outlet { node, law: OutletLaw::Demand }));
+        }
+        let ways = links.len() + outlets.len();
+        // The node without pressure comes after the others.
+        let mut fixed = vec![None; nodes.len()];
+        fixed.push(Some(0.0));
         Ok(Simulation {
+            laws: links.iter().map(|l| law(&model, l)).collect(),
+            outlets,
             settings: Settings {
                 tolerance: options.pressure_tolerance.0,
                 max_iterations: options.max_iterations,
             },
+            vacuum: options.allow_below_vacuum.then(|| vec![false; nodes.len()]),
             max_steps: limits.scenarios,
             volume: nodes.iter().map(|n| n.tank.as_ref().map_or(0.0, |t| t.volume(t.level))).collect(),
-            fixed: vec![None; nodes.len()],
-            q: vec![f64::NAN; links.len()],
-            p: vec![f64::NAN; nodes.len()],
-            shut: vec![false; links.len()],
+            q: vec![f64::NAN; ways],
+            p: vec![f64::NAN; fixed.len()],
+            fixed,
+            shut: vec![false; ways],
+            reduced: vec![0.0; ways],
+            last: None,
             layouts: HashMap::new(),
             run,
             model,
@@ -356,19 +494,30 @@ impl Simulation {
                     actual: self.run.steps as u64,
                 });
             }
-            let demand = self.instant(t).map_err(|e| Error::At { time_s: t, error: Box::new(e) })?;
+            let wanted = self.instant(t).map_err(|e| Error::At { time_s: t, error: Box::new(e) })?;
+            let demand = self.drawn(&wanted);
+            let missing = self.missing(&wanted);
             let inflow = self.inflows();
             let times = &self.model.times;
             if t >= times.report_start && (t - times.report_start) % times.report == 0 {
-                self.report(t, &demand, &inflow);
+                self.report(t, &demand, &missing, &inflow);
             }
             if t >= self.model.times.duration {
                 self.run.stored_m3 = self.volume.iter().sum::<f64>() - start;
                 return Ok(self.run);
             }
-            let dt = self.step(t, &inflow);
-            self.advance(t, dt, &demand, &inflow);
-            t += dt;
+            let until = t + self.step(t, &inflow);
+            while t < until {
+                // Between two solves the rules see the tanks change at the present flows.
+                let rule = self.model.times.rule;
+                let next = if self.model.rules.is_empty() { until } else { until.min(t + rule - t % rule) };
+                self.advance(t, next - t, &demand, &missing, &inflow);
+                let changed = self.follow_rules(t, next, &demand, &inflow);
+                t = next;
+                if changed {
+                    break;
+                }
+            }
         }
     }
 
@@ -404,8 +553,9 @@ impl Simulation {
             })
             .collect();
         for (i, speed) in speeds {
-            if let Some(link) = self.model.links.get_mut(i) {
+            if let Some(link) = self.model.links.get_mut(i).filter(|l| l.setting != Some(speed)) {
                 link.setting = Some(speed);
+                self.renew(i);
             }
         }
         // Controls by time and by the level of a tank or reservoir, then those by the pressures
@@ -423,7 +573,11 @@ impl Simulation {
         });
         let mut acted = vec![false; self.model.controls.len()];
         loop {
-            self.solve(&demand)?;
+            if let Err(e) = self.solve(&demand) {
+                // A pipe far too thin for its flow is the reason then.
+                let reason = matches!(e, Error::NotConverged(_)).then(|| self.too_thin()).flatten();
+                return Err(reason.unwrap_or(e));
+            }
             let p = core::mem::take(&mut self.p);
             let done = self.control(t, |when, fixed| match when {
                 When::Above(j, head) => {
@@ -450,38 +604,221 @@ impl Simulation {
                 set(&mut acted, i, true);
             }
         }
-        // Water cannot be below vacuum.
-        for (j, n) in self.model.nodes.iter().enumerate().filter(|(_, n)| n.kind == Kind::Junction) {
-            let pressure = (at(&self.p, j) / WEIGHT - n.elevation) * self.model.weight;
-            if pressure < -ATMOSPHERE {
-                return Err(Error::Infeasible {
-                    element: node_ref(&self.model, j),
-                    message: format!("its pressure would be {:.2} bar, below vacuum", pressure / 1e5),
-                    fix: "check elevations, pipe sizes and whether a pump or tank is out of operation".into(),
-                });
+        self.check_vacuum(t)?;
+        Ok(demand)
+    }
+
+    /// An error for the pipe that would lose the most at its flow, if that is absurd.
+    fn too_thin(&self) -> Option<Error> {
+        let mut worst = (ABSURD, None);
+        for ((l, (law, _)), &q) in self.model.links.iter().zip(&self.laws).zip(&self.q) {
+            if let Device::Pipe { diameter, .. } = l.device {
+                let loss = law.eval(q).0.abs();
+                if loss > worst.0 {
+                    worst = (loss, Some((l, diameter, q)));
+                }
             }
         }
-        Ok(demand)
+        let (loss, (link, diameter, q)) = (worst.0, worst.1?);
+        Some(Error::Infeasible {
+            element: link_ref(link),
+            message: format!(
+                "is {} mm wide and has to carry {} L/s, which takes {:.0e} bar",
+                digits(diameter * 1e3),
+                digits(q.abs() / RHO * 1e3),
+                loss / 1e5
+            ),
+            fix: "correct its diameter, or close it if it is not built".into(),
+        })
+    }
+
+    /// Water cannot be below vacuum: an error, or an event for each junction. Where it stands still,
+    /// it leaves the place and nothing else changes.
+    fn check_vacuum(&mut self, t: u32) -> Result<(), Error> {
+        let mut through = vec![0.0; self.model.nodes.len()];
+        for (l, q) in self.model.links.iter().zip(&self.q) {
+            for j in [l.from, l.to] {
+                if let Some(slot) = through.get_mut(j) {
+                    *slot += q.abs();
+                }
+            }
+        }
+        let mut below: Vec<(usize, f64)> = Vec::new();
+        for (j, n) in self.model.nodes.iter().enumerate().filter(|(_, n)| n.kind == Kind::Junction) {
+            let pressure = (at(&self.p, j) / WEIGHT - n.elevation) * self.model.weight;
+            if pressure >= -ATMOSPHERE || pressure.is_nan() {
+                continue;
+            }
+            if at(&through, j) <= STILL {
+                set(&mut self.p, j, f64::NAN);
+            } else {
+                below.push((j, pressure));
+            }
+        }
+        if below.is_empty() {
+            return Ok(());
+        }
+        if let Some(error) = self.too_thin() {
+            return Err(error);
+        }
+        if let Some(seen) = &mut self.vacuum {
+            for (j, _) in below {
+                if let Some(seen) = seen.get_mut(j).filter(|seen| !**seen) {
+                    *seen = true;
+                    let element = node_ref(&self.model, j);
+                    self.run.events.push(Event { time_s: t, element, change: Change::BelowVacuum });
+                }
+            }
+            return Ok(());
+        }
+        let Some(&(j, pressure)) = below.iter().min_by(|a, b| a.1.total_cmp(&b.1)) else { return Ok(()) };
+        let others = match below.len() - 1 {
+            0 => String::new(),
+            1 => ", as at 1 other junction".into(),
+            n => format!(", as at {n} other junctions"),
+        };
+        let fix = match self.model.pressure_driven {
+            Some(_) => "check elevations, pipe sizes and whether a pump or tank is out of operation",
+            None => {
+                "check elevations, pipe sizes and pumps, or let demand fall with the pressure: DEMAND MODEL PDA"
+            }
+        };
+        Err(Error::Infeasible {
+            element: node_ref(&self.model, j),
+            message: format!("its pressure would be {:.2} bar, below vacuum{others}", pressure / 1e5),
+            fix: format!("{fix}; allow_below_vacuum calculates it all the same"),
+        })
+    }
+
+    /// The water drawn at each junction, kg/s: the demand, or what its pressure gives, and what an
+    /// emitter lets out.
+    fn drawn(&self, wanted: &[f64]) -> Vec<f64> {
+        let mut drawn = self.known(wanted);
+        for (o, q) in self.outlets.iter().zip(self.q.iter().skip(self.model.links.len())) {
+            if let Some(d) = drawn.get_mut(o.node) {
+                *d += q;
+            }
+        }
+        drawn
+    }
+
+    /// The demand each junction did not get, kg/s.
+    fn missing(&self, wanted: &[f64]) -> Vec<f64> {
+        if self.model.pressure_driven.is_none() {
+            return vec![0.0; wanted.len()];
+        }
+        let mut missing: Vec<f64> = wanted.iter().map(|d| d.max(0.0)).collect();
+        for (o, q) in self.outlets.iter().zip(self.q.iter().skip(self.model.links.len())) {
+            if let (OutletLaw::Demand, Some(m)) = (&o.law, missing.get_mut(o.node)) {
+                *m = (*m - q).max(0.0);
+            }
+        }
+        missing
+    }
+
+    /// The part of the demand that is known before the solve: under pressure-driven demand only what
+    /// enters the network.
+    fn known(&self, wanted: &[f64]) -> Vec<f64> {
+        let driven = self.model.pressure_driven.is_some();
+        wanted.iter().map(|d| if driven { d.min(0.0) } else { *d }).collect()
+    }
+
+    /// Carry out what the rules decide at `to`, asked last at `from`. Returns whether a link changed.
+    fn follow_rules(&mut self, from: u32, to: u32, demand: &[f64], inflow: &[f64]) -> bool {
+        if self.model.rules.is_empty() {
+            return false;
+        }
+        let model = &self.model;
+        let volume = |j: usize| at(&self.volume, j);
+        let tank = |j: usize| model.nodes.get(j).and_then(|n| n.tank.as_ref());
+        // m above the node; a tank's level as it is now.
+        let above = |j: usize| match (tank(j), model.nodes.get(j)) {
+            (Some(tank), _) => tank.level_at(volume(j)),
+            (None, Some(n)) => at(&self.p, j) / WEIGHT - n.elevation,
+            _ => f64::NAN,
+        };
+        // Hours until the volume is reached at a flow towards it.
+        let hours = |j: usize, level: fn(&super::model::Tank) -> f64| {
+            let h =
+                tank(j).map_or(f64::NAN, |t| (t.volume(level(t)) - volume(j)) * RHO / at(inflow, j) / 3600.0);
+            if h >= 0.0 { h } else { f64::NAN }
+        };
+        let now = |what: Quantity| match what {
+            Quantity::Demand(None) => demand.iter().sum::<f64>() / RHO,
+            Quantity::Demand(Some(j)) => {
+                let junction = model.nodes.get(j).is_some_and(|n| n.kind == Kind::Junction);
+                at(if junction { demand } else { inflow }, j) / RHO
+            }
+            Quantity::Head(j) => above(j) + model.nodes.get(j).map_or(f64::NAN, |n| n.elevation),
+            Quantity::Pressure(j) => above(j),
+            Quantity::FillTime(j) => hours(j, |t| t.max),
+            Quantity::DrainTime(j) => hours(j, |t| t.min),
+            Quantity::Flow(i) => at(&self.q, i).abs() / RHO,
+            Quantity::Status(i) => self.status(i),
+            Quantity::Setting(i) => model.links.get(i).and_then(|l| l.setting).unwrap_or(f64::NAN),
+            Quantity::Time => f64::from(to),
+            Quantity::Clock => f64::from((to + model.times.clock) % DAY),
+        };
+        let mut changed = false;
+        for (link, action) in rules::decide(&model.rules, (from, to), now) {
+            changed |= self.act(to, link, action);
+        }
+        changed
+    }
+
+    /// Whether a link is closed, open or throttles to its setting, as the rules name it.
+    fn status(&self, i: usize) -> f64 {
+        let Some(link) = self.model.links.get(i) else { return f64::NAN };
+        let capped = link.is(&Valve::Flow) && link.setting.is_some_and(|s| at(&self.q, i) >= RHO * s * 0.999);
+        if !link.runs() || self.shut.get(i) == Some(&true) {
+            rules::CLOSED
+        } else if capped || at(&self.reduced, i) > WITHHELD {
+            rules::ACTIVE
+        } else {
+            rules::OPEN
+        }
     }
 
     /// Carry out the controls whose time or level `holds`; the ones that changed something.
     fn control(&mut self, t: u32, holds: impl Fn(When, &[Option<f64>]) -> bool) -> Vec<usize> {
         let mut done = Vec::new();
-        for (i, c) in self.model.controls.iter().enumerate() {
-            let Some(link) = self.model.links.get_mut(c.link) else { continue };
-            if !holds(c.when, &self.fixed) || !link.changes(c.action) {
-                continue;
+        for i in 0..self.model.controls.len() {
+            let Some(&Control { link, action, when }) = self.model.controls.get(i) else { break };
+            if holds(when, &self.fixed) && self.act(t, link, action) {
+                done.push(i);
             }
-            link.act(c.action);
-            let change = match c.action {
-                Action::Set(v) if link.open => Change::Set(v),
-                _ if link.open => Change::Opened,
-                _ => Change::Closed,
-            };
-            self.run.events.push(Event { time_s: t, element: link_ref(link), change });
-            done.push(i);
         }
         done
+    }
+
+    /// Do `action` to a link. Returns whether it changed anything.
+    fn act(&mut self, t: u32, link: usize, action: Action) -> bool {
+        let index = link;
+        let Some(link) = self.model.links.get_mut(link).filter(|l| l.changes(action)) else { return false };
+        link.act(action);
+        let shown = match &link.device {
+            Device::Valve { kind: Valve::Reducing | Valve::Sustaining | Valve::Breaker, .. } => {
+                self.model.weight / 1e5
+            }
+            Device::Valve { kind: Valve::Flow, .. } => 1e3,
+            _ => 1.0,
+        };
+        let change = match action {
+            // A number opens or closes a pipe.
+            Action::Set(v) if link.open && link.kind != Kind::Pipe => Change::Set(v * shown),
+            _ if link.open => Change::Opened,
+            _ => Change::Closed,
+        };
+        self.run.events.push(Event { time_s: t, element: link_ref(link), change });
+        self.renew(index);
+        true
+    }
+
+    /// The law of a link whose setting changed.
+    fn renew(&mut self, i: usize) {
+        if let (Some(slot), Some(link)) = (self.laws.get_mut(i), self.model.links.get(i)) {
+            *slot = law(&self.model, link);
+        }
     }
 
     /// Per link the direction water may take: `None` both, `Some(0.0)` neither.
@@ -508,7 +845,10 @@ impl Simulation {
                 let own = match l.device {
                     Device::Pipe { check, .. } => check.then_some(1.0),
                     Device::Pump { .. } => Some(1.0),
-                    Device::Valve { .. } => None,
+                    Device::Valve { .. } => {
+                        let holds = l.is(&Valve::Reducing) || l.is(&Valve::Sustaining);
+                        (holds && l.setting.is_some()).then_some(1.0)
+                    }
                 };
                 let from = gives(l.from).map(|g| if g { 1.0 } else { -1.0 });
                 let to = gives(l.to).map(|g| if g { -1.0 } else { 1.0 });
@@ -518,24 +858,248 @@ impl Simulation {
     }
 
     /// Heads and flows with the present heads, demands and settings.
-    fn solve(&mut self, demand: &[f64]) -> Result<(), Error> {
-        let ways = self.ways();
+    fn solve(&mut self, wanted: &[f64]) -> Result<(), Error> {
+        let mut ways = self.ways();
+        let demand = &self.known(wanted)[..];
         let mut edges = Vec::with_capacity(ways.len());
-        for (i, (l, way)) in self.model.links.iter().zip(&ways).enumerate() {
-            let (law, start) = law(&self.model, l);
+        for (i, (l, way)) in self.model.links.iter().zip(&mut ways).enumerate() {
+            let Some((law, start)) = self.laws.get(i).cloned() else { continue };
             // A link that was closed starts anew.
             if !at(&self.q, i).is_finite() || at(&self.q, i) == 0.0 {
                 set(&mut self.q, i, if *way == Some(-1.0) { -start } else { start });
             }
-            edges.push(Edge { from: l.from, to: l.to, c: 0.0, law, column: None, one_way: None });
+            // An FCV set to 0 is closed.
+            let most = l.setting.filter(|_| l.is(&Valve::Flow)).map(|s| RHO * s);
+            if most.is_some_and(|m| m <= 0.0) {
+                *way = Some(0.0);
+            }
+            let bounds = most.filter(|m| *m > 0.0).map(|m| Bounds::between(f64::NEG_INFINITY, m, m));
+            edges.push(Edge { from: l.from, to: l.to, c: 0.0, law, column: None, bounds });
         }
+        for (k, o) in self.outlets.iter().enumerate() {
+            let edge = self.outlet(o, at(wanted, o.node));
+            let i = self.model.links.len() + k;
+            if !at(&self.q, i).is_finite() {
+                set(&mut self.q, i, 0.0);
+            }
+            ways.push(if edge.is_none() { Some(0.0) } else { None });
+            let none = Edge {
+                from: o.node,
+                to: self.model.nodes.len(),
+                c: 0.0,
+                law: Law::Valve { c2: 1.0 },
+                column: None,
+                bounds: None,
+            };
+            edges.push(edge.unwrap_or(none));
+        }
+        let valves: Vec<Holder> = (0..self.model.links.len()).filter_map(|i| self.holder(i)).collect();
+        let mut worst = (0.0, 0);
+        for round in 0..VALVE_ROUNDS {
+            for &Holder { link: i, .. } in &valves {
+                if let Some(e) = edges.get_mut(i) {
+                    e.c = at(&self.reduced, i);
+                }
+            }
+            self.balance(&edges, demand, &ways)?;
+            match self.throttle(&edges, &valves, round) {
+                Some(off) => worst = off,
+                None => return self.within_bounds(&edges),
+            }
+        }
+        // Nothing but the water a PSV holds back can supply what lies behind it.
+        let forced = |h: &&Holder| {
+            let to = self.model.links.get(h.link).map_or(0, |l| l.to);
+            let ground = self.model.nodes.get(to).map_or(0.0, |n| WEIGHT * n.elevation);
+            h.sustains && (at(&self.p, to) < ground - ATMOSPHERE || self.is_only_way(&edges, h.link, demand))
+        };
+        if let Some(h) = valves.iter().find(forced) {
+            return Err(Error::Infeasible {
+                element: self.model.links.get(h.link).map_or_else(ElementRef::network, link_ref),
+                message: "cannot hold the pressure before it and supply what lies behind it".into(),
+                fix: "lower its setting or add another way".into(),
+            });
+        }
+        Err(Error::NotConverged(Box::new(NotConverged {
+            stage: Stage::Hydraulic,
+            iterations: VALVE_ROUNDS,
+            residual: worst.0,
+            tolerance: self.valve_tolerance(),
+            unit: "Pa",
+            worst: self.model.links.get(worst.1).map(link_ref),
+        })))
+    }
+
+    /// The link to the node without pressure that stands for an outlet; `None` where nothing is
+    /// wanted.
+    fn outlet(&self, o: &Outlet, wanted: f64) -> Option<Edge> {
+        let model = &self.model;
+        let elevation = model.nodes.get(o.node)?.elevation;
+        // A head of 1 m gives `q`, from the head `above` the junction on.
+        let edge = |q: f64, n: f64, above: f64, bounds: Option<Bounds>| {
+            let n = 1.0 / n;
+            // Straight below a head of 0.1 mm, or a flow for which that head is less.
+            let small = q * pow(1e-4, 1.0 / n);
+            let law = Law::Power { c: WEIGHT * pow(q, -n), n, c2: 0.0, small };
+            let c = WEIGHT * (elevation + above);
+            Edge { from: o.node, to: model.nodes.len(), c, law, column: None, bounds }
+        };
+        match (&o.law, model.pressure_driven) {
+            (OutletLaw::Emitter(c), _) => {
+                let q = RHO * c;
+                let n = model.emitter_exponent;
+                let only_out = || Bounds::between(0.0, f64::INFINITY, q * pow(10.0, n));
+                Some(edge(q, n, 0.0, (!model.backflow).then(only_out)))
+            }
+            (OutletLaw::Demand, Some(w)) if wanted > 0.0 => {
+                let q = wanted * pow(w.required - w.min, -w.exponent);
+                Some(edge(q, w.exponent, w.min, Some(Bounds::between(0.0, wanted, wanted))))
+            }
+            _ => None,
+        }
+    }
+
+    /// An error if the demand behind an FCV forces more through it than its setting.
+    fn within_bounds(&self, edges: &[Edge]) -> Result<(), Error> {
+        for ((l, e), q) in self.model.links.iter().zip(edges).zip(&self.q) {
+            let Some(b) = e.bounds.filter(|b| *q > b.most * (1.0 + FORCED)) else { continue };
+            return Err(Error::Infeasible {
+                element: link_ref(l),
+                message: format!(
+                    "is set to {:.3} L/s, and what lies behind it draws {:.3} L/s through it",
+                    b.most / RHO * 1e3,
+                    q / RHO * 1e3
+                ),
+                fix: "raise its setting, add another way or use DEMAND MODEL PDA".into(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Whether demand would be cut off without link `i`.
+    fn is_only_way(&self, edges: &[Edge], i: usize, demand: &[f64]) -> bool {
+        let Some((used, _)) = &self.last else { return false };
+        let mut used = used.clone();
+        set(&mut used, i, false);
+        self.layout(&used, edges)
+            .is_ok_and(|l| l.supplied.iter().zip(demand).any(|(supplied, d)| !supplied && *d > 0.0))
+    }
+
+    /// The pressure link `i` holds, if it is a valve that does.
+    fn holder(&self, i: usize) -> Option<Holder> {
+        let link = self.model.links.get(i).filter(|l| l.runs())?;
+        let sustains = link.is(&Valve::Sustaining);
+        if !sustains && !link.is(&Valve::Reducing) {
+            return None;
+        }
+        let node = self.model.nodes.get(if sustains { link.from } else { link.to })?;
+        Some(Holder { link: i, pressure: WEIGHT * (node.elevation + link.setting?), sustains })
+    }
+
+    /// How far a valve's loss may be from the one its pressures call for, Pa.
+    fn valve_tolerance(&self) -> f64 {
+        WITHHELD.max(self.settings.tolerance)
+    }
+
+    /// Take one step of Newton's method for the losses `ℓ` of the valves that hold a pressure.
+    /// Returns by how much `ℓ = max(0, p_in − R(q) − s)`, for a PSV `max(0, s − p_out − R(q))`, was
+    /// missed most and at which link; `None`, without a step, where all valves meet it.
+    fn throttle(&mut self, edges: &[Edge], valves: &[Holder], round: u32) -> Option<(f64, usize)> {
+        let mut worst = (0.0, 0);
+        let mut active: Vec<Active> = Vec::new();
+        let mut settled: Vec<(usize, f64)> = Vec::new();
+        for &Holder { link: i, pressure, sustains } in valves {
+            let Some(e) = edges.get(i) else { continue };
+            let present = at(&self.reduced, i);
+            let own = e.law.eval(at(&self.q, i)).0;
+            let (from, to) = (at(&self.p, e.from), at(&self.p, e.to));
+            // The loss beyond its own, and the one that closes it whatever its own is. No number
+            // where the other side is cut off and has no pressure.
+            let most = if sustains { pressure - to } else { from - pressure };
+            let left = most - own;
+            let wanted = left.max(0.0);
+            if self.shut.get(i) == Some(&true) && !left.is_finite() {
+                settled.push((i, 0.0));
+                continue;
+            }
+            let more = wanted - present;
+            if more.abs() > worst.0 {
+                worst = (more.abs(), i);
+            }
+            // Without flow and with the wrong pressure at its node a valve is closed, also where
+            // its other side is cut off and would follow `ℓ` for ever.
+            let short = if sustains { pressure - from } else { to - pressure };
+            if at(&self.q, i) <= BACKWARDS && short > WITHHELD {
+                set(&mut self.shut, i, true);
+            }
+            if self.shut.get(i) == Some(&true) || !left.is_finite() {
+                settled.push((i, wanted));
+            } else if wanted > 0.0 {
+                let (node, miss) = if sustains { (e.from, more) } else { (e.to, -more) };
+                active.push(Active {
+                    link: i,
+                    node: Some(node),
+                    miss,
+                    more,
+                    ceiling: most.max(0.0) + BEYOND,
+                });
+            } else if present > 0.0 {
+                active.push(Active { link: i, node: None, miss: -present, more, ceiling: 0.0 });
+            }
+        }
+        if worst.0 <= self.valve_tolerance() {
+            return None;
+        }
+        // Full steps settle most networks; shorter and shorter ones end a cycle between two sets of
+        // closed valves.
+        let part = match round {
+            0..12 => 1.0,
+            12..30 => 0.5,
+            _ => 0.2,
+        };
+        let step = self.newton(&active);
+        for (k, a) in active.iter().enumerate() {
+            // Without a step, that of a valve whose flow does not depend on it.
+            let change = step.as_ref().map_or(a.more, |s| at(s, k));
+            let next = at(&self.reduced, a.link) + part * change;
+            // Behind a pump of constant power the inlet rises as the flow falls, and no loss brings
+            // the outlet of a PRV down to `s`: closed.
+            if round >= PATIENCE && a.more > 0.0 && next > a.ceiling {
+                set(&mut self.shut, a.link, true);
+            }
+            settled.push((a.link, next.clamp(0.0, a.ceiling)));
+        }
+        for (i, loss) in settled {
+            set(&mut self.reduced, i, loss);
+        }
+        Some(worst)
+    }
+
+    /// The changes `Δℓ` that bring the node `n` of every valve to its pressure,
+    /// `Σ_j (∂p_n,i/∂ℓ_j)·Δℓ_j = s_i − p_n,i`, and the other losses to 0.
+    fn newton(&self, active: &[Active]) -> Option<Vec<f64>> {
+        let (used, outcome) = self.last.as_ref()?;
+        let layout = self.layouts.get(used)?;
+        let branches: Option<Vec<usize>> =
+            active.iter().map(|a| layout.links.binary_search(&a.link).ok()).collect();
+        let answers = hydraulic::responses(&layout.system, outcome, &branches?)?;
+        let rows = active.iter().enumerate().map(|(k, a)| {
+            let unit = |j: usize| f64::from(u8::from(j == k));
+            let row = answers.iter().enumerate().map(|(j, x)| a.node.map_or(unit(j), |n| at(x, n)));
+            (row.collect(), a.miss)
+        });
+        crate::linalg::solve_dense(rows.collect())
+    }
+
+    /// Heads and flows with the losses in `edges`; finds the one-way links that close.
+    fn balance(&mut self, edges: &[Edge], demand: &[f64], ways: &[Option<f64>]) -> Result<(), Error> {
         // Closed ones of the previous instant first: they seldom change.
-        for (s, way) in self.shut.iter_mut().zip(&ways) {
+        for (s, way) in self.shut.iter_mut().zip(ways) {
             *s &= way.is_some_and(|w| w != 0.0);
         }
-        let mut result = self.solve_open(&edges, demand, &ways, false);
+        let mut result = self.solve_filled(edges, demand, ways);
         for round in 0..=ROUNDS {
-            let wrong = if result.is_ok() { self.wrong(&edges, &ways) } else { Vec::new() };
+            let wrong = if result.is_ok() { self.wrong(edges, ways) } else { Vec::new() };
             if result.is_ok() && wrong.is_empty() {
                 return Ok(());
             }
@@ -545,26 +1109,27 @@ impl Simulation {
             if round == 0 {
                 // All of them at once, very steep against their direction. Where that asks for
                 // pressures beyond the arithmetic, the check of the next solve decides.
-                match self.solve_open(&edges, demand, &ways, true) {
+                match self.solve_open(edges, demand, ways, true) {
                     Ok(()) | Err(Error::NotConverged(_)) => {}
                     Err(e) => return Err(e),
                 }
-                for ((s, way), q) in self.shut.iter_mut().zip(&ways).zip(&self.q) {
-                    *s = way.is_some_and(|w| w != 0.0 && q * w < -1e-10);
+                for ((s, way), q) in self.shut.iter_mut().zip(ways).zip(&self.q) {
+                    // One without any flow stays as it was.
+                    *s = way.is_some_and(|w| w != 0.0 && (q * w < -1e-10 || (*s && q * w < 1e-10)));
                 }
             } else {
                 // Round-off at the very edge of closing: turn the ones that are wrong.
                 result?;
-                for i in wrong {
+                for i in wrong.into_iter().take(if round < ROUNDS / 2 { usize::MAX } else { 1 }) {
                     if let Some(s) = self.shut.get_mut(i) {
                         *s = !*s;
                     }
                 }
             }
-            result = self.solve_open(&edges, demand, &ways, false);
+            result = self.solve_filled(edges, demand, ways);
         }
         result?;
-        let worst = self.wrong(&edges, &ways).first().and_then(|i| self.model.links.get(*i)).map(link_ref);
+        let worst = self.wrong(edges, ways).first().and_then(|i| self.model.links.get(*i)).map(link_ref);
         Err(Error::NotConverged(Box::new(NotConverged {
             stage: Stage::Hydraulic,
             iterations: ROUNDS,
@@ -575,14 +1140,88 @@ impl Simulation {
         })))
     }
 
+    /// Solve with the links that are open. A part that only closed links can fill has no pressure:
+    /// the one that offers it the most is open. A pump of constant power whose water has nowhere to
+    /// go has no defined lift: it stands still, and the part behind it stays without pressure.
+    fn solve_filled(&mut self, edges: &[Edge], demand: &[f64], ways: &[Option<f64>]) -> Result<(), Error> {
+        let constant = |e: &Edge| matches!(e.law, Law::ConstantPower { .. });
+        let mut stopped: Vec<usize> = Vec::new();
+        // Links opened to fill a part, and those of them that would have emptied it: water enters
+        // there through an emitter, and the part has no supply.
+        let (mut opened, mut refused): (Vec<usize>, Vec<usize>) = (Vec::new(), Vec::new());
+        loop {
+            let result = self.solve_open(edges, demand, ways, false);
+            if result.is_ok() {
+                let backwards = |i: &usize| {
+                    let way = ways.get(*i).copied().flatten().unwrap_or(0.0);
+                    at(&self.q, *i) * way < -STILL
+                };
+                if let Some(k) = opened.iter().position(backwards) {
+                    let i = opened.swap_remove(k);
+                    set(&mut self.shut, i, true);
+                    refused.push(i);
+                    continue;
+                }
+            }
+            if result.is_ok() {
+                let idle = |i: usize| self.shut.get(i) == Some(&false) && at(&self.q, i).abs() <= BACKWARDS;
+                let new: Vec<usize> = (edges.iter().zip(ways).enumerate())
+                    .filter(|&(i, (e, way))| {
+                        constant(e) && *way != Some(0.0) && idle(i) && !stopped.contains(&i)
+                    })
+                    .map(|(i, _)| i)
+                    .collect();
+                if !new.is_empty() {
+                    for &i in &new {
+                        set(&mut self.shut, i, true);
+                    }
+                    stopped.extend(new);
+                    continue;
+                }
+            }
+            if !matches!(result, Ok(()) | Err(Error::Unsupplied { .. })) {
+                return result;
+            }
+            let mut best = (f64::NEG_INFINITY, None);
+            for (i, (e, way)) in edges.iter().zip(ways).enumerate() {
+                let Some(way) = way.filter(|w| *w != 0.0 && self.shut.get(i) == Some(&true)) else {
+                    continue;
+                };
+                // A pump of constant power starts for a demand only.
+                if result.is_ok() && constant(e) || refused.contains(&i) {
+                    continue;
+                }
+                // Nor does a PSV fill a part while the pressure before it is short of its setting.
+                let short = |h: Holder| h.sustains && at(&self.p, e.from) < h.pressure;
+                if result.is_ok() && self.holder(i).is_some_and(short) {
+                    continue;
+                }
+                let (up, down) = if way > 0.0 { (e.from, e.to) } else { (e.to, e.from) };
+                let offer = at(&self.p, up) - way * (e.law.eval(0.0).0 + e.c);
+                if at(&self.p, down).is_nan() && offer > best.0 {
+                    best = (offer, Some(i));
+                }
+            }
+            // Every pass opens or refuses one link or stops a pump for the first time, so this ends.
+            let Some(i) = best.1 else { return result };
+            opened.push(i);
+            set(&mut self.shut, i, false);
+        }
+    }
+
     /// One-way links that run backwards, or are closed though water would run forwards.
     fn wrong(&self, edges: &[Edge], ways: &[Option<f64>]) -> Vec<usize> {
         let mut out = Vec::new();
         for (i, (e, way)) in edges.iter().zip(ways).enumerate() {
             let Some(way) = way.filter(|w| *w != 0.0) else { continue };
             let is_wrong = if self.shut.get(i).copied().unwrap_or(false) {
-                let drive = at(&self.p, e.from) - at(&self.p, e.to) - e.law.eval(0.0).0;
+                let (from, to) = (at(&self.p, e.from), at(&self.p, e.to));
+                let drive = from - to - e.law.eval(0.0).0 - e.c;
+                // A valve behind a pump that stands still because its water has nowhere to go
+                // opens once its outlet is below its pressure.
                 drive * way > WITHHELD
+                    || (from.is_nan()
+                        && self.holder(i).is_some_and(|h| !h.sustains && to < h.pressure - WITHHELD))
             } else {
                 at(&self.q, i) * way < -BACKWARDS
             };
@@ -616,6 +1255,16 @@ impl Simulation {
             .filter(|&j| at(demand, j) != 0.0 && !layout.supplied.get(j).copied().unwrap_or(false))
             .collect();
         if !cut.is_empty() {
+            // Not solved: only which parts have supply is new, for the choice of a link to open.
+            for (p, supplied) in self.p.iter_mut().zip(&layout.supplied) {
+                *p = if !supplied {
+                    f64::NAN
+                } else if p.is_finite() {
+                    *p
+                } else {
+                    0.0
+                };
+            }
             return Err(Error::Unsupplied {
                 demand_kg_per_s: cut.iter().map(|&j| at(demand, j).abs()).sum(),
                 junctions: cut.into_iter().map(|j| node_ref(&self.model, j)).collect(),
@@ -625,11 +1274,14 @@ impl Simulation {
         let mut q = Vec::with_capacity(layout.links.len());
         for &i in &layout.links {
             let Some(e) = edges.get(i) else { continue };
-            open.push(Edge {
-                one_way: if steep { ways.get(i).copied().flatten() } else { None },
-                ..e.clone()
-            });
-            q.push(at(&self.q, i));
+            let bounds = match (ways.get(i).copied().flatten().filter(|_| steep), e.bounds) {
+                (Some(way), Some(b)) if way > 0.0 => Some(Bounds::between(0.0, b.most, b.most)),
+                (Some(way), _) => Some(Bounds::one_way(way)),
+                (None, bounds) => bounds,
+            };
+            open.push(Edge { bounds, ..e.clone() });
+            // 1 kg/s where nothing is known: every start converges.
+            q.push(self.q.get(i).copied().filter(|q| q.is_finite()).unwrap_or(1.0));
         }
         let s: Vec<f64> = demand.iter().map(|d| -d).collect();
         let solved =
@@ -648,7 +1300,8 @@ impl Simulation {
                 set(&mut self.p, j, f64::NAN);
             }
         }
-        solved.map(|_| ()).map_err(|e| match e {
+        self.last = None;
+        solved.map(|outcome| self.last = Some((used, outcome))).map_err(|e| match e {
             Failure::NotConverged { iterations, residual, worst } => {
                 Error::NotConverged(Box::new(NotConverged {
                     stage: Stage::Hydraulic,
@@ -668,10 +1321,14 @@ impl Simulation {
     }
 
     fn layout(&self, used: &[bool], edges: &[Edge]) -> Result<Layout, Error> {
-        let links: Vec<usize> = (0..edges.len()).filter(|&i| used.get(i).copied().unwrap_or(false)).collect();
-        let pairs: Vec<(usize, usize)> =
-            links.iter().filter_map(|&i| edges.get(i)).map(|e| (e.from, e.to)).collect();
-        let (_, supplied) = crate::solve::islands(pairs.iter().copied(), &self.fixed);
+        let mut links: Vec<usize> =
+            (0..edges.len()).filter(|&i| used.get(i).copied().unwrap_or(false)).collect();
+        let ends = |i: usize| edges.get(i).map_or((0, 0), |e| (e.from, e.to));
+        // An outlet supplies nothing, and where nothing else does it stands still.
+        let own = links.partition_point(|&i| i < self.model.links.len());
+        let (_, supplied) = crate::solve::islands(links.iter().take(own).map(|&i| ends(i)), &self.fixed);
+        links.retain(|&i| i < self.model.links.len() || supplied.get(ends(i).0) == Some(&true));
+        let pairs: Vec<(usize, usize)> = links.iter().map(|&i| ends(i)).collect();
         let fixed: Vec<bool> = self.fixed.iter().map(Option::is_some).collect();
         let system = System::new(&pairs, vec![false; pairs.len()], &fixed, &supplied).map_err(|_| {
             Error::Infeasible {
@@ -748,7 +1405,7 @@ impl Simulation {
     }
 
     /// Let the tanks fill and drain for `dt` seconds.
-    fn advance(&mut self, t: u32, dt: u32, demand: &[f64], inflow: &[f64]) {
+    fn advance(&mut self, t: u32, dt: u32, demand: &[f64], missing: &[f64], inflow: &[f64]) {
         let dt_s = f64::from(dt);
         for (j, (n, v)) in self.model.nodes.iter().zip(&mut self.volume).enumerate() {
             let entering = at(inflow, j) / RHO * dt_s;
@@ -775,19 +1432,23 @@ impl Simulation {
                     self.run.events.push(Event { time_s: t + dt, element, change });
                 }
                 None if n.kind == Kind::Reservoir => self.run.supplied_m3 -= entering,
-                None => self.run.drawn_m3 += at(demand, j) / RHO * dt_s,
+                None => {
+                    self.run.drawn_m3 += at(demand, j) / RHO * dt_s;
+                    self.run.missing_m3 += at(missing, j) / RHO * dt_s;
+                }
             }
         }
     }
 
-    fn report(&mut self, t: u32, demand: &[f64], inflow: &[f64]) {
+    fn report(&mut self, t: u32, demand: &[f64], missing: &[f64], inflow: &[f64]) {
         let litres = 1e3 / RHO;
         for (j, n) in self.model.nodes.iter().enumerate() {
             let head = at(&self.p, j) / WEIGHT;
             // A reservoir's surface is at the pressure of the air.
             let above = if n.kind == Kind::Reservoir { 0.0 } else { head - n.elevation };
             let flow = if n.kind == Kind::Junction { at(demand, j) } else { at(inflow, j) };
-            self.run.nodes.push(&[head, above * self.model.weight / 1e5, flow * litres]);
+            let bar = above * self.model.weight / 1e5;
+            self.run.nodes.push(&[head, bar, flow * litres, at(missing, j) * litres]);
         }
         for (i, l) in self.model.links.iter().enumerate() {
             let q = at(&self.q, i);
@@ -804,8 +1465,24 @@ impl Simulation {
     }
 }
 
-/// Rounds in which one-way links may still change after the solve that decides them.
-const ROUNDS: u32 = 20;
+/// Rounds in which one-way links may still change after the solve that decides them; in the
+/// second half one at a time.
+const ROUNDS: u32 = 40;
+
+/// The curve of a GPV for both directions, as points of flow in kg/s and lift in Pa, rising by at
+/// least the slope of a valve without loss. Where it does not start at zero flow its first piece is
+/// drawn on to a flow that is almost none.
+fn both_ways(points: &[(f64, f64)]) -> std::sync::Arc<[(f64, f64)]> {
+    let mut half: Vec<(f64, f64)> =
+        points.iter().map(|&(q, h)| (q * RHO, WEIGHT * (h + NO_LOSS * q))).filter(|p| p.0 > 0.0).collect();
+    let largest = half.last().map_or(1.0, |p| p.0);
+    let first = WEIGHT * line(points, 0.0, |p| p).max(0.0);
+    if first > 0.0 {
+        half.insert(0, (1e-6 * largest, first));
+    }
+    let mirrored = half.iter().rev().map(|&(q, h)| (-q, h));
+    mirrored.chain([(0.0, 0.0)]).chain(half.iter().map(|&(q, h)| (q, -h))).collect()
+}
 
 /// The law of a link in Pa and kg/s, and a flow to start from.
 fn law(m: &Model, link: &Link) -> (Law, f64) {
@@ -828,9 +1505,24 @@ fn law(m: &Model, link: &Link) -> (Law, f64) {
             };
             (law, 0.3 * a * RHO)
         }
-        &Device::Valve { diameter, minor: k } => {
-            let c2 = minor(link.setting.unwrap_or(k), diameter);
-            (Law::Power { c: WEIGHT * NO_LOSS / RHO, n: 1.0, c2, small: 0.0 }, 0.3 * area(diameter) * RHO)
+        &Device::Valve { diameter, minor: k, ref kind } => {
+            let c = WEIGHT * NO_LOSS / RHO;
+            let open = |k: f64| Law::Power { c, n: 1.0, c2: minor(k, diameter), small: 1.0 };
+            let law = match (kind, link.setting) {
+                (Valve::Throttle, Some(k)) => open(k),
+                (Valve::Breaker, Some(s)) if s > 0.0 => {
+                    Law::Drop { least: WEIGHT * s, c2: minor(k, diameter), c }
+                }
+                // The flow coefficient is a share of the open valve's, and the loss goes with its
+                // inverse square.
+                (Valve::Position(curve), Some(opening)) => {
+                    let share = if curve.len() < 2 { opening } else { line(curve, opening, |p| p) };
+                    open(k * pow(share.clamp(0.1, 100.0) / 100.0, -2.0))
+                }
+                (Valve::Curve(points), _) => Law::Points(both_ways(points)),
+                _ => open(k),
+            };
+            (law, 0.3 * area(diameter) * RHO)
         }
         Device::Pump { curve, .. } => {
             // The affinity laws: flow with the speed, lift with its square (EPANET manual, §3.1).

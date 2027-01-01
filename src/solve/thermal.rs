@@ -16,7 +16,7 @@
 //! sparse LU, which also covers circulations without a fixed temperature in them.
 
 use crate::fluid::Fluid;
-use crate::linalg::{Pattern, Singular};
+use crate::linalg::{Factor, Pattern, Singular};
 use crate::units::Kelvin;
 
 /// A transfer from an upstream junction into a downstream junction: `T = a·T_up + b`,
@@ -139,7 +139,7 @@ impl Rows<'_> {
 /// Junction temperatures (kelvin, per junction; in: the linearisation point, out: the new
 /// temperatures; unsupplied junctions keep their value) from transfers and fixed-temperature
 /// inflows `(junction, mass, temperature)`; junctions nothing flows into take `stagnant` (per
-/// junction) and are marked in `still`. `props` maps a temperature to the one the fluid's
+/// junction) and are marked in `still`. Returns the factorised matrix. `props` maps a temperature to the one the fluid's
 /// properties are evaluated at.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn solve(
@@ -151,9 +151,14 @@ pub(crate) fn solve(
     props: &dyn Fn(f64) -> Kelvin,
     t: &mut [f64],
     still: &mut [bool],
-) -> Result<(), Singular> {
-    // h(T₀) and c_p(T₀) of the linearised enthalpy h(T) ≈ h₀ + c·(T − T₀).
-    let lin = |t0: f64| (fluid.enthalpy(props(t0)), fluid.heat_capacity(props(t0)));
+) -> Result<Factor, Singular> {
+    // h(T₀) and c_p(T₀) of the linearised enthalpy h(T) ≈ h₀ + c·(T − T₀). Beyond the range of the
+    // properties the enthalpy goes on with the heat capacity at its end: an iterate may lie there.
+    let lin = |t0: f64| {
+        let near = props(t0);
+        let c = fluid.heat_capacity(near);
+        (fluid.enthalpy(near) + c * (t0 - near.0), c)
+    };
     let n = sys.row.iter().flatten().count();
     let mut inflow = vec![0.0; n];
     for tr in transfers {
@@ -218,14 +223,12 @@ pub(crate) fn solve(
         if let Some(r) = sys.row.get(j).copied().flatten() {
             let x = scale.get(r).copied().unwrap_or(0.0);
             if x > 0.0 && m > 0.0 {
-                add(&mut rhs, r, m * fluid.enthalpy(props(temp)) / x);
+                add(&mut rhs, r, m * lin(temp).0 / x);
             }
         }
     }
-    if n > 0 {
-        let factor = sys.pattern.factor(&values)?;
-        factor.solve_vec(&mut rhs);
-    }
+    let factor = sys.pattern.factor(&values)?;
+    factor.solve_vec(&mut rhs);
     if !rhs.iter().all(|v| v.is_finite()) {
         return Err(Singular);
     }
@@ -234,7 +237,7 @@ pub(crate) fn solve(
             *slot = rhs.get(*r).copied().unwrap_or(f64::NAN);
         }
     }
-    Ok(())
+    Ok(factor)
 }
 
 #[inline]

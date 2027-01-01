@@ -44,7 +44,8 @@ impl<T, D: PartialOrd + Default> ServiceCheck<T, D> {
 pub struct Service {
     /// Inlet temperatures and margins in kelvin.
     pub temperature: ServiceCheck<Kelvin, KelvinDelta>,
-    /// Differential pressures and margins in pascals.
+    /// Differential pressures and margins in pascals. A consumer with a target for its supply only
+    /// is checked against 0 Pa where its differential pressure is negative: it would need a pump.
     pub pressure: ServiceCheck<Pascals, Pascals>,
 }
 
@@ -78,12 +79,14 @@ impl Solution {
                 }
                 service.temperature.observe(Witness { consumer, actual, required, margin });
             }
-            if let Some(required) = c.min_dp {
-                let actual = r.differential_pressure;
-                let margin = actual - required;
-                if !margin.0.is_finite() {
-                    return Err(missing());
-                }
+            // Water does not flow against the pressure by itself: without a target the least is 0.
+            let actual = r.differential_pressure;
+            let required = c.min_dp.unwrap_or_default();
+            let margin = actual - required;
+            if !margin.0.is_finite() {
+                return Err(missing());
+            }
+            if c.min_dp.is_some() || margin.0 < 0.0 {
                 service.pressure.observe(Witness { consumer, actual, required, margin });
             }
         }

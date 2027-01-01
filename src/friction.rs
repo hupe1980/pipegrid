@@ -28,53 +28,55 @@ pub(crate) const RE_LAMINAR: f64 = 2000.0;
 /// Where Colebrook–White takes over (Schiller 1922).
 pub(crate) const RE_TURBULENT: f64 = 2320.0;
 
-/// Colebrook–White friction factor and its derivative in Re, for Re > 0 and relative
+/// Colebrook–White friction factor λ and `Re·dλ/dRe`, for Re > 0 and relative
 /// roughness `rel` = ε/D ≥ 0 (Clamond 2009).
+#[inline(always)]
+#[allow(clippy::inline_always)] // The loop in [`phis`] is only vectorised inline.
 pub(crate) fn colebrook(re: f64, rel: f64) -> (f64, f64) {
     // Clamond (2009), eq. (9)–(12), with 2·2.51·3.71 = 18.6242 in place of his 18.574:
     // X1 = K·R·ln(10)/18.6242, X2 = ln(R·ln(10)/5.02).
     let x1 = rel * re * 0.123_634_040_280_605_14;
-    let x2 = crate::math::ln(re) - 0.779_397_488_455_682;
+    let x2 = crate::math::log(re) - 0.779_397_488_455_682;
     let mut f = x2 - 0.2;
     for _ in 0..2 {
-        let e = (crate::math::ln(x1 + f) + f - x2) / (1.0 + x1 + f);
+        let e = (crate::math::log(x1 + f) + f - x2) / (1.0 + x1 + f);
         f -= (1.0 + x1 + f + 0.5 * e) * e * (x1 + f) / (1.0 + x1 + f + e * (1.0 + e / 3.0));
     }
-    let s_over = 1.151_292_546_497_022_8 / f; // 0.5·ln(10)/F = 1/√λ
-    let lambda = s_over * s_over;
-    // Derivative: with s = 1/√λ, s = −2·log₁₀(a + b·s/Re), a = ε/3.71D, b = 2.51.
-    let s = 1.0 / lambda.sqrt();
+    // s = 1/√λ = 2·F/ln(10).
+    let s = f * (2.0 / core::f64::consts::LN_10);
+    let root = 1.0 / s;
+    let lambda = root * root;
+    // From s = −2·log₁₀(a + b·s/Re) with a = ε/3.71D, b = 2.51:
+    // Re·dλ/dRe = −4·b·λ/(ln(10)·(a·Re + b·s) + 2·b).
     let (a, b) = (rel / 3.71, 2.51);
-    let c = 2.0 / (core::f64::consts::LN_10 * (a + b * s / re));
-    let ds = c * b * s / (re * re) / (1.0 + c * b / re);
-    let dlambda = -2.0 * ds / (s * s * s);
-    (lambda, dlambda)
+    let rises = -4.0 * b * lambda / (core::f64::consts::LN_10 * (a * re + b * s) + 2.0 * b);
+    (lambda, rises)
 }
 
-/// φ = f·Re and dφ/dRe for Re ≥ 0.
+/// φ = f·Re and dφ/dRe for Re ≥ 0. Without a branch, for [`phis`].
+#[inline(always)]
+#[allow(clippy::inline_always)] // As above.
 pub(crate) fn phi(re: f64, rel: f64) -> (f64, f64) {
-    if re <= RE_LAMINAR {
-        return (64.0, 0.0);
-    }
-    if re >= RE_TURBULENT {
-        let (f, df) = colebrook(re, rel);
-        return (f * re, f + re * df);
-    }
-    let (f1, df1) = colebrook(RE_TURBULENT, rel);
-    let (p0, m0, p1, m1) = (64.0, 0.0, f1 * RE_TURBULENT, f1 + RE_TURBULENT * df1);
+    // Below the turbulent range, its values at the lower end.
+    let x = re.max(RE_TURBULENT);
+    let (f, rises) = colebrook(x, rel);
+    let (p1, m1) = (f * x, f + rises);
     let h = RE_TURBULENT - RE_LAMINAR;
-    let s = (re - RE_LAMINAR) / h;
+    // 0 in laminar flow, where the blend is 64 with a slope of 0, and 1 in turbulent flow, where it
+    // is the value itself.
+    let s = ((re - RE_LAMINAR) / h).clamp(0.0, 1.0);
     let (s2, s3) = (s * s, s * s * s);
-    let value = (2.0 * s3 - 3.0 * s2 + 1.0) * p0
-        + (s3 - 2.0 * s2 + s) * h * m0
-        + (-2.0 * s3 + 3.0 * s2) * p1
-        + (s3 - s2) * h * m1;
-    let slope = ((6.0 * s2 - 6.0 * s) * p0
-        + (3.0 * s2 - 4.0 * s + 1.0) * h * m0
-        + (-6.0 * s2 + 6.0 * s) * p1
-        + (3.0 * s2 - 2.0 * s) * h * m1)
-        / h;
+    let value = (2.0 * s3 - 3.0 * s2 + 1.0) * 64.0 + (-2.0 * s3 + 3.0 * s2) * p1 + (s3 - s2) * h * m1;
+    let slope =
+        ((6.0 * s2 - 6.0 * s) * 64.0 + (-6.0 * s2 + 6.0 * s) * p1 + (3.0 * s2 - 2.0 * s) * h * m1) / h;
     (value, slope)
+}
+
+/// [`phi`] at each of `re`, several at a time: φ replaces `re`, its derivative goes to `slopes`.
+pub(crate) fn phis(re: &mut [f64], rel: &[f64], slopes: &mut [f64]) {
+    for ((re, rel), slope) in re.iter_mut().zip(rel).zip(slopes) {
+        (*re, *slope) = phi(*re, *rel);
+    }
 }
 
 /// The Darcy friction factor at Re (for results; `phi` is what the solver uses); `None` at
@@ -116,7 +118,7 @@ mod tests {
             let (_, d) = colebrook(re, 1e-4);
             let h = re * 1e-6;
             let fd = (colebrook(re + h, 1e-4).0 - colebrook(re - h, 1e-4).0) / (2.0 * h);
-            assert!(((d - fd) / fd).abs() < 1e-6);
+            assert!((d / (re * fd) - 1.0).abs() < 1e-6);
         }
     }
 

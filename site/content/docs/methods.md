@@ -1,6 +1,6 @@
 +++
 title = "Solver methods and equations"
-description = "How pipegrid computes pressure, flow, temperature, transport delays, gas properties and water tanks, with sources for the equations."
+description = "How pipegrid computes pressure, flow, temperature, transport delays, gas properties, valves and water tanks, with sources for the equations."
 weight = 30
 +++
 
@@ -11,7 +11,8 @@ A solve has four steps:
    with a fixed pressure (a feed or a plant) is solved; a part without one is unsupplied,
    which is an error only if something in it draws or delivers water.
 3. **Coupling.** Fluid properties and consumer flows from the current temperatures, then
-   pressures and flows, then temperatures. The stopping test uses the largest temperature
+   pressures and flows, then temperatures; [at once](#temperatures) where that does not
+   settle. The stopping test uses the largest temperature
    change and the mismatch in return-controlled flow expressed in kelvin. For shrinking
    changes with ratio r, the estimated remaining change is the latest change times
    r/(1 − r) (Kreyszig 1978, §5.1). The observed ratio cannot prove contraction.
@@ -103,6 +104,18 @@ For fixed flows, temperatures follow from one sparse linear system:
   the plain update oscillates. Where a cold start still falls into cooled-out water, the
   solve comes down from a larger demand in steps (numerical continuation; Allgower & Georg
   1990); the result is always a solve of the network as given.
+- **Loops over hills.** Warm and cold water of different density drive a flow around a loop, and
+  that flow carries the temperatures it comes from. Where the temperatures the pressures are solved
+  with swing around the resulting ones, they go only part of the way; both agree within the
+  tolerance at the end.
+- **Flows and temperatures at once.** Where 20 rounds of a steady state have not settled, Newton's
+  method takes over for the temperatures `x` with `G(x) = x`, `G` being one round of flows and
+  temperatures. Its linear systems are solved by GMRES (Saad & Schultz 1986; Knoll & Keyes 2004): the
+  factorised matrices of the round give each product with the derivative of `G`. Where Newton's steps
+  come no closer, the solve follows the solutions of `x = λ·G(x) + (1 − λ)·a` from the known one at
+  `λ = 0` to the network's own at `λ = 1`, also where the path turns back (Chow et al. 1978; Allgower &
+  Georg 1990, ch. 2 and 6). The result meets the same tolerances as any other. A network can have more
+  than one steady state; the solve returns one of them.
 - **Stagnant water.** A junction nothing flows into has, in steady state, reached its
   surroundings: it takes the mean ambient temperature of its pipes.
 
@@ -138,7 +151,9 @@ within a block. Target changes and fixed-return controls can require more trials
 Results are equal bit for bit on every platform: x86-64 and ARM, Linux, macOS and Windows,
 and WebAssembly, checked by digests of whole solves in CI. Exponentials, logarithms and
 powers come from `libm` (musl's library, from Sun's fdlibm), not the platform's, whose
-last bits differ between systems (Gladman et al. 2024); square roots and the four operations
+last bits differ between systems (Gladman et al. 2024). For the friction of many pipes at once
+logarithms and powers are series of the four operations without branches (Muller 2016), which
+compilers turn into vector instructions; square roots and the four operations
 are correctly rounded everywhere (IEEE 754-2019). The linear algebra uses no fused
 multiply-add and no processor-specific code paths.
 
@@ -158,7 +173,8 @@ mean pressure is `p_m = ⅔(p₁ + p₂ − p₁p₂/(p₁ + p₂))`, the weight
 `2·p_m·ρ_m·g·Δz`, the first order of `dP/dz = −2pρg`. A fixed-point loop updates Z, p_m and
 ρ_m from the pressures, bounded like the temperature coupling; the hydraulic tolerance in
 squared pressure is 2·p_min times the pressure tolerance, so that every pressure is resolved
-to it.
+to it. The balance leaves out the gas's acceleration, which matters near the largest speed at which
+gas can leave a pipe, √(p/ρ) (Shapiro 1953, ch. 6). A result above that speed is an error.
 
 The compressibility and density of a mixture follow GERG-2008 (Kunz & Wagner 2012; Kunz et al.
 2007, eq. 7.1–7.10): `Z = 1 + δ·∂αʳ/∂δ` with the reduced residual Helmholtz energy αʳ of the
@@ -210,13 +226,37 @@ pressures and one constant density.
   through in one direction. A first solve with a steep penalty on backward flow finds which
   of them close (after Piller et al. 2020); a second one without the closed links gives the result, and is checked:
   no link carries water backwards and none is closed against a pressure that would open it.
+- **Bounds.** A flow-control valve is an upper bound on the flow of its link. An emitter is a link
+  from its junction to a node without pressure, with `q = c·p^γ`; pressure-driven demand is such a
+  link with the law of Wagner et al. (1988), `q = d·((p − p_min)/(p_req − p_min))^e`, between the
+  bounds 0 and `d`. The flows still minimise a convex content (Piller et al. 2020), so one answer
+  exists, and no state of a valve is guessed.
+- **Valves that hold a pressure.** A PRV set to the pressure `s` adds the loss
+  `ℓ = max(0, p_in − R(q) − s)` to its own loss `R` and passes water one way. This one equation
+  covers the open (`ℓ = 0`), the throttling and the closed valve. For given `ℓ` the network is the
+  convex problem above; Newton's method finds `ℓ`, with the slopes from the factorised matrix of the
+  last solve. A PRV cannot be part of the minimised content itself (Deuerlein et al. 2009); its loss
+  as an unknown beside the content is also the approach of Deuerlein et al. (2023). The equation holds
+  within 0.1 Pa in every result. A pressure-sustaining valve is the mirror image,
+  `ℓ = max(0, s − p_out − R(q))`.
+- **Rules** are decided between two solves, at every rule step (a tenth of the hydraulic step unless
+  the file says otherwise), from the flows of the last solve and the tank levels of the moment. A
+  change ends the step. Of two rules that set the same link the one with the higher priority wins,
+  among equals the first.
+- **Linear systems.** Each step solves a symmetric positive definite matrix by a sparse `LDLᵀ`
+  factorisation (Davis 2005) in a minimum-degree order, as heat and gas networks do.
+- **Pumps of constant power** have no largest lift. One whose water has nowhere to go stands still,
+  and what only it supplies has no pressure.
+- **Pressures below vacuum** are an error, or on request a result to look at: the equations are solved
+  as if water could be pulled.
 - **Time.** Flows hold over a step and tank levels follow from them (explicit Euler, as in
   EPANET). A step ends at the next pattern or report time, at a control, and when a tank
   is full or empty.
 
 ## Sources
 
-- Allgower, E.L. & Georg, K. (1990). Numerical Continuation Methods. Springer. Ch. 1.
+- Allgower, E.L. & Georg, K. (1990). Numerical Continuation Methods. Springer. Ch. 1, 2
+  and 6.
 - Amestoy, P.R., Davis, T.A. & Duff, I.S. (1996). An approximate minimum degree ordering
   algorithm. SIAM J. Matrix Anal. Appl. 17(4):886–905.
 - Bard, Y. (1974). Nonlinear Parameter Estimation. Academic Press. Ch. 7.
@@ -224,6 +264,9 @@ pressures and one constant density.
   in an autocorrelated time series. Supplement to J. R. Stat. Soc. 8(2):184–197.
 - Benonysson, A. (1991). Dynamic Modelling and Operational Optimization of District Heating
   Systems. PhD thesis, Technical University of Denmark.
+- Chow, S.N., Mallet-Paret, J. & Yorke, J.A. (1978). Finding zeroes of maps: homotopy methods that
+  are constructive with probability one. Math. Comp. 32:887–899.
+  doi:10.1090/S0025-5718-1978-0492046-9
 - Clamond, D. (2009). Efficient resolution of the Colebrook equation. Ind. Eng. Chem. Res.
   48(7):3665–3671. doi:10.1021/ie801626g
 - Colebrook, C.F. (1939). Turbulent flow in pipes, with particular reference to the
@@ -232,8 +275,16 @@ pressures and one constant density.
 - Collins, M., Cooper, L., Helgason, R., Kennington, J. & LeBlanc, L. (1978). Solving the
   pipe network analysis problem using optimization techniques. Management Science
   24(7):747–760. doi:10.1287/mnsc.24.7.747
+- Davis, T.A. (2005). Algorithm 849: a concise sparse Cholesky factorization package. ACM TOMS
+  31(4):587–591. doi:10.1145/1114268.1114277
 - Davis, T.A. & Palamadai Natarajan, E. (2010). Algorithm 907: KLU, a direct sparse solver
   for circuit simulation problems. ACM TOMS 37(3).
+- Deuerlein, J., Simpson, A.R. & Dempe, S. (2009). Modeling the behavior of flow regulating
+  devices in water distribution systems using constrained nonlinear programming. J. Hydraul. Eng.
+  135(11):970–982. doi:10.1061/(ASCE)HY.1943-7900.0000108
+- Deuerlein, J., Elhay, S., Piller, O. & Simpson, A.R. (2023). Modeling flow and pressure control
+  in water distribution systems using the Nash equilibrium. J. Water Resour. Plann. Manage. 149(6):04023019.
+  doi:10.1061/JWRMD5.WRENG-5889
 - Dowell, M. & Jarratt, P. (1971). A modified regula falsi method for computing the root of
   an equation. BIT 11(2):168–174. doi:10.1007/BF01934364
 - Duff, I.S., Erisman, A.M. & Reid, J.K. (2017). Direct Methods for Sparse Matrices, 2nd ed.
@@ -253,6 +304,8 @@ pressures and one constant density.
 - ISO 2533:1975. Standard Atmosphere. International Organization for Standardization.
 - Jossi, J.A., Stiel, L.I. & Thodos, G. (1962). The viscosity of pure substances in the dense
   gaseous and liquid phases. AIChE Journal 8(1):59–63. doi:10.1002/aic.690080116
+- Knoll, D.A. & Keyes, D.E. (2004). Jacobian-free Newton–Krylov methods: a survey of approaches and
+  applications. J. Comput. Phys. 193(2):357–397. doi:10.1016/j.jcp.2003.08.010
 - Kreyszig, E. (1978). Introductory Functional Analysis with Applications. Wiley. §5.1,
   Banach fixed point theorem.
 - Irons, B.M. & Tuck, R.C. (1969). A version of the Aitken accelerator for computer iteration.
@@ -272,6 +325,7 @@ pressures and one constant density.
 - Marquardt, D.W. (1963). An algorithm for least-squares estimation of nonlinear parameters.
   J. SIAM 11(2):431–441. doi:10.1137/0111030
 - Menon, E.S. (2005). Gas Pipeline Hydraulics. CRC Press. Ch. 2.
+- Muller, J.-M. (2016). Elementary Functions, 3rd ed. Birkhäuser. Ch. 3 and 11.
 - Osiadacz, A.J. (1987). Simulation and Analysis of Gas Networks. Spon. Ch. 2.
 - Piller, O., Elhay, S., Deuerlein, J. & Simpson, A.R. (2020). A Content-Based Active-Set
   Method for Pressure-Dependent Models of Water Distribution Systems with Flow Controls. J.
@@ -283,8 +337,12 @@ pressures and one constant density.
   Protection Agency. Ch. 12, analysis algorithms.
 - Rossman, L.A., Woo, H., Tryby, M., Shang, F., Janke, R. & Haxton, T. (2020). EPANET 2.2 User
   Manual. EPA/600/R-20/133. Ch. 3 and 12.
+- Saad, Y. & Schultz, M.H. (1986). GMRES: a generalized minimal residual algorithm for solving
+  nonsymmetric linear systems. SIAM J. Sci. Stat. Comput. 7(3):856–869. doi:10.1137/0907058
 - Schiller, L. (1922). Untersuchungen über laminare und turbulente Strömung.
   Forschungsarbeiten auf dem Gebiete des Ingenieurwesens 248. VDI-Verlag.
+- Shapiro, A.H. (1953). The Dynamics and Thermodynamics of Compressible Fluid Flow, vol. 1.
+  Ronald Press. Ch. 6.
 - Todini, E. & Pilati, S. (1988). A gradient algorithm for the analysis of pipe networks. In
   Coulbeck & Orr (eds.), Computer Applications in Water Supply, Vol. 1, pp. 1–20.
 - Todini, E. & Rossman, L.A. (2013). Unified framework for deriving simultaneous equation
