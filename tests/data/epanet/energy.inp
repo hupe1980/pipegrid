@@ -1,0 +1,85 @@
+[TITLE]
+Written for pipegrid: what pumps take and cost, with efficiency curves, speeds and tariffs.
+
+[JUNCTIONS]
+;ID    Elev  Demand  Pattern
+ low   8     0
+ town  14    18      day
+ high  40    4       day
+ top   42    3       day
+
+[RESERVOIRS]
+ well  5
+
+[TANKS]
+;ID    Elev  Init  Min  Max  Diam  MinVol
+ T     62    2     0.5  5    14    0
+
+[PIPES]
+ P1   low   town  900   250   120
+ P2   town  T     700   250   120
+ P3   high  top   300   150   120
+
+[PUMPS]
+ main    well  low   HEAD big
+ night   well  low   HEAD big  SPEED 0.95
+ booster town  high  HEAD small  PATTERN speed
+ spare   well  low   HEAD big
+
+[STATUS]
+ spare  Closed
+ night  Closed
+
+[CURVES]
+ big    30    75
+ small  0     45
+ small  8     38
+ small  16    20
+ eff    5     35
+ eff    20    68
+ eff    32    79
+ eff    45    70
+ weak   2     30
+ weak   6     55
+
+[PATTERNS]
+ day    0.4 0.5 1.5 1.2 1.6 0.8
+ speed  0.85 0.85 1 0.95 1 0.9
+ tariff 0.6 0.6 1.4 1 1.5 0.9
+ flat   1
+
+[ENERGY]
+ Global Efficiency   72
+ Global Price        250
+ Global Pattern      tariff
+ Pump main Efficiency eff
+ Pump night Price    180
+ Pump night Pattern  flat
+ Pump night EFFIC    eff
+ PUMP booster EFFI   weak
+ Pump booster Price  0
+ Demand Charge       1
+
+[CONTROLS]
+ LINK main CLOSED IF NODE T ABOVE 4.5
+ LINK main OPEN IF NODE T BELOW 1.5
+ LINK night 0.95 AT TIME 1
+ LINK night CLOSED AT TIME 6
+
+[TIMES]
+ Duration            24:00
+ Hydraulic Timestep  1:00
+ Pattern Timestep    4:00
+ Report Timestep     1:00
+
+[OPTIONS]
+ Units     LPS
+ Headloss  H-W
+ Specific Gravity 0.98
+ Accuracy  0.00001
+ Trials    200
+
+[REPORT]
+ Energy    Yes
+
+[END]

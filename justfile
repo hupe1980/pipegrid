@@ -2,6 +2,9 @@
 # reproduce a CI failure.
 export RUSTFLAGS := "-D warnings"
 
+# uv may pick an Intel Python on an ARM Mac, for which there is no EPANET wheel.
+python311 := if os() + arch() == "macosaarch64" { "cpython-3.11-macos-aarch64" } else { "3.11" }
+
 default: ci
 
 # Everything CI gates on, runnable locally (site aside).
@@ -57,7 +60,7 @@ oracle-gerg:
 
 # Rewrite the EPANET answers in tests/data/epanet; `--check` compares EPANET with them (needs uv).
 oracle-water *args:
-    uv run --no-project --python 3.11 --with owa-epanet==2.3.5 python oracle/water.py {{args}}
+    uv run --no-project --python {{python311}} --with owa-epanet==2.3.5 python oracle/water.py {{args}}
 
 # pandapipes on the networks `just speed` times (needs uv).
 speed-pandapipes:

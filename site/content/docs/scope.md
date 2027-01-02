@@ -35,8 +35,7 @@ CPython 3.11+ wheels for Linux, macOS and Windows on x86-64 and ARM64.
 - Pressure waves (water hammer) and heat stored in the ground.
 - In heat and gas networks: storage tanks, check valves, pressure and flow controllers, heat
   exchangers between networks.
-- In water networks: leakage by pipe, water quality and energy cost. Files with leakage are refused,
-  not approximated.
+- In water networks: water quality.
 - Consumers with a fixed return temperature at about a thousandth of their design load, at the
   end of a long pipe: the solve can end in an error although a steady state exists.
 - Some meshed heat networks on steep ground, mostly at a small part of their load: where warm and cold

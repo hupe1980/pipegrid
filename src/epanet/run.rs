@@ -19,6 +19,9 @@
 //! (1988), Water distribution reliability: simulation methods, J. Water Resour. Plann. Manage.
 //! 114(3):276–294, doi:10.1061/(ASCE)0733-9496(1988)114:3(276)).
 //!
+//! Leaks are such links too: `c·√p` for the area a pipe's leaks have without pressure and `c·p^1.5` for
+//! what the pressure adds to it, half of each pipe's at either end.
+//!
 //! A pressure-reducing valve (PRV) lets water pass one way and adds the loss `ℓ` that keeps its
 //! outlet at its pressure `s`: `ℓ = max(0, p_in − R(q) − s)`. With `ℓ` given, the network is the
 //! convex problem above, so the valve's three states are one equation for `ℓ` instead of guesses:
@@ -29,11 +32,11 @@
 //! A pressure-sustaining valve (PSV) is its mirror image: `ℓ = max(0, s − p_out − R(q))` keeps its
 //! inlet at `s`.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use super::Inp;
 use super::model::{
-    Action, Control, Curve, DAY, Device, G, Headloss, Link, Model, RHO, Valve, When, line, read,
+    Action, Control, Curve, DAY, Device, Drive, G, Headloss, Link, Model, RHO, Valve, When, line, read,
 };
 use super::rules::{self, Quantity};
 use crate::batch::{BatchColumn, Cancel};
@@ -150,9 +153,11 @@ pub struct Series {
     /// The kind of each element.
     pub kinds: Vec<Kind>,
     /// The columns. Nodes: `head_m`, `p_bar` and `demand_l_per_s`, for a tank or reservoir the
-    /// flow into it; under pressure-driven demand also `missing_l_per_s`, the demand not met.
+    /// flow into it; under pressure-driven demand also `missing_l_per_s`, the demand not met; with
+    /// leaks also `leakage_l_per_s`, a part of the demand.
     /// Links: `flow_l_per_s`, `velocity_m_per_s`, `headloss_m` (negative across a pump) and `open`,
-    /// 1 or 0.
+    /// 1 or 0; with pumps also `power_kw`, the electricity a pump draws; with leaks also
+    /// `leakage_l_per_s`, which leaves a pipe beside its flow.
     pub columns: Vec<BatchColumn>,
     index: HashMap<String, usize>,
 }
@@ -169,9 +174,9 @@ impl Series {
         }
     }
 
-    fn push(&mut self, row: &[f64]) {
+    fn push(&mut self, row: impl Iterator<Item = f64>) {
         for (c, v) in self.columns.iter_mut().zip(row) {
-            c.values.push(*v);
+            c.values.push(v);
         }
     }
 
@@ -238,6 +243,25 @@ impl Row<'_> {
     }
 }
 
+/// What a pump did over a run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Pumping {
+    /// Its id in the file.
+    pub id: String,
+    /// How long it ran, h.
+    pub running_h: f64,
+    /// Water it lifted, m³.
+    pub volume_m3: f64,
+    /// Electricity it took, kWh.
+    pub energy_kwh: f64,
+    /// The share of that energy that reached the water; `NaN` if it never ran.
+    pub efficiency: f64,
+    /// Its highest electrical power, kW.
+    pub peak_kw: f64,
+    /// The price of its energy, in the currency of the file.
+    pub cost: f64,
+}
+
 /// The results of [`Inp::simulate`].
 #[derive(Clone, Debug, PartialEq)]
 pub struct Run {
@@ -250,14 +274,22 @@ pub struct Run {
     pub events: Vec<Event>,
     /// Water from reservoirs, less what flowed back into them, m³.
     pub supplied_m3: f64,
-    /// Water drawn at the junctions, less what entered there, m³.
+    /// Water drawn at the junctions, less what entered there, and what leaked, m³.
     pub drawn_m3: f64,
+    /// The part of it that leaked from pipes, m³.
+    pub leaked_m3: f64,
     /// Water the tanks hold more at the end than at the start, m³.
     pub stored_m3: f64,
     /// Water customers wanted and did not get under pressure-driven demand, m³.
     pub missing_m3: f64,
     /// Water spilled by tanks that may overflow, m³.
     pub spilled_m3: f64,
+    /// What each pump did, in the order of the file.
+    pub pumps: Vec<Pumping>,
+    /// The highest electrical power of all pumps together, kW.
+    pub peak_kw: f64,
+    /// The file's charge for that power.
+    pub demand_charge: f64,
     /// The number of instants solved.
     pub steps: usize,
 }
@@ -279,6 +311,18 @@ impl Run {
     #[must_use]
     pub fn residual_m3(&self) -> f64 {
         self.supplied_m3 - self.drawn_m3 - self.stored_m3 - self.spilled_m3
+    }
+
+    /// Electricity all pumps took, kWh.
+    #[must_use]
+    pub fn energy_kwh(&self) -> f64 {
+        self.pumps.iter().map(|p| p.energy_kwh).sum()
+    }
+
+    /// What pumping cost over the run: the energy of every pump and the charge for the highest power.
+    #[must_use]
+    pub fn cost(&self) -> f64 {
+        self.pumps.iter().map(|p| p.cost).sum::<f64>() + self.demand_charge
     }
 }
 
@@ -344,9 +388,24 @@ struct Outlet {
 }
 
 enum OutletLaw {
-    Emitter(f64),
+    /// `c·p^exponent` in m³/s with p in m. Water may enter through it with `backflow`.
+    Opening { c: f64, exponent: f64, backflow: bool },
+    /// The same out of leaks, with each pipe's part of `c`. None enters.
+    Leak { c: f64, exponent: f64, parts: Vec<(usize, f64)> },
     /// Its demand under pressure-driven demand.
     Demand,
+}
+
+/// What the nodes and pumps draw at one instant, per node in kg/s.
+struct Draws {
+    /// All that leaves at a junction, and the parts that are missing and leak.
+    demand: Vec<f64>,
+    missing: Vec<f64>,
+    leaked: Vec<f64>,
+    /// What arrives by the links.
+    inflow: Vec<f64>,
+    /// Per pump the power the water takes and the electrical one, kW.
+    power: Vec<(f64, f64)>,
 }
 
 struct Simulation {
@@ -412,6 +471,28 @@ fn digits(x: f64) -> f64 {
     format!("{x:.2e}").parse().unwrap_or(x)
 }
 
+/// The leaks at every junction, those of constant area and those that grow with the pressure.
+fn leaks_by_node(model: &Model) -> Vec<Outlet> {
+    let mut all = Vec::new();
+    for (exponent, growing) in [(0.5, false), (1.5, true)] {
+        let mut parts: BTreeMap<usize, Vec<(usize, f64)>> = BTreeMap::new();
+        for leak in &model.leaks {
+            let c = if growing { leak.expanding } else { leak.fixed } / leak.nodes.len() as f64;
+            for &node in leak.nodes.iter().filter(|_| c > 0.0) {
+                parts.entry(node).or_default().push((leak.link, c));
+            }
+        }
+        all.extend(parts.into_iter().map(|(node, mut parts)| {
+            let c: f64 = parts.iter().map(|p| p.1).sum();
+            for p in &mut parts {
+                p.1 /= c;
+            }
+            Outlet { node, law: OutletLaw::Leak { c, exponent, parts } }
+        }));
+    }
+    all
+}
+
 fn area(d: f64) -> f64 {
     core::f64::consts::PI * d * d / 4.0
 }
@@ -421,31 +502,61 @@ impl Simulation {
         let (nodes, links) = (&model.nodes, &model.links);
         let times = &model.times;
         let reports = u64::from(times.duration.saturating_sub(times.report_start) / times.report) + 1;
-        let columns: &[&'static str] = match model.pressure_driven {
-            Some(_) => &["head_m", "p_bar", "demand_l_per_s", "missing_l_per_s"],
-            None => &["head_m", "p_bar", "demand_l_per_s"],
+        let (driven, leaks) = (model.pressure_driven.is_some(), !model.leaks.is_empty());
+        let pumps = !model.drives.is_empty();
+        let columns = |all: &[(&'static str, bool)]| -> Vec<&'static str> {
+            all.iter().filter(|(_, shown)| *shown).map(|(name, _)| *name).collect()
         };
-        let row = (columns.len() * nodes.len()) as u64 + 4 * links.len() as u64;
+        let of_nodes = columns(&[
+            ("head_m", true),
+            ("p_bar", true),
+            ("demand_l_per_s", true),
+            ("missing_l_per_s", driven),
+            ("leakage_l_per_s", leaks),
+        ]);
+        let of_links = columns(&[
+            ("flow_l_per_s", true),
+            ("velocity_m_per_s", true),
+            ("headloss_m", true),
+            ("open", true),
+            ("power_kw", pumps),
+            ("leakage_l_per_s", leaks),
+        ]);
+        let row = (of_nodes.len() * nodes.len() + of_links.len() * links.len()) as u64;
         let bytes = reports.saturating_mul(row).saturating_mul(8);
         if bytes > limits.result_bytes {
             return Err(Error::Limit { what: "result bytes", limit: limits.result_bytes, actual: bytes });
         }
         let run = Run {
-            nodes: Series::new(nodes.iter().map(|n| (n.id.as_str(), n.kind)), columns),
-            links: Series::new(
-                links.iter().map(|l| (l.id.as_str(), l.kind)),
-                &["flow_l_per_s", "velocity_m_per_s", "headloss_m", "open"],
-            ),
+            nodes: Series::new(nodes.iter().map(|n| (n.id.as_str(), n.kind)), &of_nodes),
+            links: Series::new(links.iter().map(|l| (l.id.as_str(), l.kind)), &of_links),
             events: Vec::new(),
             supplied_m3: 0.0,
             drawn_m3: 0.0,
+            leaked_m3: 0.0,
             stored_m3: 0.0,
             missing_m3: 0.0,
             spilled_m3: 0.0,
+            pumps: (model.drives.iter())
+                .map(|d| Pumping {
+                    id: links.get(d.link).map(|l| l.id.clone()).unwrap_or_default(),
+                    running_h: 0.0,
+                    volume_m3: 0.0,
+                    energy_kwh: 0.0,
+                    efficiency: 0.0,
+                    peak_kw: 0.0,
+                    cost: 0.0,
+                })
+                .collect(),
+            peak_kw: 0.0,
+            demand_charge: 0.0,
             steps: 0,
         };
+        let opening =
+            |c: f64| OutletLaw::Opening { c, exponent: model.emitter_exponent, backflow: model.backflow };
         let mut outlets: Vec<Outlet> =
-            (model.emitters.iter()).map(|e| Outlet { node: e.node, law: OutletLaw::Emitter(e.c) }).collect();
+            model.emitters.iter().map(|e| Outlet { node: e.node, law: opening(e.c) }).collect();
+        outlets.extend(leaks_by_node(&model));
         if model.pressure_driven.is_some() {
             let draws = nodes
                 .iter()
@@ -495,24 +606,33 @@ impl Simulation {
                 });
             }
             let wanted = self.instant(t).map_err(|e| Error::At { time_s: t, error: Box::new(e) })?;
-            let demand = self.drawn(&wanted);
-            let missing = self.missing(&wanted);
-            let inflow = self.inflows();
+            let draws = Draws {
+                demand: self.drawn(&wanted),
+                missing: self.missing(&wanted),
+                leaked: self.leaked(),
+                inflow: self.inflows(),
+                power: self.power(),
+            };
             let times = &self.model.times;
             if t >= times.report_start && (t - times.report_start) % times.report == 0 {
-                self.report(t, &demand, &missing, &inflow);
+                self.report(t, &draws);
             }
             if t >= self.model.times.duration {
                 self.run.stored_m3 = self.volume.iter().sum::<f64>() - start;
+                self.run.demand_charge = self.model.demand_charge * self.run.peak_kw;
+                for pump in &mut self.run.pumps {
+                    // Until here the energy that reached the water.
+                    pump.efficiency /= pump.energy_kwh;
+                }
                 return Ok(self.run);
             }
-            let until = t + self.step(t, &inflow);
+            let until = t + self.step(t, &draws.inflow);
             while t < until {
                 // Between two solves the rules see the tanks change at the present flows.
                 let rule = self.model.times.rule;
                 let next = if self.model.rules.is_empty() { until } else { until.min(t + rule - t % rule) };
-                self.advance(t, next - t, &demand, &missing, &inflow);
-                let changed = self.follow_rules(t, next, &demand, &inflow);
+                self.advance(t, next - t, &draws);
+                let changed = self.follow_rules(t, next, &draws.demand, &draws.inflow);
                 t = next;
                 if changed {
                     break;
@@ -714,6 +834,44 @@ impl Simulation {
             }
         }
         missing
+    }
+
+    /// What leaks at each junction, kg/s.
+    fn leaked(&self) -> Vec<f64> {
+        let mut leaked = vec![0.0; self.model.nodes.len()];
+        for (o, q) in self.outlets.iter().zip(self.q.iter().skip(self.model.links.len())) {
+            if let (OutletLaw::Leak { .. }, Some(l)) = (&o.law, leaked.get_mut(o.node)) {
+                // A shut leak carries a flow of rounding size either way.
+                *l += q.max(0.0);
+            }
+        }
+        leaked
+    }
+
+    /// What leaks from each pipe, kg/s.
+    fn leaked_by_link(&self) -> Vec<f64> {
+        let mut leaked = vec![0.0; self.model.links.len()];
+        for (o, q) in self.outlets.iter().zip(self.q.iter().skip(self.model.links.len())) {
+            let OutletLaw::Leak { parts, .. } = &o.law else { continue };
+            for &(link, part) in parts {
+                if let Some(l) = leaked.get_mut(link) {
+                    *l += part * q.max(0.0);
+                }
+            }
+        }
+        leaked
+    }
+
+    /// The power each pump gives the water and the electrical one it takes, kW.
+    fn power(&self) -> Vec<(f64, f64)> {
+        let of = |d: &Drive| {
+            let link = self.model.links.get(d.link)?;
+            let flow = at(&self.q, d.link) / RHO;
+            let lift = (at(&self.p, link.to) - at(&self.p, link.from)) / WEIGHT;
+            let water = (self.model.weight * flow * lift / 1e3).max(0.0);
+            (water > 0.0).then(|| (water, water / d.efficiency(flow, link.setting.unwrap_or(1.0))))
+        };
+        self.model.drives.iter().map(|d| of(d).unwrap_or((0.0, 0.0))).collect()
     }
 
     /// The part of the demand that is known before the solve: under pressure-driven demand only what
@@ -944,12 +1102,15 @@ impl Simulation {
             let c = WEIGHT * (elevation + above);
             Edge { from: o.node, to: model.nodes.len(), c, law, column: None, bounds }
         };
+        let only_out = |q: f64, n: f64| Bounds::between(0.0, f64::INFINITY, q * pow(10.0, n));
         match (&o.law, model.pressure_driven) {
-            (OutletLaw::Emitter(c), _) => {
+            (&OutletLaw::Opening { c, exponent: n, backflow }, _) => {
                 let q = RHO * c;
-                let n = model.emitter_exponent;
-                let only_out = || Bounds::between(0.0, f64::INFINITY, q * pow(10.0, n));
-                Some(edge(q, n, 0.0, (!model.backflow).then(only_out)))
+                Some(edge(q, n, 0.0, (!backflow).then(|| only_out(q, n))))
+            }
+            (&OutletLaw::Leak { c, exponent: n, .. }, _) => {
+                let q = RHO * c;
+                Some(edge(q, n, 0.0, Some(only_out(q, n))))
             }
             (OutletLaw::Demand, Some(w)) if wanted > 0.0 => {
                 let q = wanted * pow(w.required - w.min, -w.exponent);
@@ -1082,11 +1243,12 @@ impl Simulation {
         let layout = self.layouts.get(used)?;
         let branches: Option<Vec<usize>> =
             active.iter().map(|a| layout.links.binary_search(&a.link).ok()).collect();
-        let answers = hydraulic::responses(&layout.system, outcome, &branches?)?;
+        let nodes: Vec<usize> = active.iter().filter_map(|a| a.node).collect();
+        let mut answers = hydraulic::responses(&layout.system, outcome, &nodes, &branches?).into_iter();
         let rows = active.iter().enumerate().map(|(k, a)| {
-            let unit = |j: usize| f64::from(u8::from(j == k));
-            let row = answers.iter().enumerate().map(|(j, x)| a.node.map_or(unit(j), |n| at(x, n)));
-            (row.collect(), a.miss)
+            let unit = || (0..active.len()).map(|j| f64::from(u8::from(j == k))).collect();
+            let row = a.node.and_then(|_| answers.next()).unwrap_or_else(unit);
+            (row, a.miss)
         });
         crate::linalg::solve_dense(rows.collect())
     }
@@ -1405,10 +1567,10 @@ impl Simulation {
     }
 
     /// Let the tanks fill and drain for `dt` seconds.
-    fn advance(&mut self, t: u32, dt: u32, demand: &[f64], missing: &[f64], inflow: &[f64]) {
+    fn advance(&mut self, t: u32, dt: u32, draws: &Draws) {
         let dt_s = f64::from(dt);
         for (j, (n, v)) in self.model.nodes.iter().zip(&mut self.volume).enumerate() {
-            let entering = at(inflow, j) / RHO * dt_s;
+            let entering = at(&draws.inflow, j) / RHO * dt_s;
             match &n.tank {
                 Some(tank) => {
                     let state = |v: f64| {
@@ -1433,22 +1595,43 @@ impl Simulation {
                 }
                 None if n.kind == Kind::Reservoir => self.run.supplied_m3 -= entering,
                 None => {
-                    self.run.drawn_m3 += at(demand, j) / RHO * dt_s;
-                    self.run.missing_m3 += at(missing, j) / RHO * dt_s;
+                    self.run.drawn_m3 += at(&draws.demand, j) / RHO * dt_s;
+                    self.run.missing_m3 += at(&draws.missing, j) / RHO * dt_s;
+                    self.run.leaked_m3 += at(&draws.leaked, j) / RHO * dt_s;
                 }
             }
         }
+        let hours = dt_s / 3600.0;
+        let pumps = self.run.pumps.iter_mut().zip(&self.model.drives).zip(&draws.power);
+        for ((pump, drive), &(water, electric)) in pumps {
+            let flow = at(&self.q, drive.link) / RHO;
+            pump.running_h += if flow > 0.0 { hours } else { 0.0 };
+            pump.volume_m3 += flow * dt_s;
+            pump.energy_kwh += electric * hours;
+            pump.efficiency += water * hours;
+            pump.peak_kw = pump.peak_kw.max(electric);
+            pump.cost += electric * hours * drive.price * multiplier(&self.model, drive.pattern, t);
+        }
+        self.run.peak_kw = self.run.peak_kw.max(draws.power.iter().map(|p| p.1).sum());
     }
 
-    fn report(&mut self, t: u32, demand: &[f64], missing: &[f64], inflow: &[f64]) {
+    fn report(&mut self, t: u32, draws: &Draws) {
         let litres = 1e3 / RHO;
+        let (driven, leaks) = (self.model.pressure_driven.is_some(), !self.model.leaks.is_empty());
         for (j, n) in self.model.nodes.iter().enumerate() {
             let head = at(&self.p, j) / WEIGHT;
             // A reservoir's surface is at the pressure of the air.
             let above = if n.kind == Kind::Reservoir { 0.0 } else { head - n.elevation };
-            let flow = if n.kind == Kind::Junction { at(demand, j) } else { at(inflow, j) };
+            let flow = if n.kind == Kind::Junction { at(&draws.demand, j) } else { at(&draws.inflow, j) };
             let bar = above * self.model.weight / 1e5;
-            self.run.nodes.push(&[head, bar, flow * litres, at(missing, j) * litres]);
+            let more = [(driven, &draws.missing), (leaks, &draws.leaked)];
+            let more = more.into_iter().filter(|m| m.0).map(|m| at(m.1, j) * litres);
+            self.run.nodes.push([head, bar, flow * litres].into_iter().chain(more));
+        }
+        let leaked = self.leaked_by_link();
+        let mut power = vec![0.0; self.model.links.len()];
+        for (d, p) in self.model.drives.iter().zip(&draws.power) {
+            set(&mut power, d.link, p.1);
         }
         for (i, l) in self.model.links.iter().enumerate() {
             let q = at(&self.q, i);
@@ -1458,7 +1641,10 @@ impl Simulation {
             };
             let loss = (at(&self.p, l.from) - at(&self.p, l.to)) / WEIGHT;
             let open = self.shut.get(i) == Some(&false) && l.runs();
-            self.run.links.push(&[q * litres, velocity, loss, f64::from(u8::from(open))]);
+            let more = [(!draws.power.is_empty(), at(&power, i)), (leaks, at(&leaked, i) * litres)];
+            let more = more.into_iter().filter(|m| m.0).map(|m| m.1);
+            let row = [q * litres, velocity, loss, f64::from(u8::from(open))];
+            self.run.links.push(row.into_iter().chain(more));
         }
         self.run.nodes.times_s.push(t);
         self.run.links.times_s.push(t);

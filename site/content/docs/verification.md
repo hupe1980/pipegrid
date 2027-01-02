@@ -59,9 +59,12 @@ at any report time is further away than the tolerance.
 | Net1, Net2, Net3 (EPANET's examples) | Hazen-Williams, tanks, pumps, controls, patterns | 0.6 mm, 0.03 L/s | 2 mm, 0.05 L/s |
 | Pumps and valves | check valves, pump curves, constant power, speeds | 2.7 mm, 0.003 L/s | 5 mm, 0.01 L/s |
 | Pressure-reducing valves | throttling, open, closed, settings changed by controls | 0.3 mm, 0.002 L/s | 1 mm, 0.005 L/s |
+| Pressure-reducing valves set in psi | throttling, open, closed | 20 mm, 0.03 L/s | 25 mm, 0.05 L/s |
 | Control valves | FCV, PSV, PBV, GPV and PCV throttling, open and closed; settings changed by controls | 1.0 mm, 0.002 L/s | 2 mm, 0.01 L/s |
 | Rules | time, clock, level, pressure and flow; ELSE, priorities | 0.05 mm, 0.0001 L/s | 2 mm, 0.01 L/s |
 | Outlets | emitters, pressure-driven demand | 0.09 mm, 0.0001 L/s | 2 mm, 0.01 L/s |
+| Leakage | fixed and growing leak areas, closed pipe, ground above the water level, reduced pressure at night | 6.1 mm, 0.012 L/s | 10 mm, 0.015 L/s |
+| Pumping energy | efficiency curves, speeds, prices, tariffs, demand charge | 0.2 mm; hours, kWh, peak kW and cost 0.05 % | 2 mm, 0.01 L/s, 0.1 % |
 | Tanks | full, empty, overflow, pressure control | 1.1 mm, 0.007 L/s | 2 mm, 0.02 L/s |
 | Darcy-Weisbach | | 23 mm, 0.19 L/s | 30 mm, 0.25 L/s |
 | Chezy-Manning | | 39 mm, 0.19 L/s | 50 mm, 0.25 L/s |
@@ -75,12 +78,22 @@ Darcy-Weisbach and Chezy-Manning differ by choice: pipegrid solves the Colebrook
 approximates it by Swamee and Jain's formula, and EPANET rounds Manning's constant, which makes its
 friction 0.6 % smaller.
 
+Pressures in psi, kPa and bar differ by choice too: pipegrid converts them exactly, EPANET takes
+1 psi as 1/0.4333 ft of water, 0.05 % too much. A valve set to 55 psi or 400 kPa holds 20 mm more
+there. With the same conversion the network in psi agrees within 0.1 mm and 0.001 L/s. Settings in
+metres are not affected.
+
 The premises of a rule with `<`, `>` and `=` have a margin of 0.001 in the file's unit, as in EPANET;
 `<=` and `>=` are exact, where EPANET misses an equal value
 ([pull request 979](https://github.com/OpenWaterAnalytics/EPANET/pull/979)). Where a level passes the value just at a rule step, a rule can act one step
 earlier or later than in EPANET.
 
-Two results of EPANET 2.3.5 are not reproduced. In a file with metric units, a pump of constant
+Leakage and energy differ by rounded constants: EPANET takes 32.2 ft/s² for gravity, which lets 0.04 % more
+water out of a leak. With that value the heads agree within 0.1 mm. Its power is 0.044 % lower.
+
+Four results of EPANET 2.3.5 are not reproduced. It applies the price of the demand charge twice,
+which shows at any price but 1. In files with US units it takes the growth of a leak area per metre of
+head, where its documentation says per foot. In a file with metric units, a pump of constant
 power delivers 1.341 times its kW, the ratio of kW to horsepower; the comparison corrects for
 it. A tank can go on emptying or filling for one step after it is empty or full
 ([issue 936](https://github.com/OpenWaterAnalytics/EPANET/issues/936)); the tank networks use

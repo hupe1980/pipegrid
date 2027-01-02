@@ -1,6 +1,6 @@
 +++
 title = "Run EPANET INP files in Python and Rust"
-description = "Simulate and edit EPANET INP files in Python or Rust: tanks, pumps, control valves, rules and pressure-driven demand, checked against EPANET 2.3."
+description = "Simulate and edit EPANET INP files in Python or Rust: tanks, pumps and their energy cost, control valves, rules, leakage and pressure-driven demand."
 weight = 29
 +++
 
@@ -79,7 +79,7 @@ assert!(inp.to_string().contains("; laid 1978"));
 ```
 
 Results are in SI units whatever units the file has: `head_m`, `p_bar` and `demand_l_per_s` for
-nodes, `flow_l_per_s`, `velocity_m_per_s`, `headloss_m` and `open` for links. A tank or reservoir
+nodes, `flow_l_per_s`, `velocity_m_per_s`, `headloss_m`, `open` and, with pumps, `power_kw` for links. A tank or reservoir
 has the flow into it as its demand. The report times are the file's.
 
 `day.residual_m3` is the water supplied less the water drawn, stored and spilled: a
@@ -109,6 +109,55 @@ dry = epanet.loads("""
 dry.nodes.of("town", "demand_l_per_s")  # 2.38 of the 5 L/s arrive
 dry.nodes.of("town", "missing_l_per_s")  # 2.62
 dry.missing_m3  # 226 over the day
+```
+
+## What does pumping cost?
+
+Every pump has its hours, water, kWh, efficiency, highest power and cost. Efficiencies, prices and
+tariffs come from the file's `[ENERGY]` section, or are set here:
+
+```python
+inp.set("ENERGY", "Global Efficiency", "value", 70)  # percent; 75 where the file says nothing
+inp.set("ENERGY", "Global Price", "value", 0.25)  # per kWh, in any currency
+day = inp.simulate()
+
+for pump in day.pumps:
+    print(pump.id, f"{pump.running_h:.1f} h, {pump.energy_kwh:.0f} kWh, {pump.cost:.2f}")
+day.cost  # all pumps, with the file's demand charge
+day.links.of("lift", "power_kw")  # over the day
+```
+
+Cost is that of the whole run, where EPANET's report gives it per day. The demand charge is the
+file's price per kW times the highest power of all pumps together.
+
+## How much leaks, and where?
+
+`[LEAKAGE]` gives a pipe the area of its leaks in mm² per 100 m, and how much the area grows per
+metre of pressure head (per 100 ft and ft in files with US units). Lower pressure means less leakage:
+
+```python
+for setting in (50, 35):  # m of pressure behind the valve
+    zone = epanet.loads(f"""
+[JUNCTIONS]
+ in     10   0
+ out    10   0
+ town   12   5
+[RESERVOIRS]
+ lake   80
+[PIPES]
+ main   lake  in    800   200  120
+ street out   town  2000  150  110
+[VALVES]
+ prv    in    out   150   PRV  {setting}
+[LEAKAGE]
+ street 40    0.5
+[OPTIONS]
+ Units LPS
+[TIMES]
+ Duration 24
+""").simulate()
+    print(f"{setting} m: {zone.leaked_m3:.0f} of {zone.drawn_m3:.0f} m³ leak")
+zone.links.of("street", "leakage_l_per_s")  # nodes have the column too, as a part of their demand
 ```
 
 ## Where is pressure missing?
@@ -143,7 +192,7 @@ depend on the pressure.
 
 ```python
 before = day.nodes.of("high", "p_bar").min()
-inp.set("PIPES", "rise", "diameter", 250)  # in the file's own units
+inp.set("PIPES", "main", "diameter", 250)  # in the file's own units
 after = inp.simulate().nodes.of("high", "p_bar").min()
 print(f"{before:.2f} -> {after:.2f} bar")
 inp.save("wider.inp")
@@ -151,7 +200,43 @@ inp.save("wider.inp")
 
 Only the changed value differs in the new file. Comments, order, coordinates and sections
 pipegrid does not know stay as they were, byte for byte. `get` and `set` work on
-`[JUNCTIONS]`, `[RESERVOIRS]`, `[TANKS]`, `[PIPES]`, `[VALVES]` and `[STATUS]`.
+every section that
+describes a part of the network, its state or the run; an unknown name is an error that lists the known ones.
+
+Options, times and energy values go by their name. A value the file does not say gets its own line:
+
+```python
+inp.set("TIMES", "Duration", "value", "48:00")
+inp.set("PUMPS", "lift", "speed", 0.95)
+inp.set("STATUS", "rise", "status", "Open")
+```
+
+`set` refuses a change that would do nothing, such as the demand of a junction that has lines in
+`[DEMANDS]`, and names the line to change instead.
+
+## Which pipe matters most?
+
+Close each pipe in turn and see what the customers miss. `simulate` releases the GIL, so threads
+share the work:
+
+```python
+from concurrent.futures import ThreadPoolExecutor
+
+inp.set("OPTIONS", "Demand Model", "value", "PDA")
+inp.set("OPTIONS", "Required Pressure", "value", 20)
+
+
+def missing_without(pipe: str) -> float:
+    broken = inp.copy()
+    broken.set("STATUS", pipe, "status", "Closed")
+    return broken.simulate().missing_m3
+
+
+pipes = [id for id, kind in zip(day.links.ids, day.links.kinds) if kind == "pipe"]
+with ThreadPoolExecutor() as pool:
+    missing = dict(zip(pipes, pool.map(missing_without, pipes)))
+max(missing, key=missing.get)  # rise: high lives on the tank until that is empty
+```
 
 ## What is not calculated
 
@@ -173,9 +258,9 @@ names it.
 | Demand categories, demand and head patterns, multipliers | calculated |
 | Controls by time, clock time, pressure or level; rules with IF, THEN, ELSE and PRIORITY | calculated |
 | Valves that hold a pressure before or behind them (PSV, PRV), limit a flow (FCV), take a fixed loss (PBV) or follow a coefficient, curve or opening (TCV, GPV, PCV) | calculated |
-| Emitters, with or without backflow; pressure-driven demand | calculated |
-| Water quality, sources, reactions, mixing, energy cost, report layout | listed |
-| Leakage from pipes (`[LEAKAGE]`) | refused |
+| Emitters, with or without backflow; leakage from pipes; pressure-driven demand | calculated |
+| Energy, efficiency curves, prices and tariffs of pumps, demand charge | calculated |
+| Water quality, sources, reactions, mixing, report layout | listed |
 
 ## What should I know about valves, pumps and dry places?
 

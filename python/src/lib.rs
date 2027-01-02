@@ -481,7 +481,8 @@ mod _native {
             remarks.into_iter().map(|r| (r.section, r.line, r.what, r.blocks)).collect()
         }
 
-        /// Nodes, links, events (time, kind, id, change), volumes and the number of steps.
+        /// Nodes, links, events (time, kind, id, change), pumps, totals by name and the number of
+        /// steps.
         #[allow(clippy::type_complexity)]
         fn simulate<'py>(
             &self,
@@ -493,7 +494,8 @@ mod _native {
             RawSeries<'py>,
             RawSeries<'py>,
             Vec<(u32, &'static str, String, String)>,
-            (f64, f64, f64, f64, f64),
+            Vec<(String, f64, f64, f64, f64, f64, f64)>,
+            Vec<(&'static str, f64)>,
             usize,
         )> {
             let inp = self.with(Clone::clone);
@@ -504,14 +506,32 @@ mod _native {
                 allow_below_vacuum,
             };
             let run = interruptible(py, |cancel| inp.simulate_with(&options, cancel))?;
+            let totals = vec![
+                ("supplied_m3", run.supplied_m3),
+                ("drawn_m3", run.drawn_m3),
+                ("leaked_m3", run.leaked_m3),
+                ("stored_m3", run.stored_m3),
+                ("spilled_m3", run.spilled_m3),
+                ("missing_m3", run.missing_m3),
+                ("residual_m3", run.residual_m3()),
+                ("energy_kwh", run.energy_kwh()),
+                ("peak_kw", run.peak_kw),
+                ("demand_charge", run.demand_charge),
+                ("cost", run.cost()),
+            ];
             let events = run.events.into_iter().map(|e| {
                 (e.time_s, e.element.kind.as_str(), e.element.name.unwrap_or_default(), e.change.to_string())
             });
+            let pumps = run
+                .pumps
+                .into_iter()
+                .map(|p| (p.id, p.running_h, p.volume_m3, p.energy_kwh, p.efficiency, p.peak_kw, p.cost));
             Ok((
                 raw_series(py, run.nodes),
                 raw_series(py, run.links),
                 events.collect(),
-                (run.supplied_m3, run.drawn_m3, run.stored_m3, run.spilled_m3, run.missing_m3),
+                pumps.collect(),
+                totals,
                 run.steps,
             ))
         }

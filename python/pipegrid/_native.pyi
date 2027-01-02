@@ -104,7 +104,8 @@ class Inp:
         _RawSeries,
         _RawSeries,
         list[tuple[int, str, str, str]],
-        tuple[float, float, float, float, float],
+        list[tuple[str, float, float, float, float, float, float]],
+        list[tuple[str, float]],
         int,
     ]: ...
 

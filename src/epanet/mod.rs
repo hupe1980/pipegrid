@@ -42,7 +42,7 @@ use std::sync::OnceLock;
 use crate::error::Error;
 use crate::limits::Limits;
 
-pub use run::{Change, Event, Options, Row, Run, Series};
+pub use run::{Change, Event, Options, Pumping, Row, Run, Series};
 
 const FORMAT: &str = "EPANET";
 
@@ -80,8 +80,9 @@ const SECTIONS: [&str; 30] = [
     "END",
 ];
 
-/// The fields of the sections [`Inp::set`] can change, in column order after the id.
-const FIELDS: [(&str, &[&str]); 6] = [
+/// The fields of the sections [`Inp::set`] can change by id, in column order after it. Those of a
+/// pump after `to` stand behind their keyword.
+const FIELDS: [(&str, &[&str]); 10] = [
     ("JUNCTIONS", &["elevation", "demand", "pattern"]),
     ("RESERVOIRS", &["head", "pattern"]),
     (
@@ -98,9 +99,70 @@ const FIELDS: [(&str, &[&str]); 6] = [
         ],
     ),
     ("PIPES", &["from", "to", "length", "diameter", "roughness", "minor_loss", "status"]),
+    ("PUMPS", &["from", "to", "head", "power", "speed", "pattern"]),
     ("VALVES", &["from", "to", "diameter", "type", "setting", "minor_loss"]),
+    ("DEMANDS", &["demand", "pattern"]),
     ("STATUS", &["status"]),
+    ("EMITTERS", &["coefficient"]),
+    ("LEAKAGE", &["area", "expansion"]),
 ];
+
+/// Where a pump's keywords start.
+const KEYWORDS: usize = 3;
+
+/// The sections with a name and a value on each line.
+const NAMED: [(&str, &[&str]); 3] = [
+    (
+        "OPTIONS",
+        &[
+            "Units",
+            "Pressure",
+            "Headloss",
+            "Viscosity",
+            "Specific Gravity",
+            "Pattern",
+            "Demand Multiplier",
+            "Demand Model",
+            "Minimum Pressure",
+            "Required Pressure",
+            "Pressure Exponent",
+            "Emitter Exponent",
+            "Backflow Allowed",
+        ],
+    ),
+    (
+        "TIMES",
+        &[
+            "Duration",
+            "Hydraulic Timestep",
+            "Pattern Timestep",
+            "Pattern Start",
+            "Report Timestep",
+            "Report Start",
+            "Rule Timestep",
+            "Start Clocktime",
+        ],
+    ),
+    ("ENERGY", &["Global Efficiency", "Global Price", "Global Pattern", "Demand Charge"]),
+];
+
+/// Lines of the second section take the place of these fields of the first.
+const REPLACED: [(&str, &[&str], &str); 4] = [
+    ("JUNCTIONS", &["demand", "pattern"], "DEMANDS"),
+    ("PIPES", &["status"], "STATUS"),
+    ("PUMPS", &["speed"], "STATUS"),
+    ("VALVES", &["setting"], "STATUS"),
+];
+
+/// Where a value of the file is or would be.
+enum Spot {
+    /// These tokens of a line.
+    At(usize, std::ops::Range<usize>),
+    /// At the end of a line, after this text.
+    After(usize, &'static str),
+    /// On a new line of a section, between these two texts.
+    New(&'static str, String, &'static str),
+}
 
 /// Something a file holds that [`Inp::simulate`] does not calculate.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -138,8 +200,8 @@ pub struct Inp {
     lines: Vec<Line>,
     latin1: bool,
     limits: Limits,
-    /// The last line of every id by section, made when first asked for. [`Inp::set`] moves none.
-    ids: OnceLock<HashMap<(usize, String), usize>>,
+    /// The last line of every id by section and how many it has, made when first asked for.
+    ids: OnceLock<HashMap<(usize, String), (usize, usize)>>,
 }
 
 /// The same text, encoding and limits.
@@ -181,6 +243,33 @@ fn tokens(text: &str) -> Vec<(std::ops::Range<usize>, &str)> {
         out.push((whole, text.get(start..end).unwrap_or_default().trim_end()));
     }
     out
+}
+
+fn no(what: String) -> Error {
+    Error::Unsupported { what }
+}
+
+/// The name on a line of `[OPTIONS]`, `[TIMES]` or `[ENERGY]` as the reader takes it, and the number
+/// of its words.
+fn named(section: &str, row: &[&str]) -> (String, usize) {
+    let word = |i: usize| row.get(i).map(|w| w.to_ascii_uppercase()).unwrap_or_default();
+    let four = |i: usize| word(i).chars().take(4).collect::<String>();
+    match section {
+        "TIMES" => {
+            let second = word(1).starts_with(|c: char| c.is_ascii_alphabetic());
+            let start = if word(1).starts_with("START") { " START" } else { "" };
+            (format!("{}{start}", word(0)), 1 + usize::from(second))
+        }
+        // The lines of a pump are its own.
+        "ENERGY" if four(0) == "PUMP" => (format!("PUMP {}", row.get(1).unwrap_or(&"")), 2),
+        "ENERGY" => (format!("{} {}", four(0), four(1)), 2),
+        _ => {
+            let (name, _) = model::option(row);
+            let words = name.split(' ').count();
+            // `BACKFLOW ALLOWED` and `EMITTER BACKFLOW` say the same.
+            if name.contains("BACKFLOW") { ("BACKFLOW".into(), 2) } else { (name, words) }
+        }
+    }
 }
 
 /// The section a header names: any spelling that agrees in its first four letters.
@@ -263,12 +352,31 @@ impl Inp {
         )
     }
 
-    /// The position of a value: line and column (0 is the id).
-    fn find(&self, section: &str, id: &str, field: &str) -> Result<(usize, usize), Error> {
-        let no = |what: String| Error::Unsupported { what };
+    /// The last line of an id in a section and the number of its lines.
+    fn line_of(&self, section: &str, id: &str) -> Option<(usize, usize)> {
+        let ids = self.ids.get_or_init(|| {
+            let mut ids: HashMap<(usize, String), (usize, usize)> = HashMap::new();
+            for (i, line) in self.lines.iter().enumerate().filter(|(_, l)| !l.header) {
+                let known = line.section.filter(|s| FIELDS.iter().any(|f| SECTIONS.get(*s) == Some(&f.0)));
+                if let (Some(section), Some((_, id))) = (known, tokens(&line.text).first()) {
+                    let lines = ids.entry((section, (*id).to_owned())).or_default();
+                    *lines = (i, lines.1 + 1);
+                }
+            }
+            ids
+        });
+        let section = SECTIONS.iter().position(|s| *s == section)?;
+        ids.get(&(section, id.to_owned())).copied()
+    }
+
+    /// Where a value stands, or where it would.
+    fn find(&self, section: &str, id: &str, field: &str) -> Result<Spot, Error> {
         let name = section.to_ascii_uppercase();
-        let Some((name, fields)) = FIELDS.iter().find(|(s, _)| *s == name) else {
-            let known: Vec<&str> = FIELDS.iter().map(|f| f.0).collect();
+        if let Some(&(name, names)) = NAMED.iter().find(|(s, _)| *s == name) {
+            return self.find_named(name, names, id, field);
+        }
+        let Some(&(name, fields)) = FIELDS.iter().find(|(s, _)| *s == name) else {
+            let known: Vec<&str> = FIELDS.iter().map(|f| f.0).chain(NAMED.iter().map(|n| n.0)).collect();
             return Err(no(format!(
                 "section {section:?} for single values; use one of {}",
                 known.join(", ")
@@ -277,72 +385,213 @@ impl Inp {
         let Some(column) = fields.iter().position(|f| *f == field) else {
             return Err(no(format!("field {field:?} of {name}; use one of {}", fields.join(", "))));
         };
-        let ids = self.ids.get_or_init(|| {
-            let mut ids = HashMap::new();
-            for (i, line) in self.lines.iter().enumerate().filter(|(_, l)| !l.header) {
-                let known = line.section.filter(|s| FIELDS.iter().any(|f| SECTIONS.get(*s) == Some(&f.0)));
-                if let (Some(section), Some((_, id))) = (known, tokens(&line.text).first()) {
-                    // The last line of an id is the one that counts.
-                    ids.insert((section, (*id).to_owned()), i);
-                }
-            }
-            ids
-        });
-        let section = SECTIONS.iter().position(|s| s == name).unwrap_or_default();
-        match ids.get(&(section, id.to_owned())) {
-            Some(&line) => Ok((line, column + 1)),
-            None => Err(no(format!("{name} without a line for {id:?}"))),
+        let Some((line, lines)) = self.line_of(name, id) else {
+            // What these sections say of an element is often left out.
+            let (owners, before, after): (&[&str], _, _) = match (name, field) {
+                ("STATUS", _) => (&["PIPES", "PUMPS", "VALVES"], "", ""),
+                ("EMITTERS", _) => (&["JUNCTIONS"], "", ""),
+                ("LEAKAGE", "area") => (&["PIPES"], "", "  0"),
+                ("LEAKAGE", _) => (&["PIPES"], "0  ", ""),
+                _ => (&[], "", ""),
+            };
+            let quoted = if id.contains(char::is_whitespace) { format!("\"{id}\"") } else { id.to_owned() };
+            return if owners.iter().any(|s| self.line_of(s, id).is_some()) {
+                Ok(Spot::New(name, format!("{quoted}  {before}"), after))
+            } else if owners.is_empty() {
+                Err(no(format!("{name} without a line for {id:?}")))
+            } else {
+                Err(no(format!("{name} for {id:?}, which has no line in {}", owners.join(", "))))
+            };
+        };
+        if name == "DEMANDS" && lines > 1 {
+            return Err(no(format!("a single value for {id:?}, which has {lines} lines in DEMANDS")));
         }
+        let text = self.lines.get(line).map_or("", |l| &l.text);
+        let words = tokens(text);
+        if name == "PUMPS" && column + 1 >= KEYWORDS {
+            let keyword = |f: &str| {
+                let places = (KEYWORDS..words.len()).step_by(2);
+                places.rev().find(|&i| words.get(i).is_some_and(|w| w.1.eq_ignore_ascii_case(f)))
+            };
+            return Ok(match keyword(field) {
+                Some(i) if i + 1 < words.len() => Spot::At(line, i + 1..i + 2),
+                _ => Spot::After(
+                    line,
+                    match field {
+                        "head" => "HEAD ",
+                        "power" => "POWER ",
+                        "speed" => "SPEED ",
+                        _ => "PATTERN ",
+                    },
+                ),
+            });
+        }
+        Ok(match column + 1 {
+            c if c < words.len() => Spot::At(line, c..c + 1),
+            c if c == words.len() => Spot::After(line, ""),
+            _ => {
+                let what =
+                    format!("{field:?} on a line of {} values: set the fields before it first", words.len());
+                return Err(no(what));
+            }
+        })
+    }
+
+    /// The value of an option, time or global energy value.
+    fn find_named(&self, name: &str, names: &[&'static str], id: &str, field: &str) -> Result<Spot, Error> {
+        if field != "value" {
+            return Err(no(format!("field {field:?} of {name}; use \"value\"")));
+        }
+        let wanted: Vec<&str> = id.split_whitespace().chain(["0"]).collect();
+        let key = named(name, &wanted);
+        let Some(known) = names.iter().find(|n| {
+            let words: Vec<&str> = n.split_whitespace().chain(["0"]).collect();
+            named(name, &words) == key
+        }) else {
+            return Err(no(format!("{id:?} in {name}; use one of {}", names.join(", "))));
+        };
+        let section = names.as_ptr();
+        let section = NAMED.iter().find(|n| n.1.as_ptr() == section).map_or("", |n| n.0);
+        Ok(match self.rows(name).filter(|(_, row)| named(name, row) == key).last() {
+            Some((line, row)) if row.len() > key.1 => Spot::At(line - 1, key.1..row.len()),
+            Some((line, _)) => Spot::After(line - 1, ""),
+            None => Spot::New(section, format!("{known}  "), ""),
+        })
     }
 
     /// A value of the file as it is written, in the file's units: section, id and field, such
-    /// as `("PIPES", "12", "diameter")`. `None` where the line ends before the field.
+    /// as `("PIPES", "12", "diameter")`, or for options, times and energy the name and `value`, such
+    /// as `("TIMES", "Duration", "value")`. `None` where the file does not say it.
     ///
     /// # Errors
     ///
     /// [`Error::Unsupported`] names the sections, fields and ids there are.
     pub fn get(&self, section: &str, id: &str, field: &str) -> Result<Option<&str>, Error> {
-        let (line, column) = self.find(section, id, field)?;
-        Ok(self.lines.get(line).and_then(|l| tokens(&l.text).get(column).map(|t| t.1)))
+        let Spot::At(line, place) = self.find(section, id, field)? else { return Ok(None) };
+        let Some(line) = self.lines.get(line) else { return Ok(None) };
+        let words = tokens(&line.text);
+        Ok(match words.get(place).unwrap_or_default() {
+            [(_, word)] => Some(word),
+            [first, .., last] => line.text.get(first.0.start..last.0.end),
+            [] => None,
+        })
     }
 
-    /// Change a value, in the file's units. The rest of the line stays as it is. The value is
-    /// checked by the next [`simulate`](Inp::simulate).
+    /// Change a value, in the file's units. The rest of the file stays as it is; a value the file
+    /// does not say gets a line in its section. The value is checked by the next
+    /// [`simulate`](Inp::simulate).
+    ///
+    /// ```
+    /// # let mut inp = pipegrid::epanet::Inp::parse("[JUNCTIONS]\n town 10 5\n[RESERVOIRS]\n lake 60\n\
+    /// #     [PIPES]\n main lake town 1000 150 120\n[OPTIONS]\n Units LPS\n")?;
+    /// inp.set("PIPES", "main", "diameter", "200")?;
+    /// inp.set("TIMES", "Duration", "value", "24")?;
+    /// inp.set("STATUS", "main", "status", "Closed")?;
+    /// # assert!(inp.to_string().contains("[TIMES]\n Duration  24\n"));
+    /// # Ok::<(), pipegrid::Error>(())
+    /// ```
     ///
     /// # Errors
     ///
-    /// [`Error::Unsupported`] for a section, id or field that does not exist, a field whose
-    /// left neighbour is missing on the line, and a value that is empty or holds a quote, a
-    /// semicolon or a line break.
+    /// [`Error::Unsupported`] for a section, id or field that does not exist, a field whose left
+    /// neighbour is missing on the line or that another line of the file replaces, and a value that
+    /// is empty or holds a quote, a semicolon or a line break. The file is unchanged then.
     pub fn set(&mut self, section: &str, id: &str, field: &str, value: &str) -> Result<(), Error> {
-        let (line, column) = self.find(section, id, field)?;
+        let spot = self.find(section, id, field)?;
         if value.trim().is_empty() || value.contains(['"', ';']) || value.chars().any(char::is_control) {
-            return Err(Error::Unsupported { what: format!("the value {value:?} in an INP file") });
+            return Err(no(format!("the value {value:?} in an INP file")));
         }
-        let value =
-            if value.contains(char::is_whitespace) { format!("\"{value}\"") } else { value.to_owned() };
-        let Some(line) = self.lines.get_mut(line) else { return Ok(()) };
-        let found = tokens(&line.text);
-        let (range, new) = match (found.get(column), found.last()) {
-            (Some((range, _)), _) => {
+        self.has_effect(&section.to_ascii_uppercase(), id, field)?;
+        // An option or time may have two words.
+        let whole = NAMED.iter().any(|(s, _)| s.eq_ignore_ascii_case(section));
+        let value = match value.trim() {
+            v if !whole && value.contains(char::is_whitespace) => format!("\"{v}\""),
+            v => v.to_owned(),
+        };
+        self.latin1 &= value.chars().all(|c| u8::try_from(c).is_ok());
+        match spot {
+            Spot::At(line, place) => {
+                let Some(line) = self.lines.get_mut(line) else { return Ok(()) };
+                let words = tokens(&line.text);
+                let Some([first, .., last] | [first @ last]) = words.get(place) else { return Ok(()) };
+                let range = first.0.start..last.0.end;
                 // Columns to the right keep their place where the blanks allow it.
                 let (old, new) = (range.len(), value.chars().count());
                 let blanks =
                     line.text.get(range.end..).map_or(0, |r| r.len() - r.trim_start_matches(' ').len());
                 let take = new.saturating_sub(old).min(blanks.saturating_sub(1));
                 let pad = if blanks > 0 { old.saturating_sub(new) } else { 0 };
-                (range.start..range.end + take, format!("{value}{}", " ".repeat(pad)))
+                let text = format!("{value}{}", " ".repeat(pad));
+                line.text.replace_range(range.start..range.end + take, &text);
             }
-            (None, Some((last, _))) if found.len() == column => (last.end..last.end, format!("  {value}")),
-            _ => {
-                let what =
-                    format!("{field:?} on a line of {} values: set the fields before it first", found.len());
-                return Err(Error::Unsupported { what });
+            Spot::After(line, before) => {
+                let Some(line) = self.lines.get_mut(line) else { return Ok(()) };
+                let end = tokens(&line.text).last().map_or(0, |w| w.0.end);
+                line.text.insert_str(end, &format!("  {before}{value}"));
             }
-        };
-        line.text.replace_range(range, &new);
-        self.latin1 &= value.chars().all(|c| u8::try_from(c).is_ok());
+            Spot::New(section, before, after) => self.add(section, &format!("{before}{value}{after}")),
+        }
         Ok(())
+    }
+
+    /// An error where another line of the file takes the place of a field, so that a new value would
+    /// change nothing.
+    fn has_effect(&self, name: &str, id: &str, field: &str) -> Result<(), Error> {
+        let other = REPLACED.iter().find(|r| r.0 == name && r.1.contains(&field)).map(|r| r.2);
+        if let Some(other) = other.filter(|o| self.line_of(o, id).is_some()) {
+            return Err(no(format!(
+                "{field:?} of {id:?} in {name}: its line in {other} replaces it, set that"
+            )));
+        }
+        if name == "PUMPS" {
+            let has = |f: &str| matches!(self.find(name, id, f), Ok(Spot::At(..)));
+            let other = match field {
+                "head" => "power",
+                "power" => "head",
+                "speed" => "pattern",
+                _ => return Ok(()),
+            };
+            if has(other) {
+                return Err(no(format!("{field:?} of pump {id:?}, which has a {other} instead")));
+            }
+        }
+        Ok(())
+    }
+
+    /// Add a line to a section: after its last one, or in a new section before `[END]`.
+    fn add(&mut self, name: &str, text: &str) {
+        let windows = self.lines.first().is_some_and(|l| l.text.ends_with("\r\n"));
+        let end = if windows { "\r\n" } else { "\n" };
+        let section = SECTIONS.iter().position(|s| *s == name);
+        let of = |l: &Line| l.section == section && (l.header || !l.text.trim().is_empty());
+        let last = self.lines.iter().rposition(of);
+        let new = last.is_none();
+        let at = last.map_or_else(
+            || {
+                let end = |l: &Line| l.header && l.section == Some(SECTIONS.len() - 1);
+                self.lines.iter().position(end).unwrap_or(self.lines.len())
+            },
+            |i| i + 1,
+        );
+        if let Some(before) = at.checked_sub(1).and_then(|i| self.lines.get_mut(i)) {
+            if !before.text.ends_with('\n') {
+                before.text.push_str(end);
+            }
+        }
+        let line = |text: String, header: bool| Line { text, section, header };
+        let mut lines = vec![line(format!(" {text}{end}"), false)];
+        if new {
+            lines.insert(0, line(format!("[{name}]{end}"), true));
+        }
+        let added = lines.len();
+        self.lines.splice(at..at, lines);
+        if let Some(ids) = self.ids.get_mut() {
+            ids.values_mut().filter(|l| l.0 >= at).for_each(|l| l.0 += added);
+            let id = tokens(text).first().map(|t| t.1.to_owned());
+            if let (Some(section), Some(id)) = (section, id) {
+                ids.insert((section, id), (at + added - 1, 1));
+            }
+        }
     }
 
     /// What the file holds that [`Inp::simulate`] does not calculate, in file order. Titles,

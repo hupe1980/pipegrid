@@ -22,6 +22,8 @@
 //! Simpson, A.R. (2016), J. Water Resour. Plann. Manage. 142(2):04015047,
 //! doi:10.1061/(ASCE)WR.1943-5452.0000578).
 //!
+//! A step that left little of the residual is repeated with the same factors (`CONTRACTS`).
+//!
 //! Three details control floating-point error:
 //! - Branches without resistance (open valves without loss, zero-length pipes) have `F = 0`
 //!   and cannot enter `Eᵀ F⁻¹ E`; their junctions are contracted into one pressure (see
@@ -35,7 +37,7 @@
 //!   mass more finely than its pressure resolves.
 
 use crate::friction;
-use crate::linalg::Symmetric;
+use crate::linalg::{Cholesky, Symmetric};
 use crate::model::PumpCurve;
 
 /// A start whose flows miss the balance of every junction by less than this share of them counts as
@@ -452,31 +454,29 @@ pub(crate) struct Outcome {
     pub iterations: u32,
     /// Largest branch residual per iteration, Pa.
     pub residuals: Vec<f64>,
-    /// The matrix `Eᵀ F⁻¹ E` and the slopes `F` of the last iteration.
-    matrix: Vec<f64>,
+    /// The factors of the last matrix `Eᵀ F⁻¹ E`, none without unknowns, and its slopes `F`.
+    factor: Option<Cholesky>,
     slopes: Vec<f64>,
 }
 
-/// How the pressures answer to a loss added to one branch, whatever its flow: `dp/dc_b` at every
-/// junction for each of `branches`, by the linear system of the last iteration.
-pub(crate) fn responses(sys: &System, at: &Outcome, branches: &[usize]) -> Option<Vec<Vec<f64>>> {
-    let n = sys.unknown.iter().flatten().count();
-    let factor = sys.pattern.factor(&at.matrix).ok()?;
-    let answer = |&b: &usize| {
-        let mut x = vec![0.0; n];
-        let [from, to, _] = sys.slots.get(b).copied().unwrap_or([NONE; 3]);
-        let g = 1.0 / get(&at.slopes, b);
-        add(&mut x, from as usize, g);
-        add(&mut x, to as usize, -g);
-        factor.solve_vec(&mut x);
-        let unknown = |c: &usize| sys.unknown.get(*c).copied().flatten();
-        sys.cluster.iter().map(|c| unknown(c).map_or(0.0, |u| get(&x, u))).collect()
+/// How the pressures at `nodes` answer to a loss added to one branch, whatever its flow: `dp/dc_b`
+/// by rows, for each of `branches`, by the linear system of the last iteration.
+pub(crate) fn responses(sys: &System, at: &Outcome, nodes: &[usize], branches: &[usize]) -> Vec<Vec<f64>> {
+    let Some(factor) = &at.factor else { return vec![vec![0.0; branches.len()]; nodes.len()] };
+    let unknown = |j: &usize| {
+        let c = sys.cluster.get(*j).copied()?;
+        sys.unknown.get(c).copied().flatten()
     };
-    Some(if n == 0 {
-        vec![vec![0.0; sys.cluster.len()]; branches.len()]
-    } else {
-        branches.iter().map(answer).collect()
-    })
+    let nodes: Vec<[(u32, f64); 2]> =
+        nodes.iter().map(|j| [(unknown(j).map_or(NONE, |u| u as u32), 1.0), (NONE, 0.0)]).collect();
+    let pushes: Vec<[(u32, f64); 2]> = (branches.iter())
+        .map(|&b| {
+            let [from, to, _] = sys.slots.get(b).copied().unwrap_or([NONE; 3]);
+            let g = 1.0 / get(&at.slopes, b);
+            [(from, g), (to, -g)]
+        })
+        .collect();
+    sys.pattern.between(factor, &nodes, &pushes)
 }
 
 /// The answer of the flows to small changes, linearised at the last iteration of a solve.
@@ -484,13 +484,12 @@ pub(crate) struct Response<'a> {
     sys: &'a System,
     edges: &'a [Edge],
     slopes: &'a [f64],
-    factor: crate::linalg::Cholesky<'a>,
+    factor: Option<&'a Cholesky>,
 }
 
 impl<'a> Response<'a> {
-    pub(crate) fn new(sys: &'a System, edges: &'a [Edge], at: &'a Outcome) -> Option<Response<'a>> {
-        let factor = sys.pattern.factor(&at.matrix).ok()?;
-        Some(Response { sys, edges, slopes: &at.slopes, factor })
+    pub(crate) fn new(sys: &'a System, edges: &'a [Edge], at: &'a Outcome) -> Response<'a> {
+        Response { sys, edges, slopes: &at.slopes, factor: at.factor.as_ref() }
     }
 
     /// The change of every branch's flow when `pushes` (Pa) are added to the branches' pressure
@@ -523,8 +522,8 @@ impl<'a> Response<'a> {
             add(&mut x, slots[0] as usize, g);
             add(&mut x, slots[1] as usize, -g);
         }
-        if !x.is_empty() {
-            self.factor.solve_vec(&mut x);
+        if let Some(factor) = self.factor {
+            factor.solve_vec(&sys.pattern, &mut x);
         }
         let mut dq: Vec<f64> = (sys.slots.iter().enumerate())
             .map(|(b, slots)| {
@@ -544,6 +543,13 @@ pub(crate) enum Failure {
     /// The linear system could not be solved (or values became non-finite).
     Singular,
 }
+
+/// Newton's step is taken with the previous factors where it left less than this share of the
+/// residual: the next one contracts as well, and costs no factorisation (the chord method, Kelley,
+/// C.T. (1995), Iterative Methods for Linear and Nonlinear Equations, SIAM, ch. 5).
+const CONTRACTS: f64 = 0.05;
+/// A state whose residual is this share of the tolerance needs no further step to confirm it.
+const SETTLED: f64 = 1e-3;
 
 /// Solve for `q` (branch mass flows, in/out: the start point) and `p` (all junction
 /// pressures, out) with the pressures `fixed` and the injections `s` (per junction, kg/s,
@@ -612,73 +618,80 @@ pub(crate) fn solve(
         (edges.iter().enumerate()).filter(|(_, e)| e.bounds.is_some()).map(|(b, _)| b).collect();
     // Power laws whose flow is on its way to zero.
     let mut fades = vec![false; laws.powers.len()];
+    // The factors of the last matrix, and whether the slopes `f` they belong to serve once more.
+    let (mut factor, mut keep): (Option<Cholesky>, bool) = (None, false);
 
     for iteration in 1..=settings.max_iterations {
-        // Branch laws and the floor on F (minor-loss-only branches and flat pump curves at
-        // zero flow have dR/dq = 0).
         let branches = present.iter().zip(&k).zip(&ends).zip(&sys.ideal);
-        for ((r, f), (((law, k), (from, to)), ideal)) in r.iter_mut().zip(&mut f).zip(branches) {
+        for (r, (((law, k), (from, to)), ideal)) in r.iter_mut().zip(branches) {
             if !ideal {
                 let dp = get(&pc, *from as usize) - get(&pc, *to as usize);
                 *r = law.0 + k - dp;
-                *f = law.1;
             }
         }
-        // The steepness beyond a bound says nothing about the network.
-        let mut beyond =
-            bounded.iter().filter(|&&b| edges.get(b).is_some_and(|e| e.beyond(get(q, b)))).peekable();
-        let mut f_max: f64 = 0.0;
-        for (b, fb) in f.iter().enumerate() {
-            if beyond.next_if(|&&x| x == b).is_none() {
-                f_max = f_max.max(*fb);
+        if !keep {
+            // The slopes and their floor (minor-loss-only branches and flat pump curves at zero
+            // flow have dR/dq = 0).
+            for ((f, law), ideal) in f.iter_mut().zip(&present).zip(&sys.ideal) {
+                if !ideal {
+                    *f = law.1;
+                }
             }
-        }
-        // A power law has no slope at zero flow: towards it Newton's step leaves the share
-        // 1 − 1/n of the flow each time. The chord to zero, a slope as good for a descent, leaves
-        // none.
-        for (&(b, _), _) in laws.powers.iter().zip(&fades).filter(|(_, fades)| **fades) {
-            if let (Some(f), Some(law)) = (f.get_mut(b), present.get(b)) {
-                *f = law.0 / get(q, b);
+            // The steepness beyond a bound says nothing about the network.
+            let mut beyond =
+                bounded.iter().filter(|&&b| edges.get(b).is_some_and(|e| e.beyond(get(q, b)))).peekable();
+            let mut f_max: f64 = 0.0;
+            for (b, fb) in f.iter().enumerate() {
+                if beyond.next_if(|&&x| x == b).is_none() {
+                    f_max = f_max.max(*fb);
+                }
             }
-        }
-        let floor = (f_max * 1e-9).max(1e-12);
-        for (fb, flat) in f.iter_mut().zip(&flat) {
-            // The other laws have a slope at any flow, however much stiffer another branch is.
-            let least = if *flat { floor } else { 1e-12 };
-            // Also replaces NaN.
-            if fb.is_nan() || *fb < least {
-                *fb = least;
+            // A power law has no slope at zero flow: towards it Newton's step leaves the share
+            // 1 − 1/n of the flow each time. The chord to zero, a slope as good for a descent, leaves
+            // none.
+            for (&(b, _), _) in laws.powers.iter().zip(&fades).filter(|(_, fades)| **fades) {
+                if let (Some(f), Some(law)) = (f.get_mut(b), present.get(b)) {
+                    *f = law.0 / get(q, b);
+                }
+            }
+            let floor = (f_max * 1e-9).max(1e-12);
+            for (fb, flat) in f.iter_mut().zip(&flat) {
+                // The other laws have a slope at any flow, however much stiffer another branch is.
+                let least = if *flat { floor } else { 1e-12 };
+                // Also replaces NaN.
+                if fb.is_nan() || *fb < least {
+                    *fb = least;
+                }
             }
         }
 
         // Assemble Eᵀ F⁻¹ E and s − Eᵀq + Eᵀ F⁻¹ (R + k − ΔP) over the clusters, and solve
         // for the correction of the unknown pressures. The increment form keeps the right-hand
         // side small near the solution: no cancellation of large terms on stiff branches.
-        values.fill(0.0);
         rhs.fill(0.0);
         for (c, u) in sys.unknown.iter().enumerate() {
             if let Some(u) = u {
                 add(&mut rhs, *u, get(&sc, c));
             }
         }
-        for ((([from, to, between], qb), fb), res) in sys.slots.iter().zip(q.iter()).zip(&f).zip(&r) {
-            let g = 1.0 / fb;
-            if *from != NONE {
+        for ((([from, to, _], qb), fb), res) in sys.slots.iter().zip(q.iter()).zip(&f).zip(&r) {
+            let push = -qb + res / fb;
+            add(&mut rhs, *from as usize, push);
+            add(&mut rhs, *to as usize, -push);
+        }
+        if !keep && n_unknown > 0 {
+            values.fill(0.0);
+            for ([from, to, between], fb) in sys.slots.iter().zip(&f) {
+                let g = 1.0 / fb;
                 add(&mut values, *from as usize, g);
-                add(&mut rhs, *from as usize, -qb + g * res);
-            }
-            if *to != NONE {
                 add(&mut values, *to as usize, g);
-                add(&mut rhs, *to as usize, qb - g * res);
-            }
-            if *between != NONE {
                 add(&mut values, *between as usize, -g);
             }
+            diag.copy_from_slice(values.get(..n_unknown).unwrap_or_default());
+            factor = Some(sys.pattern.factor(&values).map_err(|_| Failure::Singular)?);
         }
-        diag.copy_from_slice(values.get(..n_unknown).unwrap_or_default());
-        if n_unknown > 0 {
-            let factor = sys.pattern.factor(&values).map_err(|_| Failure::Singular)?;
-            factor.solve_vec(&mut rhs);
+        if let Some(factor) = &factor {
+            factor.solve_vec(&sys.pattern, &mut rhs);
         }
         // Newton direction and its residual F·d = ΔP − R − k (Pa).
         let mut residual: f64 = 0.0;
@@ -732,18 +745,31 @@ pub(crate) fn solve(
             let left = get(q, *b) / (get(q, *b) - alpha * get(&d, *b));
             *fades = left > 0.3 && left < 0.6;
         }
-        let converged = balanced
-            && residual <= settings.tolerance
-            && imbalance(sys, edges, &sc, q, Some(&diag)) <= settings.tolerance;
+        // After the step the residual of every branch is what its law and its tangent, taken over the
+        // whole step, differ by.
+        let mut left = f64::INFINITY;
+        if !last {
+            let branches = full.iter().zip(&present).zip(f.iter().zip(&d)).zip(&sys.ideal);
+            let each = branches.filter(|(_, ideal)| !**ideal);
+            left = each
+                .map(|(((new, old), (f, d)), _)| (new.0 - old.0 - f * d).abs())
+                .fold(0.0, |a, v| if v > a || v.is_nan() { v } else { a });
+        }
+        keep = left <= CONTRACTS * residual;
+        let done = left <= SETTLED * settings.tolerance;
+        if done {
+            set(&mut residuals, iteration as usize - 1, left);
+        }
+        let converged = (done || last) && imbalance(sys, edges, &sc, q, Some(&diag)) <= settings.tolerance;
         if converged || iteration == settings.max_iterations {
             finish(sys, edges, s, q, p, &pc, &off);
             if converged {
-                return Ok(Outcome { iterations: iteration, residuals, matrix: values, slopes: f });
+                return Ok(Outcome { iterations: iteration, residuals, factor, slopes: f });
             }
             return Err(Failure::NotConverged { iterations: iteration, residual, worst });
         }
         balanced = true;
-        if alpha < 1.0 || last {
+        if last {
             laws.eval(&mut present, |b| get(q, b));
         } else {
             core::mem::swap(&mut present, &mut full);
@@ -788,7 +814,7 @@ fn tree_flows(sys: &System, edges: &[Edge], s: &[f64], q: &mut [f64]) {
 }
 
 /// The step length along the Newton direction: the root of `dphi`, the content's derivative along
-/// it, which is `g0` at no step and `g1` at the full one.
+/// it, which is `g0` at no step and `g1` at the full one. `dphi` is asked last at the length returned.
 fn line_search((g0, g1): (f64, f64), mut dphi: impl FnMut(f64) -> f64) -> f64 {
     if g0.is_nan() || g0 >= 0.0 || g1 <= 0.0 || !g1.is_finite() {
         return 1.0;
@@ -818,7 +844,9 @@ fn line_search((g0, g1): (f64, f64), mut dphi: impl FnMut(f64) -> f64) -> f64 {
             side = 1;
         }
     }
-    f64::midpoint(a, b)
+    let c = f64::midpoint(a, b);
+    dphi(c);
+    c
 }
 
 /// The largest pressure correction the remaining mass imbalance of an unknown cluster calls

@@ -1,6 +1,6 @@
 //! The network an INP file describes, in SI units.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 
 use super::rules::{self, Rule};
@@ -195,6 +195,44 @@ pub(super) struct Emitter {
     pub c: f64,
 }
 
+/// What leaves a pipe through its leaks: `fixed·√h + expanding·h^1.5` in m³/s at a head of `h` m,
+/// in equal parts at `nodes`.
+#[derive(Debug)]
+pub(super) struct Leak {
+    pub link: usize,
+    pub nodes: Vec<usize>,
+    pub fixed: f64,
+    pub expanding: f64,
+}
+
+/// What a pump's energy depends on beside its flow and lift.
+#[derive(Clone, Debug)]
+pub(super) struct Drive {
+    pub link: usize,
+    /// Efficiency in percent over the flow in m³/s at full speed; one point where it is constant.
+    pub efficiency: Vec<(f64, f64)>,
+    /// Per kWh, and the pattern it follows.
+    pub price: f64,
+    pub pattern: Option<usize>,
+}
+
+impl Drive {
+    /// The share of the electrical power that reaches the water. Between its points the curve is
+    /// straight, beyond them flat. At another speed it is read at the flow of full speed and
+    /// corrected by `η = 100 − (100 − η₀)·(1/speed)^0.1` (Sârbu, I. & Borza, I. (1998), Energetic
+    /// optimization of water pumping in distribution systems, Periodica Polytechnica Mech. Eng.
+    /// 42(2):141–152).
+    pub fn efficiency(&self, flow: f64, speed: f64) -> f64 {
+        let points = &self.efficiency;
+        let (Some(first), Some(last)) = (points.first(), points.last()) else { return f64::NAN };
+        if points.len() == 1 {
+            return (first.1 / 100.0).clamp(0.01, 1.0);
+        }
+        let percent = line(points, (flow / speed).clamp(first.0, last.0), |p| p);
+        ((100.0 - (100.0 - percent) * pow(speed, -0.1)) / 100.0).clamp(0.01, 1.0)
+    }
+}
+
 /// SI units per unit of the file; pressures in m.
 pub(super) struct Units {
     pub flow: f64,
@@ -226,6 +264,11 @@ pub(super) struct Model {
     /// The exponent of every emitter, and whether water may enter through them.
     pub emitter_exponent: f64,
     pub backflow: bool,
+    pub leaks: Vec<Leak>,
+    /// One for every pump, in their order.
+    pub drives: Vec<Drive>,
+    /// The cost of every kW of the highest power all pumps draw together.
+    pub demand_charge: f64,
     pub times: Times,
     pub headloss: Headloss,
     /// Kinematic viscosity, m²/s.
@@ -415,7 +458,7 @@ const HARMLESS: [&str; 14] = [
 ];
 
 /// The value of an option, by the first word or words of its line.
-fn option<'a>(row: &[&'a str]) -> (String, Option<&'a str>) {
+pub(super) fn option<'a>(row: &[&'a str]) -> (String, Option<&'a str>) {
     let first = row.first().map(|w| w.to_ascii_uppercase()).unwrap_or_default();
     let two = ["DEMAND", "SPECIFIC", "EMITTER", "MINIMUM", "REQUIRED", "PRESSURE"].contains(&first.as_str());
     match (two, row.get(1), row.get(2)) {
@@ -438,7 +481,6 @@ pub(super) fn remarks(inp: &Inp) -> Vec<Remark> {
         ("SOURCES", "sources of a substance"),
         ("REACTIONS", "reactions of a substance"),
         ("MIXING", "mixing inside tanks"),
-        ("ENERGY", "pumping energy and cost"),
         ("REPORT", "the layout of EPANET's report"),
         ("END", "text after the end of the network"),
     ] {
@@ -454,6 +496,9 @@ pub(super) fn remarks(inp: &Inp) -> Vec<Remark> {
         ("PIPES", 8),
         ("VALVES", 8),
         ("DEMANDS", 3),
+        ("EMITTERS", 2),
+        ("LEAKAGE", 3),
+        ("ENERGY", 3),
         ("STATUS", 2),
         ("CONTROLS", 8),
         ("OPTIONS", 3),
@@ -462,6 +507,7 @@ pub(super) fn remarks(inp: &Inp) -> Vec<Remark> {
             let columns = match (section, row.get(3), option(&row).0.as_str()) {
                 // LINK id status AT TIME t, or CLOCKTIME t AM.
                 ("CONTROLS", Some(at), _) if at.eq_ignore_ascii_case("AT") => 7,
+                ("ENERGY", ..) if row.first().is_some_and(|w| w.eq_ignore_ascii_case("PUMP")) => 4,
                 ("RESERVOIRS", ..) if is_tank(section, &row) => 9,
                 ("OPTIONS", _, "QUALITY" | "MAP" | "HYDRAULICS" | "UNBALANCED") => usize::MAX,
                 ("OPTIONS", _, name) if !name.contains(' ') => 2,
@@ -483,8 +529,23 @@ pub(super) fn remarks(inp: &Inp) -> Vec<Remark> {
     if let Some((line, _)) = inp.rows("ROUGHNESS").next() {
         note("ROUGHNESS", line, "roughness values of EPANET 1".into(), true);
     }
-    for (line, row) in inp.rows("LEAKAGE").filter(|(_, r)| r.iter().skip(1).any(|v| nonzero(Some(v)))) {
-        note("LEAKAGE", line, format!("leakage from pipe {}", row.first().unwrap_or(&"")), true);
+    let mut leaks =
+        inp.rows("LEAKAGE").filter(|(_, r)| r.iter().skip(1).any(|v| nonzero(Some(v)))).peekable();
+    if leaks.peek().is_some() {
+        let tanks: HashSet<&str> = ["TANKS", "RESERVOIRS"]
+            .iter()
+            .flat_map(|s| inp.rows(s))
+            .filter_map(|(_, r)| r.first().copied())
+            .collect();
+        let between: HashSet<&str> = (inp.rows("PIPES"))
+            .filter(|(_, r)| matches!(r[..], [_, a, b, ..] if tanks.contains(a) && tanks.contains(b)))
+            .filter_map(|(_, r)| r.first().copied())
+            .collect();
+        for (line, row) in leaks {
+            if let Some(id) = row.first().filter(|id| between.contains(*id)) {
+                note("LEAKAGE", line, format!("leakage from pipe {id} between two tanks"), false);
+            }
+        }
     }
     for (line, row) in inp.rows("OPTIONS") {
         let (name, value) = option(&row);
@@ -494,7 +555,7 @@ pub(super) fn remarks(inp: &Inp) -> Vec<Remark> {
             "HYDRAULICS" if value == "SAVE" => {
                 note("OPTIONS", line, format!("{what}: a binary results file"), false);
             }
-            // Read below, or without effect where there is no leakage.
+            // Read below.
             "DEMAND MODEL" | "UNITS" | "HEADLOSS" | "VISCOSITY" | "SPECIFIC GRAVITY" | "PATTERN"
             | "DEMAND MULTIPLIER" | "PRESSURE" | "EMITTER EXPONENT" | "EMITTER BACKFLOW" | "BACKFLOW"
             | "MINIMUM PRESSURE" | "REQUIRED PRESSURE" | "PRESSURE EXPONENT" => {}
@@ -580,11 +641,23 @@ pub(super) fn read(inp: &Inp) -> Result<Model, Error> {
             what: format!("pressures and flows depend on {}{more}", shown.join("; ")),
         });
     }
-    let count =
-        ["JUNCTIONS", "RESERVOIRS", "TANKS", "PIPES", "PUMPS", "VALVES", "DEMANDS", "CONTROLS", "RULES"]
-            .iter()
-            .map(|s| inp.rows(s).count())
-            .sum();
+    let count = [
+        "JUNCTIONS",
+        "RESERVOIRS",
+        "TANKS",
+        "PIPES",
+        "PUMPS",
+        "VALVES",
+        "DEMANDS",
+        "EMITTERS",
+        "LEAKAGE",
+        "ENERGY",
+        "CONTROLS",
+        "RULES",
+    ]
+    .iter()
+    .map(|s| inp.rows(s).count())
+    .sum();
     inp.limits.check_elements(count)?;
 
     let whole = ElementRef::network();
@@ -1080,6 +1153,9 @@ pub(super) fn read(inp: &Inp) -> Result<Model, Error> {
         }
     }
 
+    let leaks = leaks(&mut r, &nodes, &links, length);
+    let (drives, demand_charge) = drives(&mut r, &links, flow);
+
     let sets = |i: usize| {
         let set = |(link, action): (usize, Action)| link == i && matches!(action, Action::Set(_));
         controls.iter().any(|c: &Control| set((c.link, c.action)))
@@ -1103,12 +1179,126 @@ pub(super) fn read(inp: &Inp) -> Result<Model, Error> {
         emitters,
         emitter_exponent,
         backflow,
+        leaks,
+        drives,
+        demand_charge,
         times,
         headloss,
         viscosity,
         weight,
         multiplier,
     })
+}
+
+/// Leaks of pipes as fixed and variable areas (FAVAD; van Zyl, J.E., Lambert, A.O. & Collins, R.
+/// (2017), Realistic modeling of leakage and intrusion flows through leak openings in pipes,
+/// J. Hydraul. Eng. 143(9), doi:10.1061/(ASCE)HY.1943-7900.0001346): an area that grows
+/// with the head, `A + m·h`, lets out `q = C·√(2g)·(A·√h + m·h^1.5)`. The format has `C = 0.6`, `A` in
+/// mm² per 100 ft or m of pipe and `m` in mm² more per ft or m of head.
+fn leaks(r: &mut Reader, nodes: &[Node], links: &[Link], length: f64) -> Vec<Leak> {
+    const DISCHARGE: f64 = 0.6;
+    let whole = ElementRef::network();
+    let mut leaks: BTreeMap<usize, Leak> = BTreeMap::new();
+    // The last line of a pipe counts.
+    for row in r.inp.rows("LEAKAGE") {
+        let Some(id) = row.1.first() else { continue };
+        let i = r.known(Which::Link, &whole, "leakage", row.0, id);
+        let (area, expansion) =
+            (r.number(&whole, "leakage", &row, 1, None), r.number(&whole, "leakage", &row, 2, None));
+        r.must(area >= 0.0 && expansion >= 0.0, &whole, "leakage", row.0, "must not be negative");
+        let Some(link) = links.get(i) else { continue };
+        let Device::Pipe { length: l, .. } = link.device else {
+            r.push(&whole, "leakage", row.0, &format!("names {id:?}, which is no pipe"), "name a pipe");
+            continue;
+        };
+        let c = DISCHARGE * (2.0 * G).sqrt() * 1e-6 * l / length / 100.0;
+        let junction = |j: &usize| nodes.get(*j).is_some_and(|n| n.kind == Kind::Junction);
+        let leak = Leak {
+            link: i,
+            nodes: [link.from, link.to].into_iter().filter(junction).collect(),
+            fixed: c * area,
+            expanding: c * expansion / length,
+        };
+        leaks.insert(i, leak);
+    }
+    leaks.into_values().collect()
+}
+
+/// Efficiency, price and price pattern of every pump and the charge for the highest power (EPANET
+/// manual, Appendix C, `[ENERGY]`). What a pump does not say, or says as 0, the global values do.
+fn drives<'a>(r: &mut Reader<'a>, links: &[Link], flow: f64) -> (Vec<Drive>, f64) {
+    let whole = ElementRef::network();
+    let pumps = links.iter().enumerate().filter(|(_, l)| l.kind == Kind::Pump);
+    let mut drives: Vec<Drive> =
+        pumps.map(|(link, _)| Drive { link, efficiency: Vec::new(), price: 0.0, pattern: None }).collect();
+    let mut global = Drive { link: 0, efficiency: vec![(0.0, 75.0)], price: 0.0, pattern: None };
+    let mut charge = 0.0;
+    for row in r.inp.rows("ENERGY") {
+        let line = row.0;
+        let start = |i: usize| {
+            row.1.get(i).map_or(String::new(), |w| w.chars().take(4).collect::<String>().to_ascii_uppercase())
+        };
+        let (pump, at) = match start(0).as_str() {
+            "GLOB" => (None, 1),
+            "PUMP" => {
+                let i = r.known(Which::Link, &whole, "energy", line, row.1.get(1).unwrap_or(&""));
+                let pump = drives.iter().position(|d| d.link == i);
+                r.must(pump.is_some(), &whole, "energy", line, "names a link that is no pump");
+                (Some(pump.unwrap_or(0)), 2)
+            }
+            "DEMA" => {
+                charge = r.number(&whole, "energy", &row, 2, None);
+                r.must(charge >= 0.0, &whole, "energy", line, "must not be negative");
+                continue;
+            }
+            _ => (None, usize::MAX - 1),
+        };
+        let word = start(at);
+        // Read the value first: what it is given to borrows the pumps.
+        let number = |r: &mut Reader<'a>| r.number(&whole, "energy", &row, at + 1, None);
+        let value = row.1.get(at + 1).copied().unwrap_or_default();
+        match (word.as_str(), pump) {
+            ("PRIC", _) => {
+                let price = number(r);
+                r.must(price >= 0.0, &whole, "energy", line, "must not be negative");
+                if let Some(d) = pump.map_or(Some(&mut global), |k| drives.get_mut(k)) {
+                    d.price = price;
+                }
+            }
+            ("PATT", _) => {
+                let pattern = r.pattern(&whole, line, Some(&value));
+                if let Some(d) = pump.map_or(Some(&mut global), |k| drives.get_mut(k)) {
+                    d.pattern = pattern;
+                }
+            }
+            ("EFFI", None) => {
+                let percent = number(r);
+                r.must(percent > 0.0, &whole, "energy", line, "must be a positive number");
+                global.efficiency = vec![(0.0, percent)];
+            }
+            ("EFFI", Some(k)) => {
+                let points: Vec<(f64, f64)> =
+                    r.curve(&whole, line, value).iter().map(|p| (p.0 * flow, p.1)).collect();
+                let rises = points.windows(2).all(|w| matches!(w, [a, b] if a.0 < b.0));
+                r.must(rises, &whole, "energy", line, "names a curve whose flow does not rise");
+                if let Some(d) = drives.get_mut(k) {
+                    d.efficiency = points;
+                }
+            }
+            _ => {
+                let fix = "write GLOBAL or PUMP id, then PRICE, PATTERN or EFFICIENCY, or DEMAND CHARGE";
+                r.push(&whole, "energy", line, &format!("is {:?}", row.1.join(" ")), fix);
+            }
+        }
+    }
+    for d in &mut drives {
+        if d.efficiency.is_empty() {
+            d.efficiency.clone_from(&global.efficiency);
+        }
+        d.price = if d.price == 0.0 { global.price } else { d.price };
+        d.pattern = d.pattern.or(global.pattern);
+    }
+    (drives, charge)
 }
 
 /// A valve that holds a pressure needs a node of its own to hold it at, as in EPANET (manual, §3.1,

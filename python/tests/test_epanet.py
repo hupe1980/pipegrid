@@ -57,6 +57,23 @@ def test_demand_falls_with_the_pressure() -> None:
     assert "missing_l_per_s" not in epanet.load(DATA / "Net1.inp").simulate().nodes
 
 
+def test_leaks_and_pumping() -> None:
+    day = epanet.load(DATA / "leaks.inp").simulate()
+    leaks = day.nodes["leakage_l_per_s"].sum(axis=1)
+    np.testing.assert_allclose(leaks, day.links["leakage_l_per_s"].sum(axis=1))
+    assert 0 < day.leaked_m3 < day.drawn_m3
+    assert day.pumps == [] and day.cost == 0 and "power_kw" not in day.links
+
+    day = epanet.load(DATA / "energy.inp").simulate()
+    reference = json.loads((DATA / "energy.json").read_text(encoding="utf-8"))["pumps"]
+    for pump in day.pumps:
+        got = (pump.running_h, pump.energy_kwh, pump.peak_kw, pump.cost)
+        assert got == pytest.approx(reference[pump.id], rel=1e-3)
+    assert day.energy_kwh == pytest.approx(sum(p.energy_kwh for p in day.pumps))
+    assert day.cost == pytest.approx(sum(p.cost for p in day.pumps) + day.demand_charge)
+    assert day.peak_kw == pytest.approx(day.links["power_kw"].sum(axis=1).max(), rel=0.01)
+
+
 def test_change_and_save(tmp_path: Path) -> None:
     inp = epanet.load(DATA / "Net1.inp")
     before = (DATA / "Net1.inp").read_bytes()
@@ -77,8 +94,8 @@ def test_change_and_save(tmp_path: Path) -> None:
 
 def test_errors() -> None:
     text = (DATA / "Net1.inp").read_text(encoding="utf-8")
-    with pytest.raises(pipegrid.UnsupportedError, match="leakage from pipe 10"):
-        epanet.loads(text.replace("[END]", "[LEAKAGE]\n 10 1 0\n[END]")).simulate()
+    with pytest.raises(pipegrid.UnsupportedError, match="an option pipegrid does not know"):
+        epanet.loads(text.replace("[OPTIONS]", "[OPTIONS]\n Gravity 3")).simulate()
     with pytest.raises(pipegrid.ParseError):
         epanet.loads("{}")
     with pytest.raises(pipegrid.LimitError):

@@ -56,6 +56,8 @@ one sparse symmetric positive definite system per iteration.
 - **Exact line search.** The solution minimises the network's convex content (Collins et al.
   1978). Along each Newton direction the step is the root of the content's derivative, so
   every step descends and no damping factor has to be chosen (after Elhay et al. 2016).
+- **Reused factorisation.** Where a step with the last matrix leaves at most 5 % of the residual, it is
+  taken instead of a new factorisation (the chord method, Kelley 1995). The end criterion is the same.
 - **Ideal connections.** Open valves without loss and zero-length pipes have no resistance;
   their junctions are merged into one pressure unknown instead of entering the matrix with an
   infinite or arbitrary conductance. Two fixed pressures joined this way are reported as
@@ -231,6 +233,12 @@ pressures and one constant density.
   link with the law of Wagner et al. (1988), `q = d·((p − p_min)/(p_req − p_min))^e`, between the
   bounds 0 and `d`. The flows still minimise a convex content (Piller et al. 2020), so one answer
   exists, and no state of a valve is guessed.
+- **Leakage.** A leak area that grows with the head, `A + m·h`, lets out
+  `q = 0.6·√(2g)·(A·√h + m·h^1.5)` (Cassa et al. 2010; van Zyl et al. 2017). Each end of a pipe gives
+  half of it at its own head, a junction beside a tank or reservoir all of it, as two emitters that
+  let nothing in.
+- **Energy.** A pump takes `ρ·g·Q·h/η`. Its efficiency curve is read at the flow of full speed and
+  corrected for the speed `s` by `η = 1 − (1 − η₀)·s^−0.1` (Sârbu & Borza 1998).
 - **Valves that hold a pressure.** A PRV set to the pressure `s` adds the loss
   `ℓ = max(0, p_in − R(q) − s)` to its own loss `R` and passes water one way. This one equation
   covers the open (`ℓ = 0`), the throttling and the closed valve. For given `ℓ` the network is the
@@ -264,6 +272,9 @@ pressures and one constant density.
   in an autocorrelated time series. Supplement to J. R. Stat. Soc. 8(2):184–197.
 - Benonysson, A. (1991). Dynamic Modelling and Operational Optimization of District Heating
   Systems. PhD thesis, Technical University of Denmark.
+- Cassa, A.M., van Zyl, J.E. & Laubscher, R.F. (2010). A numerical investigation into the effect of
+  pressure on holes and cracks in water supply pipes. Urban Water J. 7(2):109–120.
+  [doi:10.1080/15730620903447613](https://doi.org/10.1080/15730620903447613)
 - Chow, S.N., Mallet-Paret, J. & Yorke, J.A. (1978). Finding zeroes of maps: homotopy methods that
   are constructive with probability one. Math. Comp. 32:887–899.
   doi:10.1090/S0025-5718-1978-0492046-9
@@ -304,6 +315,7 @@ pressures and one constant density.
 - ISO 2533:1975. Standard Atmosphere. International Organization for Standardization.
 - Jossi, J.A., Stiel, L.I. & Thodos, G. (1962). The viscosity of pure substances in the dense
   gaseous and liquid phases. AIChE Journal 8(1):59–63. doi:10.1002/aic.690080116
+- Kelley, C.T. (1995). Iterative Methods for Linear and Nonlinear Equations. SIAM. Ch. 5.
 - Knoll, D.A. & Keyes, D.E. (2004). Jacobian-free Newton–Krylov methods: a survey of approaches and
   applications. J. Comput. Phys. 193(2):357–397. doi:10.1016/j.jcp.2003.08.010
 - Kreyszig, E. (1978). Introductory Functional Analysis with Applications. Wiley. §5.1,
@@ -339,6 +351,8 @@ pressures and one constant density.
   Manual. EPA/600/R-20/133. Ch. 3 and 12.
 - Saad, Y. & Schultz, M.H. (1986). GMRES: a generalized minimal residual algorithm for solving
   nonsymmetric linear systems. SIAM J. Sci. Stat. Comput. 7(3):856–869. doi:10.1137/0907058
+- Sârbu, I. & Borza, I. (1998). Energetic optimization of water pumping in distribution systems.
+  Periodica Polytechnica Mech. Eng. 42(2):141–152.
 - Schiller, L. (1922). Untersuchungen über laminare und turbulente Strömung.
   Forschungsarbeiten auf dem Gebiete des Ingenieurwesens 248. VDI-Verlag.
 - Shapiro, A.H. (1953). The Dynamics and Thermodynamics of Compressible Fluid Flow, vol. 1.
@@ -351,6 +365,9 @@ pressures and one constant density.
 - van der Heijde, B., Fuchs, M., Ribas Tugores, C., et al. (2017). Dynamic equation-based
   thermo-hydraulic pipe model for district heating and cooling systems. Energy Conversion and
   Management 151:158–169. doi:10.1016/j.enconman.2017.08.072
+- van Zyl, J.E., Lambert, A.O. & Collins, R. (2017). Realistic modeling of leakage and intrusion flows
+  through leak openings in pipes. J. Hydraul. Eng. 143(9).
+  [doi:10.1061/(ASCE)HY.1943-7900.0001346](https://doi.org/10.1061/(ASCE)HY.1943-7900.0001346)
 - Wegstein, J.H. (1958). Accelerating convergence of iterative processes. Comm. ACM
   1(6):9–13. doi:10.1145/368861.368871
 - Wilke, C.R. (1950). A viscosity equation for gas mixtures. J. Chem. Phys. 18(4):517–519.

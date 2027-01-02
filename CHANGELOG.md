@@ -1,5 +1,28 @@
 # Changelog
 
+## 0.13.0 (2027-01-02)
+
+### Breaking changes
+
+- EPANET files: a file with `[LEAKAGE]` is simulated, no longer refused, and `[ENERGY]` is no longer a
+  remark. Wrong lines in either section are errors. Both count towards the element limit.
+- EPANET files: `set` is an error where another line of the file replaces the value, such as the demand
+  of a junction that has lines in `[DEMANDS]`.
+- Rust: `epanet::Run` has new fields: `leaked_m3`, `pumps`, `peak_kw` and `demand_charge`.
+
+### Added
+
+- EPANET files: leakage from pipes, as `leakage_l_per_s` of nodes and links and `leaked_m3`.
+- EPANET files: hours, water, kWh, efficiency, highest power and cost of every pump, `power_kw` over time,
+  `energy_kwh`, `cost` and the demand charge.
+- EPANET files: `get` and `set` also work on pumps, demands, emitters, leakage, options, times and energy
+  values. A value the file does not say gets its own line.
+
+### Changed
+
+- Water networks with many pressure-reducing valves solve up to twice as fast, others up to a fifth
+  faster. Results differ from 0.12.0 by less than the tolerance.
+
 ## 0.12.0 (2027-01-01)
 
 ### Breaking changes

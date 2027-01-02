@@ -33,7 +33,7 @@ from . import _count, _native, _no_column, _read
 if TYPE_CHECKING:
     import pandas
 
-__all__ = ["Event", "Inp", "Remark", "Run", "Series", "load", "loads"]
+__all__ = ["Event", "Inp", "Pumping", "Remark", "Run", "Series", "load", "loads"]
 
 
 class Remark(NamedTuple):
@@ -57,6 +57,21 @@ class Event(NamedTuple):
     """``opened``, ``closed``, ``set to …`` (speed; of a valve the pressure in bar, the flow in
     L/s, the loss coefficient or the opening in percent), ``full``, ``empty`` or
     ``below vacuum``."""
+
+
+class Pumping(NamedTuple):
+    """What a pump did over a run."""
+
+    id: str
+    running_h: float
+    volume_m3: float
+    energy_kwh: float
+    """Electricity it took."""
+    efficiency: float
+    """The share of that energy that reached the water; NaN if it never ran."""
+    peak_kw: float
+    cost: float
+    """The price of its energy, in the currency of the file."""
 
 
 class Series(Mapping[str, "npt.NDArray[np.float64]"]):
@@ -105,8 +120,9 @@ class Run:
     """The results of :meth:`Inp.simulate`.
 
     ``nodes`` has ``head_m``, ``p_bar`` and ``demand_l_per_s``, for a tank or reservoir the flow
-    into it; with pressure-driven demand also ``missing_l_per_s``. ``links`` has
-    ``flow_l_per_s``, ``velocity_m_per_s``, ``headloss_m`` and ``open``.
+    into it; with pressure-driven demand also ``missing_l_per_s``, with leaks ``leakage_l_per_s``,
+    a part of the demand. ``links`` has ``flow_l_per_s``, ``velocity_m_per_s``, ``headloss_m``
+    and ``open``; with pumps also ``power_kw``, with leaks ``leakage_l_per_s``.
     """
 
     def __init__(
@@ -116,7 +132,7 @@ class Run:
         max_iterations: int | None,
         allow_below_vacuum: bool,
     ) -> None:
-        nodes, links, events, volumes, steps = native.simulate(
+        nodes, links, events, pumps, totals, steps = native.simulate(
             pressure_tolerance_pa, _count(max_iterations, "max_iterations"), allow_below_vacuum
         )
         self.nodes = Series(nodes)
@@ -124,8 +140,31 @@ class Run:
         self.events: list[Event] = [Event(*e) for e in events]
         """What controls, rules and tank levels did, also between report times, and the junctions
         below vacuum."""
-        self.supplied_m3, self.drawn_m3, self.stored_m3, self.spilled_m3, self.missing_m3 = volumes
-        """The last is the demand not met, with pressure-driven demand."""
+        self.pumps: list[Pumping] = [Pumping(*p) for p in pumps]
+        """Hours, water, energy and cost of each pump."""
+        total = dict(totals)
+        self.supplied_m3: float = total["supplied_m3"]
+        """Water from reservoirs, less what flowed back into them."""
+        self.drawn_m3: float = total["drawn_m3"]
+        """Water drawn at the junctions and leaked."""
+        self.leaked_m3: float = total["leaked_m3"]
+        """The part of it that leaked from pipes."""
+        self.stored_m3: float = total["stored_m3"]
+        """Water the tanks hold more at the end than at the start."""
+        self.spilled_m3: float = total["spilled_m3"]
+        """Water spilled by tanks that may overflow."""
+        self.missing_m3: float = total["missing_m3"]
+        """Demand not met, with pressure-driven demand."""
+        self.residual_m3: float = total["residual_m3"]
+        """What the volumes leave unexplained: supplied less drawn, stored and spilled."""
+        self.energy_kwh: float = total["energy_kwh"]
+        """Electricity all pumps took."""
+        self.peak_kw: float = total["peak_kw"]
+        """The highest electrical power of all pumps together."""
+        self.demand_charge: float = total["demand_charge"]
+        """The file's charge for that power."""
+        self.cost: float = total["cost"]
+        """What pumping cost: the energy of every pump and the demand charge."""
         self.steps: int = steps
         """The number of instants solved."""
 
@@ -133,11 +172,6 @@ class Run:
     def times_s(self) -> npt.NDArray[np.int64]:
         """The report times in seconds from the start."""
         return self.nodes.times_s
-
-    @property
-    def residual_m3(self) -> float:
-        """What the volumes leave unexplained: supplied less drawn, stored and spilled."""
-        return self.supplied_m3 - self.drawn_m3 - self.stored_m3 - self.spilled_m3
 
     def __repr__(self) -> str:
         return (
@@ -160,12 +194,17 @@ class Inp:
     def get(self, section: str, id: str, field: str) -> str | None:
         """A value as it is written, in the file's units: ``inp.get("PIPES", "12", "diameter")``.
 
-        ``None`` where the line ends before the field.
+        Options, times and energy go by their name: ``inp.get("TIMES", "Duration", "value")``.
+        ``None`` where the file does not say it.
         """
         return self._native.value(section, id, field)
 
     def set(self, section: str, id: str, field: str, value: Any) -> None:
-        """Change a value, in the file's units. The rest of the file stays as it is."""
+        """Change a value, in the file's units. The rest of the file stays as it is.
+
+        A value the file does not say gets a line in its section:
+        ``inp.set("STATUS", "main", "status", "Closed")``.
+        """
         if value is None:
             raise TypeError("a value is a number or text, not None")
         # NumPy scalars are written as plain numbers.

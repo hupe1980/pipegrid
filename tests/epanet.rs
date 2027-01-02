@@ -91,6 +91,29 @@ fn pressure_reducing_valves() {
     assert!(flow == 0.0 && loss.abs() > 0.1 && open == 0.0, "{flow} {loss} {open}");
 }
 
+/// EPANET rounds 1 psi to 1/0.4333 ft of water, 0.05 % more than it is: a valve set to 55 psi holds
+/// 20 mm more there. With that taken out, the answers agree as in metres.
+#[test]
+fn reducing_valves_set_in_psi() {
+    check("prv_us", 24, 0.025, 0.05);
+    let exact = 6_894.757_293_168 / 9_806.65;
+    let mut t = text("prv_us");
+    for psi in [55.0, 30.0, 90.0] {
+        t = t.replace(&format!("PRV {psi}"), &format!("PRV {}", psi * 0.3048 / 0.4333 / exact));
+    }
+    let run = Inp::parse(&t).unwrap().simulate().unwrap();
+    let (head, flow) = deviations(&Case { run, ..case("prv_us") }, 24);
+    assert!(head < 0.001 && flow < 0.005, "{head} {flow}");
+    // One valve throttles, one is closed and one stands fully open all day.
+    let run = case("prv_us").run;
+    for k in 0..run.nodes.times_s.len() {
+        let at = |id: &str, column: &str| run.link(id).unwrap().get(column, k).unwrap();
+        assert!(at("thr", "flow_l_per_s") > 1.0 && at("thr", "headloss_m") > 1.0);
+        assert!(at("shut", "flow_l_per_s") == 0.0 && at("shut", "open") == 0.0);
+        assert!(at("wide", "flow_l_per_s") > 1.0 && at("wide", "headloss_m") < 1.0);
+    }
+}
+
 #[test]
 fn every_control_valve() {
     check("valves", 24, 0.002, 0.01);
@@ -104,6 +127,167 @@ fn rules_over_a_day() {
 #[test]
 fn demand_that_depends_on_pressure() {
     check("pressure", 24, 0.002, 0.01);
+}
+
+/// The largest deviation of a column from EPANET's answer under `key`, by id.
+fn off(c: &Case, key: &str, get: impl Fn(&str, usize) -> f64) -> f64 {
+    let ids = c.epanet[if key == "leakage_l_per_s" { "nodes" } else { "links" }].as_array().unwrap();
+    let mut worst: f64 = 0.0;
+    for k in 0..c.run.nodes.times_s.len() {
+        for (id, v) in ids.iter().zip(row(&c.epanet[key], k)) {
+            let d = (get(id.as_str().unwrap(), k) - v).abs();
+            assert!(!d.is_nan(), "{key} {id} {k}");
+            worst = worst.max(d);
+        }
+    }
+    worst
+}
+
+/// EPANET takes 32.2 ft/s² for gravity, 0.08 % more than it is: 0.04 % more leakage, and 6 mm less
+/// head far down the network. With that put in, the answers agree as elsewhere.
+#[test]
+fn leaks_over_a_day() {
+    check("leaks", 24, 0.01, 0.015);
+    let c = case("leaks");
+    let mut inp = Inp::parse(&text("leaks")).unwrap();
+    for pipe in ["P1", "P3", "P5", "P6", "P7", "P9", "P10"] {
+        for field in ["area", "expansion"] {
+            let value: f64 = inp.get("LEAKAGE", pipe, field).unwrap().unwrap().parse().unwrap();
+            let more = value * (32.2_f64 * 0.3048 / 9.806_65).sqrt();
+            inp.set("LEAKAGE", pipe, field, &more.to_string()).unwrap();
+        }
+    }
+    let (head, flow) = deviations(&Case { run: inp.simulate().unwrap(), ..case("leaks") }, 24);
+    assert!(head < 0.001 && flow < 0.001, "{head} {flow}");
+    let at_nodes =
+        off(&c, "leakage_l_per_s", |id, k| c.run.node(id).unwrap().get("leakage_l_per_s", k).unwrap());
+    let of_pipes =
+        off(&c, "link_leakage_l_per_s", |id, k| c.run.link(id).unwrap().get("leakage_l_per_s", k).unwrap());
+    println!("leakage at nodes {at_nodes:.5} L/s, of pipes {of_pipes:.5} L/s");
+    assert!(at_nodes < 0.005 && of_pipes < 0.005, "{at_nodes} {of_pipes}");
+    // Both tables add up to the volume of the run, which balances (in `deviations`).
+    let sum = |s: &pipegrid::epanet::Series| s.column("leakage_l_per_s").unwrap().iter().sum::<f64>();
+    assert!((sum(&c.run.nodes) - sum(&c.run.links)).abs() < 1e-9);
+    assert!(c.run.leaked_m3 > 1000.0 && c.run.leaked_m3 < c.run.drawn_m3, "{}", c.run.leaked_m3);
+}
+
+/// EPANET's constants give 0.044 % less power.
+#[test]
+fn pumping_energy_over_a_day() {
+    check("energy", 24, 0.002, 0.01);
+    let c = case("energy");
+    let pumps = c.epanet["pumps"].as_object().unwrap();
+    // EPANET gives pipes the power of their friction, which is none of the pumps'.
+    let mut power: f64 = 0.0;
+    for (i, id) in c.run.links.ids.iter().enumerate() {
+        for k in 0..c.run.links.times_s.len() {
+            let ours = c.run.link(id).unwrap().get("power_kw", k).unwrap();
+            let v = if pumps.contains_key(id) { row(&c.epanet["power_kw"], k)[i] } else { 0.0 };
+            power = power.max((ours - v).abs());
+        }
+    }
+    assert!(power < 0.02, "{power}");
+    assert_eq!(pumps.len(), c.run.pumps.len());
+    let mut worst: f64 = 0.0;
+    for p in &c.run.pumps {
+        let e: Vec<f64> = pumps[&p.id].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
+        for (ours, v) in [p.running_h, p.energy_kwh, p.peak_kw, p.cost].into_iter().zip(e) {
+            worst = worst.max((ours - v).abs() / v.max(1e-9));
+        }
+        assert!(p.running_h == 0.0 || (0.2..0.8).contains(&p.efficiency), "{p:?}");
+    }
+    let charge = c.epanet["demand_charge"].as_f64().unwrap();
+    worst = worst.max((c.run.demand_charge / charge - 1.0).abs());
+    println!("power {power:.4} kW, hours, energy, peak and cost {:.3} %", worst * 100.0);
+    assert!(worst < 1e-3, "{worst}");
+    assert!(c.run.pumps[3].energy_kwh == 0.0 && c.run.pumps[3].efficiency.is_nan(), "never ran");
+    let cost = c.run.pumps.iter().map(|p| p.cost).sum::<f64>() + c.run.demand_charge;
+    assert!((c.run.cost() - cost).abs() < 1e-9 && c.run.energy_kwh() > 600.0);
+    // The charge is price times highest power; EPANET multiplies by the price twice.
+    let mut dear = Inp::parse(&text("energy")).unwrap();
+    dear.set("ENERGY", "Demand Charge", "value", "5").unwrap();
+    assert!((dear.simulate().unwrap().demand_charge - 5.0 * c.run.peak_kw).abs() < 1e-9);
+}
+
+/// `q = 0.6·√(2g)·(A·√h + m·h^1.5)` with the heads of the result, half of a pipe at either end.
+#[test]
+fn leaks_by_hand() {
+    let si = |more: &str| {
+        format!(
+            "[JUNCTIONS]\n a 0 0\n b 10 2\n[RESERVOIRS]\n r 50\n s 40\n[PIPES]\n p r a 1000 300 120\n\
+             q a b 500 200 120\n t r s 800 100 120\n[OPTIONS]\n Units LPS\n{more}"
+        )
+    };
+    let hand = |h: f64, area: f64, more: f64, pipe_m: f64| {
+        let h = h.max(0.0);
+        0.6 * (2.0 * 9.806_65 * h).sqrt() * (area + more * h) * 1e-6 * pipe_m / 100.0 * 1e3
+    };
+    let run = Inp::parse(&si("[LEAKAGE]\n p 20 3\n q 100 0\n q 30 10\n")).unwrap().simulate().unwrap();
+    let of = |run: &Run, id: &str, column: &str| run.node(id).unwrap().get(column, 0).unwrap();
+    let (a, b) = (of(&run, "a", "head_m"), of(&run, "b", "head_m") - 10.0);
+    // All of `p` at `a`, as its other end is a reservoir. The last line of `q` counts.
+    let expected = [hand(a, 20.0, 3.0, 1000.0) + hand(a, 30.0, 10.0, 250.0), hand(b, 30.0, 10.0, 250.0)];
+    for (id, e) in ["a", "b"].into_iter().zip(expected) {
+        assert!((of(&run, id, "leakage_l_per_s") - e).abs() < 1e-6, "{id} {e}");
+    }
+    assert!((of(&run, "b", "demand_l_per_s") - 2.0 - expected[1]).abs() < 1e-6);
+    let q = run.link("q").unwrap().get("leakage_l_per_s", 0).unwrap();
+    assert!((q - hand(a, 30.0, 10.0, 250.0) - expected[1]).abs() < 1e-6, "{q}");
+    // The same in US units: per 100 ft of pipe, and the expansion per ft of head.
+    let ft = 1.0 / 0.3048;
+    let (gpm, inch) = (0.06 / 3.785_411_784e-3, 1.0 / 25.4);
+    let us = format!(
+        "[JUNCTIONS]\n a 0 0\n b {} {}\n[RESERVOIRS]\n r {}\n[PIPES]\n p r a {} {} 120\n q a b {} {} 120\n\
+         [LEAKAGE]\n p {} {}\n q {} {}\n",
+        10.0 * ft,
+        2.0 * gpm,
+        50.0 * ft,
+        1000.0 * ft,
+        300.0 * inch,
+        500.0 * ft,
+        200.0 * inch,
+        20.0 / ft,
+        3.0 / ft / ft,
+        30.0 / ft,
+        10.0 / ft / ft,
+    );
+    let us = Inp::parse(&us).unwrap().simulate().unwrap();
+    for id in ["a", "b"] {
+        for column in ["head_m", "leakage_l_per_s"] {
+            assert!((of(&us, id, column) - of(&run, id, column)).abs() < 1e-6, "{id} {column}");
+        }
+    }
+    // Nothing enters through a leak above the water, and one between two tanks is a remark.
+    let high = si("[LEAKAGE]\n q 30 10\n").replace("b 10 2", "b 55 0");
+    let high = Inp::parse(&high).unwrap().simulate().unwrap();
+    assert!(of(&high, "b", "leakage_l_per_s") == 0.0 && of(&high, "a", "leakage_l_per_s") > 1.0);
+    let between = Inp::parse(&si("[LEAKAGE]\n t 30 10\n")).unwrap();
+    let remark = between.remarks().pop().unwrap().to_string();
+    assert!(remark.contains("leakage from pipe t between two tanks"), "{remark}");
+    assert_eq!(between.simulate().unwrap().leaked_m3, 0.0);
+    for wrong in ["p 1", "p -1 0", "p 1 -1", "gone 1 1", "p x 1"] {
+        let e = Inp::parse(&si(&format!("[LEAKAGE]\n {wrong}\n"))).unwrap().simulate().unwrap_err();
+        assert!(matches!(e, Error::Invalid(_)) && e.to_string().contains("(line 14)"), "{wrong}: {e}");
+    }
+}
+
+#[test]
+fn wrong_energy_lines_are_refused() {
+    for (wrong, says) in [
+        ("Global Price -1", "negative"),
+        ("Global Efficiency 0", "positive"),
+        ("Global Colour 3", "write GLOBAL"),
+        ("Price 3", "write GLOBAL"),
+        ("Pump gone Price 1", "does not exist"),
+        ("Pump P1 Price 1", "no pump"),
+        ("Pump main Efficiency gone", "does not exist"),
+        ("Pump main Pattern gone", "does not exist"),
+        ("Demand Charge x", "not a number"),
+    ] {
+        let t = text("energy").replace(" Global Price        250", &format!(" {wrong}"));
+        let e = Inp::parse(&t).unwrap().simulate().unwrap_err().to_string();
+        assert!(e.contains(says) && e.contains("(line 5"), "{wrong}: {e}");
+    }
 }
 
 #[test]
@@ -123,8 +307,10 @@ fn darcy_weisbach() {
     check("darcy", 24, 0.03, 0.25);
 }
 
-const FILES: [&str; 11] =
-    ["Net1", "Net2", "Net3", "devices", "tanks", "prv", "valves", "rules", "pressure", "darcy", "manning"];
+const FILES: [&str; 14] = [
+    "leaks", "energy", "Net1", "Net2", "Net3", "devices", "tanks", "prv", "prv_us", "valves", "rules",
+    "pressure", "darcy", "manning",
+];
 
 fn text(name: &str) -> String {
     std::fs::read_to_string(format!("{}/tests/data/epanet/{name}.inp", env!("CARGO_MANIFEST_DIR"))).unwrap()
@@ -196,17 +382,106 @@ fn a_changed_value_changes_nothing_else() {
     assert!(e.contains("set the fields before it first"), "{e}");
 }
 
+/// The lines that differ between two texts, as (before, after).
+fn changed(before: &str, after: &str) -> Vec<(String, String)> {
+    let (b, a): (Vec<&str>, Vec<&str>) = (before.lines().collect(), after.lines().collect());
+    let same = b.iter().zip(&a).take_while(|(x, y)| x == y).count();
+    let end = b.iter().rev().zip(a.iter().rev()).take_while(|(x, y)| x == y).count();
+    let end = end.min(b.len().min(a.len()) - same);
+    let (b, a) = (&b[same..b.len() - end], &a[same..a.len() - end]);
+    (0..b.len().max(a.len()))
+        .map(|i| [b, a].map(|t| t.get(i).copied().unwrap_or("").to_owned()).into())
+        .collect()
+}
+
+#[test]
+fn every_part_of_a_file_can_be_set() {
+    let original = Inp::parse(&text("energy")).unwrap();
+    for (section, id, field, value, before, after) in [
+        ("PUMPS", "main", "speed", "0.99", " main    well  low   HEAD big", "  SPEED 0.99"),
+        ("PUMPS", "main", "pattern", "flat", " main    well  low   HEAD big", "  PATTERN flat"),
+        ("PUMPS", "booster", "head", "big", " booster town  high  HEAD small  PATTERN speed", ""),
+        ("TIMES", "duration", "value", "48", " Duration            24:00", ""),
+        ("TIMES", "Hydraulic Timestep", "value", "0:30", " Hydraulic Timestep  1:00", ""),
+        ("OPTIONS", "Specific Gravity", "value", "1", " Specific Gravity 0.98", ""),
+        ("ENERGY", "Global Price", "value", "0.3", " Global Price        250", ""),
+        ("ENERGY", "GLOBAL EFFIC", "value", "80", " Global Efficiency   72", ""),
+        ("STATUS", "night", "status", "Open", " night  Closed", ""),
+        // A new line in a section there is, and in one there is not.
+        ("STATUS", "P1", "status", "Open", "", " P1  Open"),
+        ("TIMES", "start clocktime", "value", "7 AM", "", " Start Clocktime  7 AM"),
+        ("OPTIONS", "Demand Multiplier", "value", "0.9", "", " Demand Multiplier  0.9"),
+    ] {
+        let mut inp = original.clone();
+        let was = inp.get(section, id, field).unwrap().map(str::to_owned);
+        inp.set(section, id, field, value).unwrap_or_else(|e| panic!("{section} {id}: {e}"));
+        assert_eq!(inp.get(section, id, field).unwrap(), Some(value), "{section} {id}");
+        let lines = changed(&original.to_string(), &inp.to_string());
+        assert_eq!(lines.len(), 1, "{section} {id}: {lines:?}");
+        assert_eq!(lines[0].0, before);
+        assert!(was.is_some() == after.is_empty() && lines[0].1.ends_with(after), "{lines:?}");
+        inp.simulate().unwrap_or_else(|e| panic!("{section} {id}: {e}"));
+    }
+    let mut inp = original.clone();
+    for (section, id, field, value) in [
+        ("EMITTERS", "town", "coefficient", "0.5"),
+        ("LEAKAGE", "P3", "expansion", "2"),
+        ("LEAKAGE", "P1", "area", "10"),
+        ("LEAKAGE", "P1", "expansion", "1"),
+    ] {
+        inp.set(section, id, field, value).unwrap();
+        assert_eq!(inp.get(section, id, field).unwrap(), Some(value));
+    }
+    let added = "[EMITTERS]\n town  0.5\n[LEAKAGE]\n P3  0  2\n P1  10  1\n[END]\n";
+    assert!(inp.to_string().ends_with(added), "{inp}");
+    // What was added is found by a file read anew, and lines moved by it still are.
+    let (anew, run) = (Inp::parse(&inp.to_string()).unwrap().simulate().unwrap(), inp.simulate().unwrap());
+    assert_eq!(anew.nodes.column("head_m"), run.nodes.column("head_m"));
+    assert!(run.leaked_m3 > 0.0);
+    // Windows line endings, and a last line without one.
+    let mut dos = Inp::parse("[JUNCTIONS]\r\n a 0 1\r\n[PIPES]\r\n p r a 1 100 120").unwrap();
+    dos.set("TIMES", "Duration", "value", "5").unwrap();
+    dos.set("STATUS", "p", "status", "Closed").unwrap();
+    let end = " p r a 1 100 120\r\n[TIMES]\r\n Duration  5\r\n[STATUS]\r\n p  Closed\r\n";
+    assert!(dos.to_string().ends_with(end), "{dos:?}");
+    // Errors leave the file as it was and say what there is.
+    for (section, id, field, value, says) in [
+        ("TIMES", "Length", "value", "1", "use one of Duration"),
+        ("OPTIONS", "Units", "unit", "LPS", "use \"value\""),
+        ("OPTIONS", "Units", "value", "LPS\n[END]", "the value"),
+        ("OPTIONS", "Units", "value", "LPS ; x", "the value"),
+        ("ENERGY", "Pump main", "value", "1", "use one of Global Efficiency"),
+        ("LEAKAGE", "main", "area", "1", "has no line in PIPES"),
+        ("EMITTERS", "T", "coefficient", "1", "has no line in JUNCTIONS"),
+        ("PIPES", "gone", "length", "1", "without a line"),
+        ("PUMPS", "main", "power", "5", "has a head instead"),
+        ("PUMPS", "booster", "speed", "1", "has a pattern instead"),
+        ("PUMPS", "spare", "speed", "1", "its line in STATUS replaces it"),
+    ] {
+        let mut inp = original.clone();
+        let e = inp.set(section, id, field, value).unwrap_err().to_string();
+        assert!(e.contains(says), "{section} {id}: {e}");
+        assert_eq!(inp, original);
+    }
+    // Demands by category take the place of a junction's own.
+    let mut both = Inp::parse(&small("[DEMANDS]\n town 3\n")).unwrap();
+    assert!(both.set("JUNCTIONS", "town", "demand", "4").unwrap_err().to_string().contains("DEMANDS"));
+    both.set("DEMANDS", "town", "demand", "4").unwrap();
+    assert!(both.to_string().contains("[DEMANDS]\n town 4\n"));
+    let mut two = Inp::parse(&small("[DEMANDS]\n town 3\n town 1\n")).unwrap();
+    assert!(two.set("DEMANDS", "town", "demand", "4").unwrap_err().to_string().contains("has 2 lines"));
+}
+
 #[test]
 fn what_is_not_calculated_is_said() {
     let remarks = Inp::parse(&text("Net1")).unwrap().remarks();
     let sections: Vec<&str> = remarks.iter().map(|r| r.section.as_str()).collect();
-    for s in ["QUALITY", "REACTIONS", "ENERGY", "REPORT"] {
+    for s in ["QUALITY", "REACTIONS", "REPORT"] {
         assert!(sections.contains(&s), "{s} not in {sections:?}");
     }
     assert!(remarks.iter().all(|r| !r.blocks));
     assert!(remarks.windows(2).all(|w| w[0].line <= w[1].line));
     for (more, says) in [
-        ("[LEAKAGE]\n main 0.1 0", "leakage from pipe main"),
         (" Turbo 3", "an option pipegrid does not know"),
         ("[SURPRISE]\n town 1", "a section pipegrid does not know"),
         ("[ROUGHNESS]\n main 100", "roughness values"),
@@ -228,6 +503,8 @@ fn what_is_not_calculated_is_said() {
         ("[CONTROLS]\n LINK main OPEN IF NODE town ABOVE 3 junk", "junk"),
         ("[CONTROLS]\n LINK main OPEN AT CLOCKTIME 6 AM junk", "junk"),
         (" Units LPS more", "more"),
+        ("[LEAKAGE]\n main 1 0 junk", "junk"),
+        ("[ENERGY]\n Global Price 1 junk", "junk"),
     ] {
         let found = Inp::parse(&small(more)).unwrap().remarks();
         assert_eq!(found.len(), 1, "{more}: {found:?}");
@@ -971,7 +1248,7 @@ fn wild_files_never_panic() {
     ];
     let limits = Limits { scenarios: 200, result_bytes: 10_000_000, ..Limits::default() };
     let mut solved = 0;
-    let names = ["Net1", "devices", "tanks", "prv", "valves", "rules", "pressure"];
+    let names = ["Net1", "devices", "tanks", "prv", "valves", "rules", "pressure", "leaks", "energy"];
     for name in names {
         let words: Vec<String> = text(name).split_inclusive([' ', '\n']).map(str::to_owned).collect();
         for _ in 0..300 {
@@ -987,6 +1264,15 @@ fn wild_files_never_panic() {
             let Ok(inp) = Inp::from_bytes_with(w.concat().as_bytes(), &limits) else { continue };
             assert_eq!(inp.to_string(), w.concat());
             let _ = inp.remarks();
+            // An edit is found again, or an error changes nothing.
+            let mut inp = inp;
+            let (section, field) =
+                [("LEAKAGE", "area"), ("ENERGY", "value"), ("STATUS", "status")][random(3)];
+            let id = if section == "ENERGY" { "Global Price" } else { &words[random(words.len())] }.trim();
+            match inp.set(section, id, field, "3") {
+                Ok(()) => assert_eq!(inp.get(section, id, field).unwrap(), Some("3"), "{inp}"),
+                Err(_) => assert_eq!(inp.to_string(), w.concat()),
+            }
             // Also what the default refuses, with each junction named once.
             let options = Options { allow_below_vacuum: true, ..Options::default() };
             if let Ok(run) = inp.simulate_with(&options, &Cancel::new()) {
@@ -1003,6 +1289,6 @@ fn wild_files_never_panic() {
             }
         }
     }
-    println!("{solved} of 2100 solved");
+    println!("{solved} of 2700 solved");
     assert!(solved > 300);
 }

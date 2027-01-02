@@ -84,7 +84,7 @@ link = "@/docs/gas.md"
 
 [[extra.features]]
 title = "Simulate EPANET water networks"
-text = "Run an INP file with tanks, pumps, control valves and rules over a day. Change a pipe and save the file with its comments."
+text = "Run an INP file over a day, see leakage and the cost of pumping, change a pipe and save the file with its comments."
 link = "@/docs/water.md"
 
 [[extra.features]]
@@ -115,7 +115,11 @@ a = "lowest_supply searches between two temperatures with a default tolerance of
 
 [[extra.faq]]
 q = "Can pipegrid run EPANET INP files?"
-a = "Yes, in Rust and Python, without installing EPANET: tanks, pumps, every control valve, patterns, rules, emitters and pressure-driven demand. It agrees with EPANET 2.3.5 within 2 mm of head on EPANET's three examples. Water quality is not calculated, and files with pipe leakage are refused."
+a = "Yes, in Rust and Python, without installing EPANET: tanks, pumps, every control valve, patterns, rules, emitters, leakage, pressure-driven demand, and the energy and cost of pumping. It agrees with EPANET 2.3.5 within 2 mm of head on EPANET's three examples. Water quality is not calculated."
+
+[[extra.faq]]
+q = "How do I calculate pump energy cost and leakage from an EPANET file?"
+a = "Call simulate and read run.pumps for the hours, kWh, highest power and cost of each pump, and run.leaked_m3 for the water lost. Prices, tariffs, efficiency curves and leak areas come from the file or are set in code."
 
 [[extra.faq]]
 q = "How does pipegrid compare with pandapipes?"

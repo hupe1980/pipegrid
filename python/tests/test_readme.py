@@ -61,6 +61,8 @@ def test_the_water_guide_runs(
     out = capsys.readouterr().out
     assert "lift closed" in out and "bar" in out
     assert abs(namespace["day"].residual_m3) < 1e-6
+    assert namespace["after"] > namespace["before"] and namespace["day"].cost > 0
+    assert max(namespace["missing"], key=namespace["missing"].get) == "rise"
     assert (tmp_path / "wider.inp").read_text(encoding="utf-8").count("; laid 1978") == 1
 
 

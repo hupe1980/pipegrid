@@ -281,7 +281,7 @@ impl Symmetric {
 
     /// The numeric factors of the pattern filled with `values` (one per entry, in entry order).
     /// [`Singular`] where a diagonal entry is not a positive number.
-    pub fn factor(&self, values: &[f64]) -> Result<Cholesky<'_>, Singular> {
+    pub fn factor(&self, values: &[f64]) -> Result<Cholesky, Singular> {
         if values.len() != self.slots.len() {
             return Err(Singular);
         }
@@ -319,22 +319,21 @@ impl Symmetric {
                 return Err(Singular);
             }
         }
-        Ok(Cholesky { pattern: self, l, inverse })
+        Ok(Cholesky { l, inverse })
     }
 }
 
 /// The factors `L` and `D⁻¹` of a [`Symmetric`] matrix.
-pub(crate) struct Cholesky<'a> {
-    pattern: &'a Symmetric,
+pub(crate) struct Cholesky {
     l: Vec<f64>,
     inverse: Vec<f64>,
 }
 
-impl Cholesky<'_> {
-    /// Solve in place for one vector of length `n` (another length is left unchanged).
-    pub fn solve_vec(&self, x: &mut [f64]) {
-        let p = self.pattern;
-        if x.len() != p.n {
+impl Cholesky {
+    /// Solve in place for one vector of length `n`, with the pattern `p` these are the factors of
+    /// (another length is left unchanged).
+    pub fn solve_vec(&self, p: &Symmetric, x: &mut [f64]) {
+        if x.len() != p.n || self.inverse.len() != p.n {
             return;
         }
         let mut work: Vec<f64> = p.order.iter().map(|&v| x[v as usize]).collect();
@@ -358,6 +357,64 @@ impl Cholesky<'_> {
         for (&v, &value) in p.order.iter().zip(&work) {
             x[v as usize] = value;
         }
+    }
+}
+
+impl Symmetric {
+    /// `uᵀ A⁻¹ v` for every `u` of `left` and `v` of `right`, by rows, each vector given by its few
+    /// entries. With `A = L D Lᵀ` that is `(L⁻¹u)ᵀ D⁻¹ (L⁻¹v)`, and `L⁻¹u` has entries only on the
+    /// ways from those of `u` up the elimination tree (Liu 1990, §3): a fraction of a solve.
+    pub fn between<const N: usize>(
+        &self,
+        factor: &Cholesky,
+        left: &[[(u32, f64); N]],
+        right: &[[(u32, f64); N]],
+    ) -> Vec<Vec<f64>> {
+        let mut step_of = vec![NONE; self.n];
+        for (k, &v) in self.order.iter().enumerate() {
+            step_of[v as usize] = k as u32;
+        }
+        let mut work = vec![0.0; self.n];
+        let mut seen = vec![false; self.n];
+        let mut half = |entries: &[(u32, f64); N]| -> Vec<(u32, f64)> {
+            let mut way = Vec::new();
+            for &(i, v) in entries {
+                // An entry outside the matrix has no part in it.
+                let Some(&start) = step_of.get(i as usize) else { continue };
+                work[start as usize] += v;
+                let mut k = start as usize;
+                while !seen[k] {
+                    seen[k] = true;
+                    way.push(k as u32);
+                    let column = self.column.range(k);
+                    // The first entry of a column is its parent in the tree.
+                    let Some(&parent) = self.column.items[column].first() else { break };
+                    k = parent as usize;
+                }
+            }
+            way.sort_unstable();
+            way.into_iter()
+                .map(|k| {
+                    let v = core::mem::take(&mut work[k as usize]);
+                    seen[k as usize] = false;
+                    let column = self.column.range(k as usize);
+                    for (&j, l) in self.column.items[column.clone()].iter().zip(&factor.l[column]) {
+                        work[j as usize] -= l * v;
+                    }
+                    (k, v)
+                })
+                .collect()
+        };
+        let right: Vec<_> = right.iter().map(&mut half).collect();
+        let left: Vec<_> = left.iter().map(&mut half).collect();
+        let row = |u: &Vec<(u32, f64)>| {
+            let mut x = vec![0.0; self.n];
+            for &(k, v) in u {
+                x[k as usize] = v * factor.inverse[k as usize];
+            }
+            right.iter().map(|v| v.iter().map(|&(k, v)| x[k as usize] * v).sum()).collect()
+        };
+        left.iter().map(row).collect()
     }
 }
 
@@ -893,7 +950,8 @@ mod tests {
             let pattern = Symmetric::new(n, &entries).unwrap();
             let b: Vec<f64> = (0..n).map(|_| rng.number()).collect();
             let mut x = b.clone();
-            pattern.factor(&values).unwrap().solve_vec(&mut x);
+            let factor = pattern.factor(&values).unwrap();
+            factor.solve_vec(&pattern, &mut x);
             let (mut r, mut size) = (b.clone(), vec![1.0; n]);
             for (&(i, j), v) in entries.iter().zip(&values) {
                 for (i, j) in if i == j { vec![(i, j)] } else { vec![(i, j), (j, i)] } {
@@ -902,11 +960,25 @@ mod tests {
                 }
             }
             assert!(r.iter().zip(&size).all(|(r, s)| r.abs() < 1e-12 * s), "n {n}");
+            // A few entries on either side give the same as a whole solve.
+            let mut few = || [0; 3].map(|_| (rng.below(n + 1) as u32, rng.number()));
+            let (left, right) = ([few(), few()], [few(), few(), few()]);
+            let answers = pattern.between(&factor, &left, &right);
+            for (v, k) in right.iter().zip(0..) {
+                let mut x = vec![0.0; n];
+                v.iter().filter(|e| (e.0 as usize) < n).for_each(|e| x[e.0 as usize] += e.1);
+                factor.solve_vec(&pattern, &mut x);
+                let size = x.iter().fold(0.0, |a: f64, v| a.max(v.abs()));
+                for (u, row) in left.iter().zip(&answers) {
+                    let sum: f64 = u.iter().filter_map(|e| x.get(e.0 as usize).map(|x| x * e.1)).sum();
+                    assert!((sum - row[k]).abs() <= 1e-9 * size, "n {n}: {sum} {}", row[k]);
+                }
+            }
             values[0] = -1.0;
             assert!(pattern.factor(&values).is_err());
         }
         let nothing = Symmetric::new(0, &[]).unwrap();
-        nothing.factor(&[]).unwrap().solve_vec(&mut []);
+        nothing.factor(&[]).unwrap().solve_vec(&nothing, &mut []);
         assert!(Symmetric::new(2, &[(0, 2)]).is_err());
         assert!(Symmetric::new(2, &[(0, 0)]).unwrap().factor(&[1.0]).is_err(), "an empty row");
         for v in [0.0, -1.0, f64::NAN, f64::INFINITY] {

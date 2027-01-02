@@ -32,7 +32,8 @@ def _example() -> Path:
     subprocess.run(
         ["cargo", "build", "-q", "--release", "--example", "solve"], cwd=ROOT, check=True
     )
-    return ROOT / "target" / "release" / "examples" / ("solve.exe" if os.name == "nt" else "solve")
+    target = ROOT / os.environ.get("CARGO_TARGET_DIR", "target")
+    return target / "release" / "examples" / ("solve.exe" if os.name == "nt" else "solve")
 
 
 def _value(text: str) -> object:

@@ -251,10 +251,9 @@ impl Search {
     }
 
     /// The next point after `g = G(x)`, whose derivative is `tangent`.
-    pub(super) fn next(&mut self, g: &[f64], tangent: Option<&Tangent<'_>>, tolerance: f64) -> State {
+    pub(super) fn next(&mut self, g: &[f64], tangent: &Tangent<'_>, tolerance: f64) -> State {
         let gap = difference(g, &self.x);
         let size = norm(&gap);
-        let Some(tangent) = tangent else { return self.fail() };
         match &mut self.way {
             Way::Newton { gap: last, part, .. } if size > (1.0 - 1e-4 * *part) * *last => self.fail(),
             Way::Fresh | Way::Newton { .. } => {
@@ -270,7 +269,7 @@ impl Search {
             Way::Path(path) => match path.next(&mut self.x, g, tangent) {
                 Some(true) => {
                     self.way = Way::Fresh;
-                    self.next(g, Some(tangent), tolerance)
+                    self.next(g, tangent, tolerance)
                 }
                 Some(false) => State::Searching,
                 None => self.restart(),

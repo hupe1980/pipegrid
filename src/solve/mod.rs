@@ -1120,7 +1120,7 @@ fn solve_from(
                 None => 0.0,
             };
             let tangent = point.tangent(hsys, tsys, heat, &wants, &props, &balance);
-            let state = found.next(&t_new, tangent.as_ref(), options.temperature_tolerance.0);
+            let state = found.next(&t_new, &tangent, options.temperature_tolerance.0);
             let (mut change, mut worst) = (0.0, 0);
             for (j, (a, b)) in t_new.iter().zip(&t).enumerate() {
                 if (a - b).abs() > change {
@@ -1722,7 +1722,7 @@ impl<'a> Point<'a> {
         wants: &dyn Fn(&crate::model::Consumer, f64) -> f64,
         props: &dyn Fn(f64) -> Kelvin,
         balance: &dyn Fn(usize, f64) -> f64,
-    ) -> Option<Tangent<'a>> {
+    ) -> Tangent<'a> {
         // Laws and draws by central differences over 0.1 K: they are smooth in the temperature.
         let slope = |f: &dyn Fn(f64) -> f64, t: f64| (f(t + 0.05) - f(t - 0.05)) / 0.1;
         let mut enters = vec![0.0; self.t.len()];
@@ -1763,16 +1763,16 @@ impl<'a> Point<'a> {
             slope: slope(&|t| wants(c, t), at(self.t, x.up)),
             gain: gain(x.down, arrives(x), 0.0),
         });
-        Some(Tangent {
+        Tangent {
             ends: self.active.iter().map(|&(f, to, _)| (f, to)).collect(),
-            flows: hydraulic::Response::new(hsys, self.edges, self.outcome)?,
+            flows: hydraulic::Response::new(hsys, self.edges, self.outcome),
             heat,
             rows: tsys,
             drive,
             draws: draws.collect(),
             arrivals,
             entries: self.inflows.iter().take(self.entering).map(|&(j, _, t)| (j, gain(j, t, 0.0))).collect(),
-        })
+        }
     }
 }
 
